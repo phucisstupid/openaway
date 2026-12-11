@@ -32,17 +32,19 @@ its test bodies come from the XCTest source files.
 
 ## Preserve the product behavior
 
-- Keep General, Wellness Reminders, Appearance, Keyboard Shortcuts, Activity,
-  and About in the compact sidebar. General is the startup and default page.
-  Wellness Reminders belongs directly below General and contains all blink/posture
+- Keep General, Breaks, Wellness Reminders, Automation, Keyboard Shortcuts,
+  Activity, and About in that order in the compact sidebar. General is the
+  startup and default page. Wellness Reminders contains all blink/posture
   toggles, intervals, and previews.
-  Visual preferences belong in Appearance and shortcut help in Keyboard Shortcuts.
+  General shows separate Appearance, Break screen, and Break sounds sections.
+  Appearance contains the appearance mode and menu bar countdown. Shortcut help
+  belongs in Keyboard Shortcuts.
   Reset to Defaults remains last in General, resets all preferences, and preserves history.
   About stays compact with app identity, bundle version, and the GitHub link;
   confirmed history deletion belongs in Activity.
-- Use native sidebar selection, spacing, window controls, and grouped forms. Keep
-  all General and Wellness Reminders sections and dependent controls visible,
-  disabling inactive fields.
+- Use native sidebar selection, spacing, window controls, and grouped forms. Show
+  each settings section directly in its form. Keep dependent controls visible
+  and disable inactive fields. Open item editors from their add or edit actions.
   Do not add a repeated section toolbar or custom selection highlighting.
 - Keep macOS 13 fallbacks for newer APIs. Use system glass effects on supported systems.
 - Keep only Blur Desktop and Image backgrounds. Desktop blur is the default.
@@ -95,15 +97,19 @@ DEVELOPER_DIR=/Library/Developer/CommandLineTools ./scripts/test-core.sh
 DEVELOPER_DIR=/Library/Developer/CommandLineTools ./scripts/build-app.sh
 ```
 
-For window or interaction changes, run from a logged-in desktop:
+Use the background smoke test for routine verification, including UI changes.
 
 ```sh
 dist/OpenAway.app/Contents/MacOS/OpenAway --smoke-test
 ```
 
+Run visible checks on the user's desktop only when explicitly requested.
+`--smoke-test --show-windows` exercises real windows and break screens.
+`--smoke-test --interactive` opens the app for manual preview.
+
 Use the `DEVELOPER_DIR` override rather than changing the system’s selected Xcode.
 Run checks appropriate to the change, and report any checks you could not run.
-Manually verify multiple displays and login-item approval when affected.
+Report any affected multiple-display or login-item behavior that needs a manual check.
 
 The build script generates the app icon from `scripts/make-icon.swift` for both
 local and GitHub workflow builds. Generated `.icns` and `.iconset` files are not

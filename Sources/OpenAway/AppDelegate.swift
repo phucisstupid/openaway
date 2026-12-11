@@ -84,9 +84,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
             window.titlebarSeparatorStyle = .none
-            // An empty native toolbar gives the traffic lights a comfortable inset.
-            window.toolbar = NSToolbar(identifier: "OpenAwayWindowControls")
-            window.toolbarStyle = .unified
             window.isMovableByWindowBackground = true
             window.minSize = NSSize(width: width, height: 620)
             window.isReleasedWhenClosed = false
@@ -254,7 +251,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
         if reminderPanel == nil {
             let panel = ReminderPanel(
-                contentRect: NSRect(x: 0, y: 0, width: 460, height: 180),
+                contentRect: .zero,
                 styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
             panel.isFloatingPanel = true
             panel.hidesOnDeactivate = false
@@ -542,7 +539,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     private func runSmokeTest() {
-        var failures: [String] = []
+        var failures = AppModel.smokeTestFailures()
         func check(_ value: Bool, _ label: String) { if !value { failures.append(label) } }
         check(dashboard?.isVisible == true, "dashboard visible")
         check(model.selectedPage == "general", "dashboard defaults to General")
@@ -573,8 +570,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
         check(
             dashboard?.titlebarAppearsTransparent == true && dashboard?.titleVisibility == .hidden
-                && dashboard?.toolbar?.items.isEmpty == true,
-            "window controls merge into content without toolbar actions")
+                && dashboard?.toolbar == nil,
+            "settings uses only the native title bar above its content")
         check(dashboard?.frame.width == 740, "settings opens 740 points wide")
         let sidebar = (dashboard?.contentViewController as? NSSplitViewController)?.splitViewItems.first
         check(
@@ -595,9 +592,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         check(
             model.selectedPage == "general"
                 && DashboardView.pages.map(\.id) == [
-                    "general", "wellness", "appearance", "shortcuts", "insights", "about",
+                    "general", "breaks", "wellness", "pauses", "shortcuts", "insights", "about",
                 ],
-            "settings opens General with Wellness Reminders directly below it")
+            "settings opens General and preserves the sidebar order")
         let statusMenu = NSMenu()
         menuNeedsUpdate(statusMenu)
         check(
@@ -636,14 +633,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
         check(AppModel.resetSettingsSmokeCheck(), "reset restores all preferences and preserves break history")
         check(
-            AppModel.historySmokeCheck(),
-            "activity statistics cache preserves totals, date ordering, calendar changes, and history invalidation")
-        check(AppModel.sleepResetSmokeCheck(), "sleep resets focus on return when enabled and preserves active breaks")
-        check(
-            AppModel.activePulseSmokeCheck(),
-            "active pulses publish only countdown changes, preserve transitions, and wait for every held mouse button")
-        check(AppModel.pausedPulseSmokeCheck(), "paused pulses avoid engine publications and timed pauses still resume")
-        check(
             AppModel.breakImageSmokeCheck { pictureModel in
                 let renderer = ImageRenderer(
                     content: BreakBackgroundView(model: pictureModel).frame(width: 120, height: 80))
@@ -661,9 +650,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             }, "picture import persists, renders its pixels, rejects invalid images, and resets safely")
         check(imageBlurSmokeCheck(), "image blur reduces pixel contrast and returns to sharp at zero")
         check(ActivityMonitor.smokeCheck(), "activity metadata matching, disabled state, and unchanged permissions")
-        check(
-            AppModel.reminderSmokeCheck(),
-            "reminders wait their turn and previews expire without changing the paused timer or history")
         func wellnessIconIsCentered() -> Bool {
             guard let panel = reminderPanel, let screen = NSScreen.main ?? NSScreen.screens.first else { return false }
             return panel.isVisible && !panel.canBecomeKey && !panel.canBecomeMain && panel.ignoresMouseEvents

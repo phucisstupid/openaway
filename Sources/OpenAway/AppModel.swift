@@ -29,6 +29,7 @@ final class AppModel: ObservableObject {
     @Published var launchAtLoginError: String?
     @Published private(set) var breakImage: NSImage?
     @Published private(set) var breakImageError: String?
+    @Published private(set) var previewKind: BreakKind = .short
     @Published private(set) var isPreviewing = false
     @Published private(set) var escapeArmed = false
 
@@ -39,7 +40,7 @@ final class AppModel: ObservableObject {
     private let activityMonitor = ActivityMonitor()
     private var timer: Timer?
     private var synchronizingSettings = false
-    private var manuallyPaused = false
+    private(set) var manuallyPaused = false
     private var manualPauseUntil: Date?
     private var pausedDuringRest = false
     private var pausedForIdle = false
@@ -292,12 +293,13 @@ final class AppModel: ObservableObject {
         breakImageError = nil
     }
 
-    func previewBreak() {
+    func previewBreak(kind: BreakKind = .short) {
         // A preview only changes presentation. The real session continues untouched.
         guard engine.phase != .resting else {
             refreshPresentation()
             return
         }
+        previewKind = kind
         isPreviewing = true
         dismissReminder()
         refreshPresentation()
@@ -482,6 +484,32 @@ final class AppModel: ObservableObject {
         coordinator?.synchronizeReminder()
     }
 
+    static func smokeTestFailures() -> [String] {
+        let checks = [
+            ("Break history", historySmokeCheck()),
+            ("Sleep and wake", sleepResetSmokeCheck()),
+            ("Active timer", activePulseSmokeCheck()),
+            ("Paused timer", pausedPulseSmokeCheck()),
+            ("Reminder expiry", reminderSmokeCheck()),
+            ("Short and long break previews", previewKindSmokeCheck()),
+        ]
+        return checks.compactMap { name, passed in passed ? nil : name }
+    }
+
+    private static func previewKindSmokeCheck() -> Bool {
+        let model = AppModel(persists: false)
+        let remaining = model.engine.remainingSeconds
+        for kind in [BreakKind.long, .short] {
+            model.previewBreak(kind: kind)
+            guard model.isPreviewing, model.previewKind == kind else { return false }
+            model.closePreview()
+            guard !model.isPreviewing, model.engine.phase == .focusing,
+                model.engine.remainingSeconds == remaining, model.records.isEmpty
+            else { return false }
+        }
+        return true
+    }
+
     static func reminderSmokeCheck() -> Bool {
         let model = AppModel(persists: false)
         model.settings.pauseForMeetings = false
@@ -587,6 +615,7 @@ final class AppModel: ObservableObject {
 
     static func activePulseSmokeCheck() -> Bool {
         let model = AppModel(persists: false)
+        model.settings.soundEnabled = false
         model.settings.pauseForMeetings = false
         model.settings.pauseForVideo = false
         model.settings.idlePauseEnabled = false

@@ -3,86 +3,176 @@ import SwiftUI
 
 struct BreakOverlayView: View {
     @ObservedObject var model: AppModel
-    private var seconds: Int {
-        model.isPreviewing ? model.settings.breakDurationSeconds : model.engine.remainingSeconds
+    var sampleKind: BreakKind?
+
+    private var kind: BreakKind {
+        sampleKind ?? (model.isPreviewing ? model.previewKind : model.engine.currentBreakKind)
     }
-    private var longBreak: Bool { !model.isPreviewing && model.engine.currentBreakKind == .long }
-    private var textColor: Color { .white }
+    private var seconds: Int {
+        if sampleKind == nil && !model.isPreviewing { return model.engine.remainingSeconds }
+        return kind == .long ? model.settings.longBreakDurationMinutes * 60 : model.settings.breakDurationSeconds
+    }
+    private var message: String { kind == .long ? "Time to stretch." : model.settings.breakMessage }
+    private var usesPicture: Bool { model.settings.breakTheme == "blurImage" && model.breakImage != nil }
+    private var heading: LocalizedStringKey {
+        if sampleKind == nil && model.isPreviewing {
+            return kind == .long ? "Long break preview" : "Short break preview"
+        }
+        return kind == .long ? "Long break" : "Eye break"
+    }
+    private var headingIcon: String { kind == .long ? "figure.walk" : "eye" }
+    private var instruction: LocalizedStringKey {
+        kind == .long ? "Stand up and move at a comfortable pace." : "Rest your eyes on something in the distance."
+    }
+    private var escapeHint: LocalizedStringKey {
+        if model.isPreviewing { return "Esc to close preview" }
+        return model.escapeArmed ? "Press Esc again to skip" : "Press Esc twice to skip"
+    }
+
     var body: some View {
         GeometryReader { geometry in
+            let size = geometry.size
+            let short = size.height < 500
+            let inset: CGFloat = short ? 14 : min(40, size.width * 0.06)
             ZStack {
-                BreakBackgroundView(model: model)
-
-                VStack(spacing: 28) {
-                    Text(longBreak ? "Time to stretch." : model.settings.breakMessage)
-                        .font(.system(size: min(64, max(34, geometry.size.width * 0.045)), weight: .semibold))
-                        .lineLimit(3).minimumScaleFactor(0.75)
-                    Text(
-                        longBreak
-                            ? "Stand up and move around until the countdown is over."
-                            : "Set your eyes on something distant until the countdown is over."
-                    )
-                    .font(.system(size: 19, weight: .medium)).foregroundStyle(textColor.opacity(0.88))
-                    Rectangle().fill(textColor.opacity(0.30)).frame(width: 96, height: 1)
-                        .padding(.top, 12)
-                    Text(timeString(seconds))
-                        .font(.system(size: 44, weight: .semibold, design: .rounded)).monospacedDigit()
-                        .foregroundStyle(textColor.opacity(0.90))
-                        .accessibilityLabel("\(seconds) seconds remaining")
+                if sampleKind != nil && !usesPicture {
+                    LinearGradient(
+                        colors: [Color(hex: 0x677F9D), Color(hex: 0xA6B4C3), Color(hex: 0x666E86)],
+                        startPoint: .topLeading, endPoint: .bottomTrailing)
+                } else {
+                    BreakBackgroundView(model: model)
                 }
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 1000)
-                .padding(.horizontal, 48)
-
-                VStack {
-                    TimelineView(.periodic(from: .now, by: 60)) { context in
-                        Label(context.date.formatted(.dateTime.hour().minute()), systemImage: "clock")
-                            .font(.system(size: 16, weight: .medium)).monospacedDigit()
-                            .foregroundStyle(textColor.opacity(0.85))
-                    }
-                    .padding(.top, 44)
-                    Spacer()
-                    if model.isPreviewing {
-                        Text("Break preview").font(.caption).foregroundStyle(textColor.opacity(0.70))
-                    }
-                    HStack(spacing: 12) {
-                        if model.isPreviewing {
-                            Button {
-                                model.closePreview()
-                            } label: {
-                                Label("Close preview", systemImage: "xmark")
-                            }
-                        } else {
-                            Button {
-                                model.skipBreak()
-                            } label: {
-                                Label("Skip break", systemImage: "forward")
-                            }
-                            Button {
-                                model.snooze(minutes: 5)
-                            } label: {
-                                Label("Snooze 5 min", systemImage: "clock.arrow.circlepath")
-                            }
+                VStack(spacing: short ? 8 : 18) {
+                    clock.font(.system(size: short ? 14 : 18, weight: .medium))
+                        .padding(.horizontal, 13).padding(.vertical, 7)
+                        .modifier(BreakSurface(cornerRadius: 18))
+                    Spacer(minLength: 0)
+                    messagePanel(width: size.width - 2 * inset, height: size.height, short: short)
+                    Spacer(minLength: 0)
+                    if sampleKind == nil {
+                        VStack(spacing: 8) {
+                            actions.controlSize(short ? .regular : .large)
+                            Text(escapeHint)
+                                .font(.caption)
+                                .foregroundStyle(.white)
+                                .shadow(color: .black.opacity(0.9), radius: 2, y: 1)
+                                .accessibilityAddTraits(model.escapeArmed ? .updatesFrequently : [])
                         }
                     }
-                    .buttonStyle(SecondaryButtonStyle()).controlSize(.large)
-                    .breakButtonShape()
-                    Text(
-                        model.isPreviewing
-                            ? "Press Esc to close"
-                            : model.escapeArmed ? "Press Esc again to skip" : "Press Esc twice to skip the break"
-                    )
-                    .font(.caption.weight(model.escapeArmed ? .semibold : .regular))
-                    .foregroundStyle(textColor.opacity(model.escapeArmed ? 1 : 0.65))
-                    .accessibilityAddTraits(model.escapeArmed ? .updatesFrequently : [])
-                    .padding(.top, 5)
                 }
-                .padding(.bottom, 36)
+                .padding(inset)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .foregroundStyle(textColor)
         }
         .ignoresSafeArea()
-        .preferredColorScheme(.dark)
+    }
+
+    private func messagePanel(width: CGFloat, height: CGFloat, short: Bool) -> some View {
+        let panelWidth = min(short ? 640 : 860, max(1, width))
+        let titleSize = min(short ? 48 : 78, max(30, panelWidth * 0.094))
+        return VStack(spacing: short ? 8 : 13) {
+            Label(heading, systemImage: headingIcon)
+                .font(.system(size: short ? 15 : 19, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .accessibilityAddTraits(.isHeader)
+            Text(message)
+                .font(.system(size: titleSize, weight: .semibold))
+                .lineLimit(short ? 5 : 7).minimumScaleFactor(0.45)
+            Text(instruction)
+                .font(.system(size: short ? 17 : 24))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Divider().frame(width: 60)
+                .padding(.vertical, short ? 1 : 5)
+            Text(timeString(seconds))
+                .font(.system(size: short ? 44 : 70, weight: .medium, design: .rounded))
+                .monospacedDigit()
+                .accessibilityLabel("Time remaining")
+                .accessibilityValue(
+                    Duration.seconds(seconds).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .wide)))
+        }
+        .multilineTextAlignment(.center)
+        .padding(.horizontal, min(short ? 24 : 48, panelWidth * 0.07))
+        .padding(.vertical, short ? 18 : 32)
+        .frame(width: panelWidth)
+        .frame(minHeight: min(440, height * 0.46))
+        .modifier(BreakSurface(cornerRadius: short ? 24 : 32))
+    }
+
+    private var clock: some View {
+        TimelineView(.periodic(from: .now, by: 60)) { context in
+            Label(context.date.formatted(.dateTime.hour().minute()), systemImage: "clock")
+                .monospacedDigit()
+        }
+    }
+
+    private var actions: some View {
+        HStack(spacing: 8) {
+            if model.isPreviewing {
+                Button {
+                    model.closePreview()
+                } label: {
+                    Label("Close preview", systemImage: "xmark")
+                }
+            } else {
+                Button {
+                    model.skipBreak()
+                } label: {
+                    Label {
+                        Text("Skip break").bold()
+                    } icon: {
+                        Image(systemName: "forward")
+                    }
+                }
+                Button {
+                    model.snooze(minutes: 5)
+                } label: {
+                    Label {
+                        Text("Snooze 5 min").bold()
+                    } icon: {
+                        Image(systemName: "clock.arrow.circlepath")
+                    }
+                }
+            }
+        }
+        .buttonStyle(SecondaryButtonStyle())
+        .breakButtonShape()
+    }
+}
+
+private struct BreakSurface: ViewModifier {
+    let cornerRadius: CGFloat
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func body(content: Content) -> some View {
+        if reduceTransparency {
+            content.background(
+                Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: cornerRadius))
+        } else {
+            content.nativeGlass(cornerRadius: cornerRadius)
+        }
+    }
+}
+
+/// Inline preview of the break screen using an illustrative background for desktop blur.
+struct BreakScreenMiniature: View {
+    @ObservedObject var model: AppModel
+    let kind: BreakKind
+
+    var body: some View {
+        GeometryReader { geometry in
+            let height: CGFloat = 352
+            let scale = max(0.001, geometry.size.height / height)
+            BreakOverlayView(model: model, sampleKind: kind)
+                .frame(width: geometry.size.width / scale, height: height)
+                .scaleEffect(scale, anchor: .topLeading)
+        }
+        .clipped()
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .ignore)
+        .accessibilityAddTraits(.isImage)
+        .accessibilityLabel(kind == .long ? "Long break appearance" : "Short break appearance")
+        .accessibilityValue(kind == .long ? "Time to stretch." : model.settings.breakMessage)
     }
 }
 
@@ -140,6 +230,7 @@ struct WellnessReminderView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 }
             }
+            .frame(width: 280, alignment: .leading)
             HStack(spacing: 8) {
                 Button("Start now") { model.startBreak(kind: model.engine.currentBreakKind) }
                     .buttonStyle(PrimaryButtonStyle())
@@ -154,9 +245,11 @@ struct WellnessReminderView: View {
                 }
             }
             .controlSize(.large).breakButtonShape()
+            .fixedSize()
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.12), value: hoveredMinutes)
         }
-        .padding(20).frame(width: 460, alignment: .leading).nativeGlass(cornerRadius: 28)
+        .padding(20)
+        .nativeGlass(cornerRadius: 28)
         .onDisappear { hoveredMinutes = nil }
     }
 
