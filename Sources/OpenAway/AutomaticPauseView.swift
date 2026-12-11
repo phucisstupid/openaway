@@ -9,7 +9,7 @@ struct AutomaticPauseView: View {
             smartPause
             excludedApps
         }
-        .formStyle(SettingsFormStyle())
+        .formStyle(.grouped)
         .scrollContentBackground(.hidden)
         .scrollIndicators(.automatic)
         .toggleStyle(.switch)

@@ -34,18 +34,6 @@ struct DashboardView: View {
     }
 }
 
-struct SettingsFormStyle: FormStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        let form = Form(configuration).formStyle(.grouped)
-        // The grouped macOS form adds a 20-point gutter inside its scroll content.
-        if #available(macOS 14.0, *) {
-            form.contentMargins(.top, -20, for: .scrollContent)
-        } else {
-            form.padding(.top, -20)
-        }
-    }
-}
-
 struct DashboardSidebarView: View {
     @ObservedObject var model: AppModel
 
