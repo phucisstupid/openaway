@@ -47,7 +47,7 @@ struct DashboardSidebarView: View {
             }
             .accessibilityAddTraits(.isHeader)
             .padding(.horizontal, 16)
-            .padding(.top, 8)
+            .padding(.top, 4)
 
             List(selection: $model.selectedPage) {
                 ForEach(DashboardView.pages, id: \.id) { page in

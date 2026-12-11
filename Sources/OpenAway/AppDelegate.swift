@@ -84,9 +84,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
             window.titlebarSeparatorStyle = .none
-            // An empty native toolbar gives the traffic lights a comfortable inset.
-            window.toolbar = NSToolbar(identifier: "OpenAwayWindowControls")
-            window.toolbarStyle = .unified
             window.isMovableByWindowBackground = true
             window.minSize = NSSize(width: width, height: 620)
             window.isReleasedWhenClosed = false
@@ -573,8 +570,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
         check(
             dashboard?.titlebarAppearsTransparent == true && dashboard?.titleVisibility == .hidden
-                && dashboard?.toolbar?.items.isEmpty == true,
-            "window controls merge into content without toolbar actions")
+                && dashboard?.toolbar == nil,
+            "settings uses only the native title bar above its content")
         check(dashboard?.frame.width == 740, "settings opens 740 points wide")
         let sidebar = (dashboard?.contentViewController as? NSSplitViewController)?.splitViewItems.first
         check(
