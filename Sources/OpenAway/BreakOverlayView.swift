@@ -53,7 +53,7 @@ struct BreakOverlayView: View {
                         VStack(spacing: 8) {
                             actions.controlSize(short ? .regular : .large)
                             Text(escapeHint)
-                                .font(.system(size: short ? 12 : 15, weight: model.escapeArmed ? .bold : .medium))
+                                .font(.caption)
                                 .foregroundStyle(.white)
                                 .shadow(color: .black.opacity(0.9), radius: 2, y: 1)
                                 .accessibilityAddTraits(model.escapeArmed ? .updatesFrequently : [])
@@ -118,7 +118,11 @@ struct BreakOverlayView: View {
                 Button {
                     model.skipBreak()
                 } label: {
-                    Label("Skip break", systemImage: "forward")
+                    Label {
+                        Text("Skip break").bold()
+                    } icon: {
+                        Image(systemName: "forward")
+                    }
                 }
                 Button {
                     model.snooze(minutes: 5)
