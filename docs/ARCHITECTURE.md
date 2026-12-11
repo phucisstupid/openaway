@@ -113,6 +113,7 @@ The dashboard uses `NSSplitViewController` with a full-height sidebar
 `NSSplitViewItem`, compact settings groups, and Swift Charts. AppKit owns the
 sidebar material, rounded glass on macOS 26+, and native window-control layout.
 The sidebar header and detail form sit just below the standard title bar.
+An inset divider separates the app icon and name from the navigation list.
 The 200-point sidebar uses a native SwiftUI `List(selection:)` with `.sidebar`
 style for General, Breaks, Wellness Reminders, Automation, Keyboard Shortcuts,
 Activity, and About. General opens by default. It groups the focus timer,

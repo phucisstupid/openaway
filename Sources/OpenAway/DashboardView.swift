@@ -37,7 +37,7 @@ struct DashboardSidebarView: View {
     @ObservedObject var model: AppModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 7) {
                 Image(nsImage: NSApp.applicationIconImage)
                     .resizable().scaledToFit().frame(width: 31, height: 31)
@@ -49,10 +49,14 @@ struct DashboardSidebarView: View {
             .padding(.horizontal, 16)
             .padding(.top, 4)
 
+            Divider()
+                .padding(.horizontal, 16)
+
             List(selection: $model.selectedPage) {
                 ForEach(DashboardView.pages, id: \.id) { page in
                     Label(page.title, systemImage: page.symbol)
                         .lineLimit(1)
+                        .frame(minHeight: 30)
                         .tag(page.id)
                         .help(page.title)
                 }
