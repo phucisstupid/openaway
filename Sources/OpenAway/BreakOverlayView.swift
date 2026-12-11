@@ -222,6 +222,7 @@ struct WellnessReminderView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 }
             }
+            .frame(width: 280, alignment: .leading)
             HStack(spacing: 8) {
                 Button("Start now") { model.startBreak(kind: model.engine.currentBreakKind) }
                     .buttonStyle(PrimaryButtonStyle())
@@ -236,9 +237,11 @@ struct WellnessReminderView: View {
                 }
             }
             .controlSize(.large).breakButtonShape()
+            .fixedSize()
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.12), value: hoveredMinutes)
         }
-        .padding(20).frame(width: 460, alignment: .leading).nativeGlass(cornerRadius: 28)
+        .padding(20)
+        .nativeGlass(cornerRadius: 28)
         .onDisappear { hoveredMinutes = nil }
     }
 

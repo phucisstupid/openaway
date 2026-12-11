@@ -91,6 +91,7 @@ lid openings and space between the eyes. Posture shows a minimal seated figure
 on a fixed chair, straightening its back in 0.8 seconds, then holding upright.
 Both use the same gradient and dark strokes. Reduce Motion keeps both icons still.
 The advance break popup stays at the top center during the warning and wait.
+Its message wraps above a single row of full-size Start now and snooze buttons.
 Its SwiftUI content uses an active control appearance so enabled buttons stay
 readable even though the panel does not take focus. Changes between the icon and
 advance popup resize and reposition the same panel.

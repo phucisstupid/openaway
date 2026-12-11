@@ -251,7 +251,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
         if reminderPanel == nil {
             let panel = ReminderPanel(
-                contentRect: NSRect(x: 0, y: 0, width: 460, height: 180),
+                contentRect: .zero,
                 styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
             panel.isFloatingPanel = true
             panel.hidesOnDeactivate = false
