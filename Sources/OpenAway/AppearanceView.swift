@@ -1,25 +1,21 @@
 import SwiftUI
 
-struct AppearanceView: View {
+struct AppearanceSection: View {
     @ObservedObject var model: AppModel
 
     var body: some View {
-        Form {
-            Section("Application") {
-                Picker("Mode", selection: $model.settings.appearance) {
+        Section("Appearance") {
+            LabeledContent("Color scheme") {
+                Picker("Color scheme", selection: $model.settings.appearance) {
                     Text("System").tag("system")
                     Text("Light").tag("light")
                     Text("Dark").tag("dark")
-                }.pickerStyle(.segmented)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 220)
             }
-            Section("Break screen") {
-                ExperienceView(model: model)
-            }
+            Toggle("Show countdown in the menu bar", isOn: $model.settings.showCountdownInMenuBar)
         }
-        .formStyle(.grouped)
-        .scrollContentBackground(.hidden)
-        .scrollIndicators(.automatic)
-        .buttonStyle(.bordered)
-        .controlSize(.regular)
     }
 }

@@ -4,121 +4,160 @@ import SwiftUI
 
 struct InsightsView: View {
     @ObservedObject var model: AppModel
+    @Environment(\.colorScheme) private var colorScheme
     @ViewState private var showingClear = false
-    private var days: [Date] {
-        (0..<7).reversed().compactMap {
-            Calendar.current.date(byAdding: .day, value: -$0, to: Calendar.current.startOfDay(for: Date()))
-        }
+
+    private struct DailyBreaks: Identifiable {
+        let date: Date
+        let completed: Int
+        var id: Date { date }
     }
+
+    private var dataColor: Color { colorScheme == .dark ? Color(hex: 0x69d8be) : Color(hex: 0x15705f) }
+
     var body: some View {
-        let days = self.days
-        let counts = days.map { model.completedCount(on: $0) }
-        let weekly = counts.reduce(0, +)
-        let maximum = max(4, counts.max() ?? 0)
-        let recent = model.recentBreaks
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
         let streak = model.streakDays
-        let rest = model.restedTodaySeconds
-        let restLabel = rest < 60 ? "\(rest) sec" : "\(rest / 60)m \(rest % 60)s"
+        let week = (0..<7).reversed().compactMap { offset in
+            calendar.date(byAdding: .day, value: -offset, to: today).map {
+                DailyBreaks(date: $0, completed: model.completedCount(on: $0))
+            }
+        }
         Form {
             Section {
-                LabeledContent("Completed today", value: "\(model.completedToday)")
-                    .accessibilityElement(children: .combine)
-                LabeledContent("Rest today", value: restLabel)
-                    .accessibilityElement(children: .combine)
-                LabeledContent("Current streak", value: "\(streak) \(streak == 1 ? "day" : "days")")
-                    .accessibilityElement(children: .combine)
-            } header: {
-                Text("Summary")
-            } footer: {
-                Text("Only completed breaks count toward totals and your streak.")
-            }
-
-            Section("Last 7 days") {
-                VStack(alignment: .leading, spacing: 16) {
-                    LabeledContent("Completed breaks", value: "\(weekly) total")
-                    Chart(days, id: \.self) { day in
-                        BarMark(x: .value("Day", day, unit: .day), y: .value("Breaks", model.completedCount(on: day)))
-                            .foregroundStyle(
-                                Calendar.current.isDateInToday(day) ? Color.accentColor : Color.accentColor.opacity(0.4)
-                            )
-                            .cornerRadius(3)
-                    }
-                    .chartYScale(domain: 0...maximum)
-                    .chartXAxis {
-                        AxisMarks(values: .stride(by: .day)) { _ in
-                            AxisValueLabel(format: .dateTime.weekday(.abbreviated))
-                        }
-                    }
-                    .chartYAxis {
-                        AxisMarks(values: Array(stride(from: 0, through: maximum, by: max(1, (maximum + 3) / 4))))
-                    }
-                    .frame(height: 160)
-                    .accessibilityLabel("Completed breaks over the last seven days")
-                    if weekly == 0 {
-                        Text("Completed breaks will appear here.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
+                HStack(alignment: .top, spacing: 12) {
+                    metric("Breaks taken", value: String(model.completedToday))
+                    metric("Rest time", value: activityDuration(TimeInterval(model.restedTodaySeconds)))
+                    metric("Current streak", value: "\(streak) \(streak == 1 ? "day" : "days")")
                 }
                 .padding(.vertical, 8)
-            }
-
-            Section {
-                if recent.isEmpty {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("No breaks yet")
-                            Text("Take a break to start your history.")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button("Take an eye break") { model.startBreak() }
-                    }
-                } else {
-                    ForEach(recent) { record in
-                        HStack(spacing: 12) {
-                            Image(systemName: record.kind == .long ? "figure.walk" : "eye")
-                                .foregroundStyle(.secondary)
-                                .frame(width: 20)
-                                .accessibilityHidden(true)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(record.kind == .long ? "Long break" : "Eye break")
-                                Text(record.date, format: .dateTime.month(.abbreviated).day().hour().minute())
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Text(timeString(record.durationSeconds))
-                                .monospacedDigit().foregroundStyle(.secondary)
-                                .frame(width: 60, alignment: .trailing)
-                            Text(record.completed ? "Completed" : "Ended early")
-                                .font(.caption).foregroundStyle(.secondary)
-                                .frame(width: 88, alignment: .trailing)
-                        }
-                        .padding(.vertical, 4)
-                        .accessibilityElement(children: .combine)
-                    }
-                }
             } header: {
-                Text("Recent breaks")
-            } footer: {
-                Text("Break history is stored only on this Mac.")
+                Text("Today")
             }
-
-            Section {
-                Button("Clear History…") { showingClear = true }
-                    .disabled(model.records.isEmpty)
-            } footer: {
-                Text("Clearing history also resets your statistics.")
-            }
+            weeklyBreaks(week, selected: today)
+            recentBreaks
+            activityData
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
         .scrollIndicators(.automatic)
         .buttonStyle(.bordered)
-        .alert("Clear all break history?", isPresented: $showingClear) {
+        .alert("Clear all activity history?", isPresented: $showingClear) {
             Button("Cancel", role: .cancel) {}
-            Button("Clear history", role: .destructive) { model.clearHistory() }
+            Button("Clear History", role: .destructive) { model.clearHistory() }
         } message: {
-            Text("This permanently removes your activity and resets your statistics. This cannot be undone.")
+            Text("This permanently removes your break history and resets your statistics.")
         }
     }
+
+    private func metric(_ label: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(value)
+                .font(.title3.weight(.semibold).monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+            Text(label).font(.caption).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+        .accessibilityValue(value)
+    }
+
+    @ViewBuilder
+    private func weeklyBreaks(_ week: [DailyBreaks], selected: Date) -> some View {
+        let total = week.reduce(0) { $0 + $1.completed }
+        if total > 0 {
+            let mostInDay = week.map(\.completed).max() ?? 0
+            let step = max(1, (mostInDay + 3) / 4)
+            let limit = step * 4
+            Section("Last 7 days") {
+                VStack(alignment: .leading, spacing: 12) {
+                    LabeledContent("Completed breaks", value: String(total))
+                    Chart(week) { day in
+                        BarMark(
+                            x: .value("Day", day.date, unit: .day),
+                            y: .value("Completed breaks", day.completed)
+                        )
+                        .foregroundStyle(dataColor.opacity(day.date == selected ? 1 : 0.5))
+                        .cornerRadius(3)
+                        .accessibilityLabel(Text(day.date, format: .dateTime.weekday(.wide).month().day()))
+                        .accessibilityValue(
+                            day.completed == 1 ? "1 completed break" : "\(day.completed) completed breaks")
+                    }
+                    .chartYScale(domain: 0...limit)
+                    .chartXAxis {
+                        AxisMarks(values: week.map(\.date)) {
+                            AxisValueLabel(format: .dateTime.weekday(.abbreviated), centered: true)
+                        }
+                    }
+                    .chartYAxis {
+                        AxisMarks(position: .leading, values: Array(stride(from: 0, through: limit, by: step))) {
+                            AxisGridLine()
+                            AxisValueLabel()
+                        }
+                    }
+                    .frame(height: 126)
+                    .accessibilityLabel("Completed breaks over the last seven days")
+                }
+                .padding(.vertical, 6)
+            }
+        }
+    }
+
+    private var recentBreaks: some View {
+        Section("Recent breaks") {
+            let recent = model.recentBreaks
+            if recent.isEmpty {
+                HStack {
+                    Text("No breaks recorded yet.").foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Take an eye break") { model.startBreak() }
+                        .disabled(model.engine.phase == .resting || model.isPreviewing)
+                }
+            } else {
+                ForEach(recent) { record in
+                    let long = record.kind == .long
+                    HStack(spacing: 10) {
+                        Image(systemName: long ? "figure.walk" : "eye")
+                            .foregroundStyle(record.completed ? dataColor : .secondary)
+                            .frame(width: 21)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(long ? "Long break" : "Eye break")
+                            Text(record.date, format: .dateTime.month(.abbreviated).day().hour().minute())
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 12)
+                        VStack(alignment: .trailing, spacing: 3) {
+                            Text(activityDuration(TimeInterval(record.durationSeconds)))
+                                .font(.subheadline.weight(.medium).monospacedDigit())
+                            Text(record.completed ? "Completed" : "Ended early")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .padding(.vertical, 3)
+                    .accessibilityElement(children: .combine)
+                }
+            }
+        }
+    }
+
+    private var activityData: some View {
+        Section {
+            Button("Clear History…", role: .destructive) { showingClear = true }
+                .disabled(model.records.isEmpty)
+        } header: {
+            Text("Activity data")
+        } footer: {
+            Text("Break history is stored only on this Mac.")
+        }
+    }
+
+}
+
+private func activityDuration(_ seconds: TimeInterval) -> String {
+    Duration.seconds(seconds).formatted(.units(allowed: [.hours, .minutes, .seconds], maximumUnitCount: 2))
 }

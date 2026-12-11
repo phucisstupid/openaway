@@ -153,7 +153,7 @@ struct BreakBackgroundView: View {
                 }.clipped()
                     .overlay {
                         LinearGradient(
-                            colors: [.black.opacity(0.45), .black.opacity(0.65)], startPoint: .top, endPoint: .bottom)
+                            colors: [.black.opacity(0.08), .black.opacity(0.36)], startPoint: .top, endPoint: .bottom)
                     }
             } else {
                 DesktopBlurView()

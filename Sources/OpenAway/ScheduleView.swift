@@ -1,21 +1,11 @@
-import AppKit
+import OpenAwayCore
 import SwiftUI
 
 struct ScheduleView: View {
     @ObservedObject var model: AppModel
-    @ViewState private var showingReset = false
     var body: some View {
         Form {
-            screenBreaks
-            longBreaks
-            smartPause
-            excludedApps
-            general
-            Section {
-                Button("Reset to Defaults…") { showingReset = true }
-            } footer: {
-                note("Restores all preferences. Your break history is kept.")
-            }
+            timing
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
@@ -23,117 +13,76 @@ struct ScheduleView: View {
         .toggleStyle(.switch)
         .buttonStyle(.bordered)
         .controlSize(.regular)
-        .alert("Reset settings to defaults?", isPresented: $showingReset) {
-            Button("Cancel", role: .cancel) {}
-            Button("Reset to Defaults") { model.resetSettings() }
-        } message: {
-            Text(
-                "Restore the default routine, appearance, reminders, focus apps, and login preference. Your break history will be kept."
-            )
-        }
     }
 
-    private var screenBreaks: some View {
+    private var timing: some View {
         Section {
-            NumberPreference(title: "Show breaks after", value: $model.settings.breakIntervalMinutes, range: 1...180)
+            BreakCycleSummary(settings: model.settings)
+            NumberPreference(title: "Focus interval", value: $model.settings.breakIntervalMinutes, range: 1...180)
             NumberPreference(
-                title: "Break duration", value: $model.settings.breakDurationSeconds, range: 5...600, unit: "seconds",
-                step: 5)
-        } header: {
-            Text("Breaks")
-        } footer: {
-            note("Breaks give you a 5-second heads-up and start after 3 seconds without typing or mouse activity.")
-        }
-    }
-
-    private var longBreaks: some View {
-        Section("Long breaks") {
-            Toggle("Enable long breaks", isOn: $model.settings.longBreakEnabled)
-            NumberPreference(
-                title: "Take a long break after", value: $model.settings.longBreakEvery, range: 1...12,
-                unit: "eye breaks"
-            )
+                title: "Eye break duration", value: $model.settings.breakDurationSeconds,
+                range: 5...600, unit: "seconds", step: 5)
+            Toggle("Include long breaks", isOn: $model.settings.longBreakEnabled)
+            Group {
+                NumberPreference(
+                    title: "Long break after", value: $model.settings.longBreakEvery, range: 1...12,
+                    unit: "eye breaks")
+                NumberPreference(
+                    title: "Long break duration", value: $model.settings.longBreakDurationMinutes, range: 1...60)
+            }
             .disabled(!model.settings.longBreakEnabled)
-            NumberPreference(
-                title: "Long break duration", value: $model.settings.longBreakDurationMinutes, range: 1...60
-            )
-            .disabled(!model.settings.longBreakEnabled)
-        }
-    }
-
-    private var general: some View {
-        Section("Application") {
-            Toggle("Launch at login", isOn: $model.settings.launchAtLogin)
-            if let error = model.launchAtLoginError {
-                Text(error).font(.caption).foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Toggle("Show countdown in menu bar", isOn: $model.settings.showCountdownInMenuBar)
-            Toggle("Play break sounds", isOn: $model.settings.soundEnabled)
-        }
-    }
-
-    private var smartPause: some View {
-        Section {
-            Toggle("Pause during meetings", isOn: $model.settings.pauseForMeetings)
-            Toggle("Pause while watching video", isOn: $model.settings.pauseForVideo)
-            Toggle("Pause when I’m away", isOn: $model.settings.idlePauseEnabled)
-            NumberPreference(title: "Idle after", value: $model.settings.idleThresholdMinutes, range: 1...60)
-                .disabled(!model.settings.idlePauseEnabled)
-            Toggle("Start a fresh timer when I return", isOn: $model.settings.resetAfterIdle)
-                .disabled(!model.settings.idlePauseEnabled)
         } header: {
-            Text("Automatic pauses")
+            Text("Break timing")
         } footer: {
-            note(
-                "Meetings use microphone or camera activity. Video detection uses audio from supported apps and browsers. Muted video can be missed, and browser audio can pause the timer."
-            )
+            Text("Scheduled breaks give you five seconds’ notice and then wait for three seconds of inactivity.")
         }
     }
 
-    private var excludedApps: some View {
-        Section {
-            if model.settings.excludedBundleIDs.isEmpty {
-                Text("No apps added").foregroundStyle(.secondary)
-            }
-            ForEach(model.settings.excludedBundleIDs, id: \.self) { id in
-                HStack {
-                    Text(appName(id)).fixedSize(horizontal: false, vertical: true)
-                    Spacer()
-                    Button {
-                        model.removeExcludedApp(id)
-                    } label: {
-                        Image(systemName: "minus.circle")
-                    }
-                    .buttonStyle(.borderless).help("Remove \(appName(id))")
-                    .accessibilityLabel("Remove \(appName(id))")
-                }
-            }
-            Button {
-                model.addExcludedApp()
-            } label: {
-                Label("Add an app…", systemImage: "plus")
-            }
-        } header: {
-            Text("Pause in apps")
-        } footer: {
-            note("Pause reminders while one of these apps is in front.")
-        }
-    }
-
-    private func note(_ text: String) -> some View {
-        Text(text).font(.caption).foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-    }
-    private func appName(_ bundleID: String) -> String {
-        NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)?.deletingPathExtension().lastPathComponent
-            ?? bundleID
-    }
 }
 
-func pageHeading(_ title: String, subtitle: String) -> some View {
-    VStack(alignment: .leading, spacing: 8) {
-        Text(title).font(.largeTitle.bold())
-        Text(subtitle).foregroundStyle(.secondary)
+private struct BreakCycleSummary: View {
+    let settings: AppSettings
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let eyeBreaks = settings.longBreakEnabled ? settings.longBreakEvery : 1
+        let eyeSeconds = eyeBreaks * settings.breakDurationSeconds
+        let longSeconds = settings.longBreakEnabled ? settings.longBreakDurationMinutes * 60 : 0
+        let duration = Duration.seconds(eyeSeconds + longSeconds)
+            .formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated))
+        let eyeColor = colorScheme == .dark ? Color(hex: 0x88C9B6) : Color(hex: 0x367F70)
+        let longColor = colorScheme == .dark ? Color(hex: 0xB7A7D6) : Color(hex: 0x81709D)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Rest per cycle").font(.headline)
+                Spacer()
+                Text(duration).font(.system(.title3, design: .rounded).weight(.medium)).monospacedDigit()
+            }
+            GeometryReader { geometry in
+                let gap: CGFloat = 3
+                let gaps = eyeBreaks - 1 + (longSeconds > 0 ? 1 : 0)
+                let available = max(0, geometry.size.width - gap * CGFloat(gaps))
+                let eyeWidth = available * CGFloat(settings.breakDurationSeconds) / CGFloat(eyeSeconds + longSeconds)
+                HStack(spacing: gap) {
+                    ForEach(0..<eyeBreaks, id: \.self) { _ in
+                        Capsule().fill(eyeColor).frame(width: eyeWidth)
+                    }
+                    if longSeconds > 0 { Capsule().fill(longColor) }
+                }
+            }
+            .frame(height: 7)
+            .accessibilityHidden(true)
+            HStack(spacing: 14) {
+                Label(eyeBreaks == 1 ? "1 eye break" : "\(eyeBreaks) eye breaks", systemImage: "eye")
+                    .foregroundStyle(eyeColor)
+                if longSeconds > 0 {
+                    Label("1 long break", systemImage: "figure.walk")
+                        .foregroundStyle(longColor)
+                }
+            }
+            .font(.caption.weight(.medium))
+        }
+        .padding(.vertical, 7)
+        .accessibilityElement(children: .combine)
     }
 }

@@ -3,31 +3,34 @@ import SwiftUI
 
 struct AboutView: View {
     var body: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 16) {
             Image(nsImage: NSApp.applicationIconImage)
                 .resizable()
                 .scaledToFit()
-                .frame(width: 88, height: 88)
+                .frame(width: 78, height: 78)
                 .accessibilityHidden(true)
 
-            VStack(spacing: 4) {
-                Text("OpenAway").font(.title2.weight(.semibold))
-                Text(version).font(.caption).foregroundStyle(.secondary)
+            VStack(spacing: 5) {
+                Text("OpenAway").font(.system(size: 32, weight: .medium, design: .serif))
+                    .accessibilityAddTraits(.isHeader)
+                Text(version).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
             }
 
-            Text("A break reminder for macOS.")
+            Text("An independent break reminder for macOS.")
                 .foregroundStyle(.secondary)
 
             Link(destination: URL(string: "https://github.com/phucisstupid/openaway")!) {
-                Label("phucisstupid/openaway", systemImage: "arrow.up.right.square")
+                HStack(spacing: 5) {
+                    Text("View on GitHub")
+                    Image(systemName: "arrow.up.right").font(.caption.weight(.semibold))
+                }
             }
-            .help("View OpenAway on GitHub")
-            .padding(.top, 8)
+            .buttonStyle(SecondaryButtonStyle())
+            .help("phucisstupid/openaway")
 
-            Text("MIT License. Independent project.")
+            Text("MIT License")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-                .padding(.top, 12)
         }
         .multilineTextAlignment(.center)
         .padding(32)

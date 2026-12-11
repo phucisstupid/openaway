@@ -78,8 +78,10 @@ The menu bar button updates its title and tooltip only when their text changes,
 avoiding redundant native layout and redraw work on the half-second pulse.
 
 Blur mode uses an active `NSVisualEffectView` with `behindWindow` blending in clear,
-nonopaque break windows. The desktop is never captured. The message and countdown
-sit in the center, with glass actions along the bottom. The reminder panel cannot
+nonopaque break windows. The desktop is never captured. The centered glass panel holds the break type, message, and countdown.
+On large displays the panel grows to 860 points wide, with a headline up to 78
+points and a 70-point countdown. Compact displays use smaller type and insets.
+The current time sits above the panel and break controls sit below it. The reminder panel cannot
 become key or main, keeping the foreground application's typing focus.
 Blink and posture reminders show only a circular gradient icon at the center of
 the current display and let clicks pass through. Native SwiftUI paths animate a
@@ -111,27 +113,22 @@ The dashboard uses `NSSplitViewController` with a full-height sidebar
 `NSSplitViewItem`, compact settings groups, and Swift Charts. AppKit owns the
 sidebar material, rounded glass on macOS 26+, and native window-control layout.
 The 200-point sidebar uses a native SwiftUI `List(selection:)` with `.sidebar`
-style for General, Wellness Reminders, Appearance, Keyboard Shortcuts, Activity,
-and About, with single-line labels. General is the startup and default page.
-Standard `Label` controls use SF Symbols with system icon sizing and row spacing;
-macOS owns selection highlighting, keyboard navigation, and row insets. General
-contains routine and application preferences in a native grouped `Form`, with all
-sections expanded. Wellness Reminders sits directly below General in the sidebar
-and contains separate Blink and Posture sections with toggles, intervals, and
-previews in its own grouped form. Dependent controls stay visible and are disabled
-when their feature is off.
-Numeric rows use native `LabeledContent` for label alignment.
-Appearance contains native segmented controls for Mode (System/Light/Dark) and
-Background (Blur Desktop/Image), plus the message and preview.
+style for General, Breaks, Wellness Reminders, Automation, Keyboard Shortcuts,
+Activity, and About. General opens by default. It groups the focus timer,
+appearance, break screen, sounds, and application preferences. The break screen
+miniature uses the same panel as a full-screen preview and supports short and
+long breaks. Breaks groups interval and duration controls, Wellness Reminders
+groups blink and posture controls, and Automation holds automatic pause settings.
+Each page uses native controls and keeps dependent fields visible when disabled.
 Image shows choose/change image controls and a continuous native slider without
 tick marks that updates the blur live and saves the selected amount. The zero
 endpoint is labeled None.
 Keyboard Shortcuts lists the app's
 commands in their own grouped forms. About shows the app identity, version from
 the bundle, a short description, and a native link to the OpenAway GitHub repository.
-Activity uses a native grouped `Form`: Summary shows completed breaks today,
-rest time today, and the current streak; Last 7 days shows a completed-break chart;
-Recent breaks shows the latest eight records with aligned duration and status.
+Activity shows today's completed breaks, rest time, and current streak. A weekly
+chart appears when at least one break was completed in the last seven days.
+Recent breaks shows up to eight records with their durations and statuses.
 Totals count completed breaks, while recent history also includes breaks ended
 early. The final form group contains Clear History…, which requires destructive
 confirmation and is disabled when history is empty.
@@ -162,15 +159,16 @@ executes those same test bodies with a Foundation assertion adapter when the
 installed Command Line Tools do not include XCTest. It fails on any assertion
 or undiscoverable test class; it is not a general-purpose XCTest replacement.
 
-The bundled executable's `--smoke-test` uses transient settings/history and checks
-real dashboard, reminder, and overlay lifecycles, including preview expiry. It also
+The bundled executable's `--smoke-test` checks transient app models and exits
+before SwiftUI starts the window system. `--smoke-test --show-windows` also
+checks real dashboard, reminder, and overlay lifecycles, including preview expiry. It
 checks break entrance fades and dismissal during the transition, and simulates
 sleep, lock, and foreground exclusion transitions. ActivityMonitor uses
 passive CoreAudio/AVFoundation metadata; video classification
 is an audio-based heuristic: muted video can be missed, while browser audio can
 pause reminders. The floating
 reminder panel fades/slides without activation and honors Reduce Motion.
-Interactive smoke previews keep the half-second pulse and fade animations running
+Interactive smoke previews (`--smoke-test --interactive`) keep the half-second pulse and fade animations running
 so reminders expire as they do in normal use.
 
 Actual multi-monitor hardware behavior and
