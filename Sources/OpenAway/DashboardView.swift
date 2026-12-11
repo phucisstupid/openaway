@@ -28,6 +28,7 @@ struct DashboardView: View {
         .frame(maxWidth: 820)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
+        .ignoresSafeArea(.container, edges: .top)
         .preferredColorScheme(
             model.settings.appearance == "dark" ? .dark : model.settings.appearance == "light" ? .light : nil)
     }
