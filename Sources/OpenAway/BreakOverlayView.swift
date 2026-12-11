@@ -127,7 +127,11 @@ struct BreakOverlayView: View {
                 Button {
                     model.snooze(minutes: 5)
                 } label: {
-                    Label("Snooze 5 min", systemImage: "clock.arrow.circlepath")
+                    Label {
+                        Text("Snooze 5 min").bold()
+                    } icon: {
+                        Image(systemName: "clock.arrow.circlepath")
+                    }
                 }
             }
         }
