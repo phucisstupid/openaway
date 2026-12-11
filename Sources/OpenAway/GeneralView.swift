@@ -34,7 +34,7 @@ struct GeneralView: View {
                 }
             }
         }
-        .formStyle(.grouped)
+        .formStyle(SettingsFormStyle())
         .scrollContentBackground(.hidden)
         .scrollIndicators(.automatic)
         .toggleStyle(.switch)

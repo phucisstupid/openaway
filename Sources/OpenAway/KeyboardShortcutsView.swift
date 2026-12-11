@@ -17,7 +17,7 @@ struct KeyboardShortcutsView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .formStyle(.grouped)
+        .formStyle(SettingsFormStyle())
         .scrollContentBackground(.hidden)
         .scrollIndicators(.automatic)
     }

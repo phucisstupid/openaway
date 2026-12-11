@@ -17,7 +17,7 @@ struct WellnessView: View {
                 isEnabled: $model.settings.postureReminderEnabled, interval: $model.settings.postureIntervalMinutes
             ) { model.previewReminder(.posture) }
         }
-        .formStyle(.grouped)
+        .formStyle(SettingsFormStyle())
         .scrollContentBackground(.hidden)
         .scrollIndicators(.automatic)
         .toggleStyle(.switch)

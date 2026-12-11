@@ -39,7 +39,7 @@ struct InsightsView: View {
             recentBreaks
             activityData
         }
-        .formStyle(.grouped)
+        .formStyle(SettingsFormStyle())
         .scrollContentBackground(.hidden)
         .scrollIndicators(.automatic)
         .buttonStyle(.bordered)

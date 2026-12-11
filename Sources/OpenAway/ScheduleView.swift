@@ -7,7 +7,7 @@ struct ScheduleView: View {
         Form {
             timing
         }
-        .formStyle(.grouped)
+        .formStyle(SettingsFormStyle())
         .scrollContentBackground(.hidden)
         .scrollIndicators(.automatic)
         .toggleStyle(.switch)
