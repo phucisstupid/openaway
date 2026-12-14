@@ -91,12 +91,10 @@ lid openings and space between the eyes. Posture shows a minimal seated figure
 on a fixed chair, straightening its back in 0.8 seconds, then holding upright.
 Both use the same gradient and dark strokes. Reduce Motion keeps both icons still.
 The advance break popup stays at the top center during the warning and wait.
-Its message wraps above a single row of full-size Start now and snooze buttons.
-Its SwiftUI content uses an active control appearance so enabled buttons stay
-readable even though the panel does not take focus. Changes between the icon and
-advance popup resize and reposition the same panel.
-The warning's native buttons also highlight on hover, with animation disabled
-when Reduce Motion is enabled.
+A system symbol and headline show the countdown or idle state. A native control
+group keeps the three snooze choices beside the Start now button. The panel
+uses system glass or a solid background with Reduce Transparency and keeps
+the controls readable without taking keyboard focus.
 
 Desktop blur is the default background; removed landscape themes migrate to it.
 Legacy wallpaper preferences migrate to Image. Legacy User Image preferences

@@ -33,6 +33,7 @@ struct BreakOverlayView: View {
         GeometryReader { geometry in
             let size = geometry.size
             let short = size.height < 500
+            let symbolHeight: CGFloat = short ? 14 : 18
             let inset: CGFloat = short ? 14 : min(40, size.width * 0.06)
             ZStack {
                 if sampleKind != nil && !usesPicture {
@@ -43,7 +44,8 @@ struct BreakOverlayView: View {
                     BreakBackgroundView(model: model)
                 }
                 VStack(spacing: short ? 8 : 18) {
-                    clock.font(.system(size: short ? 14 : 18, weight: .medium))
+                    clock(symbolHeight: symbolHeight)
+                        .font(.system(size: symbolHeight, weight: .medium))
                         .padding(.horizontal, 13).padding(.vertical, 7)
                         .modifier(BreakSurface(cornerRadius: 18))
                     Spacer(minLength: 0)
@@ -51,7 +53,7 @@ struct BreakOverlayView: View {
                     Spacer(minLength: 0)
                     if sampleKind == nil {
                         VStack(spacing: 8) {
-                            actions.controlSize(short ? .regular : .large)
+                            actions(symbolHeight: symbolHeight).controlSize(short ? .regular : .large)
                             Text(escapeHint)
                                 .font(.caption)
                                 .foregroundStyle(.white)
@@ -99,14 +101,25 @@ struct BreakOverlayView: View {
         .modifier(BreakSurface(cornerRadius: short ? 24 : 32))
     }
 
-    private var clock: some View {
+    private func clock(symbolHeight: CGFloat) -> some View {
         TimelineView(.periodic(from: .now, by: 60)) { context in
-            Label(context.date.formatted(.dateTime.hour().minute()), systemImage: "clock")
-                .monospacedDigit()
+            Label {
+                Text(context.date.formatted(.dateTime.hour().minute())).monospacedDigit()
+            } icon: {
+                breakSymbol("clock", height: symbolHeight)
+            }
         }
     }
 
-    private var actions: some View {
+    private func breakSymbol(_ name: String, height: CGFloat) -> some View {
+        Image(systemName: name)
+            .resizable()
+            .scaledToFit()
+            .frame(height: height)
+            .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func actions(symbolHeight: CGFloat) -> some View {
         HStack(spacing: 8) {
             if model.isPreviewing {
                 Button {
@@ -121,7 +134,7 @@ struct BreakOverlayView: View {
                     Label {
                         Text("Skip break").bold()
                     } icon: {
-                        Image(systemName: "forward")
+                        breakSymbol("forward", height: symbolHeight)
                     }
                 }
                 Button {
@@ -130,7 +143,7 @@ struct BreakOverlayView: View {
                     Label {
                         Text("Snooze 5 min").bold()
                     } icon: {
-                        Image(systemName: "clock.arrow.circlepath")
+                        breakSymbol("clock.arrow.circlepath", height: symbolHeight)
                     }
                 }
             }
@@ -178,9 +191,7 @@ struct BreakScreenMiniature: View {
 
 struct WellnessReminderView: View {
     @ObservedObject var model: AppModel
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorScheme) private var colorScheme
-    @ViewState private var hoveredMinutes: Int?
+
     var body: some View {
         Group {
             if model.isShowingHeadsUp && !model.isReminderPreview {
@@ -204,59 +215,52 @@ struct WellnessReminderView: View {
     }
 
     private var headsUp: some View {
-        let waiting = model.engine.remainingSeconds <= 0
-        return VStack(alignment: .leading, spacing: 18) {
-            HStack(spacing: 15) {
-                Image(systemName: waiting ? "pause" : "clock")
-                    .font(.system(size: 25, weight: .medium)).foregroundStyle(.white)
-                    .frame(width: 48, height: 48)
-                    .background(
-                        LinearGradient(
-                            colors: [Color.pink.opacity(0.65), Color.pink], startPoint: .topLeading,
-                            endPoint: .bottomTrailing), in: Circle()
-                    )
+        let seconds = model.engine.remainingSeconds
+        let waiting = seconds <= 0
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: waiting ? "pause.circle" : "timer")
+                    .font(.title2)
+                    .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(waiting ? "Waiting for a pause" : timeString(model.engine.remainingSeconds))
-                        .font(.system(size: 23, weight: .semibold)).monospacedDigit()
-                        .accessibilityLabel(
-                            waiting ? "Waiting for a pause" : "Break in \(model.engine.remainingSeconds) seconds")
+                    Text(waiting ? "Waiting for a pause" : "Break in \(seconds)s")
+                        .font(.headline)
+                        .monospacedDigit()
+                        .accessibilityAddTraits(.isHeader)
+                        .accessibilityLabel(waiting ? "Waiting for a pause" : "Break in \(seconds) seconds")
                     Text(
                         waiting
                             ? "Starts after 3 seconds without typing or mouse activity."
-                            : "Almost time. Finish your thought—we’ll wait for a pause."
+                            : "Your break will wait until you stop typing or using the mouse."
                     )
-                    .font(.system(size: 13)).foregroundStyle(.secondary)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2, reservesSpace: true)
                     .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .frame(width: 280, alignment: .leading)
-            HStack(spacing: 8) {
-                Button("Start now") { model.startBreak(kind: model.engine.currentBreakKind) }
-                    .buttonStyle(PrimaryButtonStyle())
-                    .brightness(hoveredMinutes == 0 ? hoverBrightness : 0)
-                    .onHover { if $0 || hoveredMinutes == 0 { hoveredMinutes = $0 ? 0 : nil } }
-                ForEach([1, 5, 15], id: \.self) { minutes in
-                    Button("+\(minutes)m") { model.snooze(minutes: minutes) }
-                        .buttonStyle(SecondaryButtonStyle())
-                        .brightness(hoveredMinutes == minutes ? hoverBrightness : 0)
-                        .onHover { if $0 || hoveredMinutes == minutes { hoveredMinutes = $0 ? minutes : nil } }
-                        .accessibilityLabel("Snooze \(minutes) minutes")
+            Divider()
+            HStack {
+                ControlGroup {
+                    ForEach([1, 5, 15], id: \.self) { minutes in
+                        Button("+\(minutes)m") { model.snooze(minutes: minutes) }
+                            .accessibilityLabel("Snooze \(minutes) minutes")
+                    }
                 }
-            }
-            .controlSize(.large).breakButtonShape()
-            .fixedSize()
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.12), value: hoveredMinutes)
-        }
-        .padding(20)
-        .nativeGlass(cornerRadius: 28)
-        .onDisappear { hoveredMinutes = nil }
-    }
+                .fixedSize()
 
-    private var hoverBrightness: Double {
-        let dark =
-            model.settings.appearance == "dark" || (model.settings.appearance == "system" && colorScheme == .dark)
-        return dark ? 0.08 : -0.05
+                Spacer(minLength: 12)
+
+                Button("Start now") { model.startBreak(kind: model.engine.currentBreakKind) }
+                    .buttonStyle(.borderedProminent)
+                    .fixedSize()
+            }
+            .controlSize(.regular)
+        }
+        .frame(width: 250, alignment: .leading)
+        .padding(14)
+        .modifier(BreakSurface(cornerRadius: 20))
     }
 }
 
