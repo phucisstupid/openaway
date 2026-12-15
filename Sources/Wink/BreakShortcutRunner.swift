@@ -12,12 +12,8 @@ final class BreakShortcutRunner {
         let timeoutTask: Task<Void, Never>
     }
 
+    private static let timeoutNanoseconds: UInt64 = 30 * 1_000_000_000
     private var running: [BreakShortcutEvent: ActiveRun] = [:]
-    private let timeoutSeconds: TimeInterval
-
-    init(timeoutSeconds: TimeInterval = 30) {
-        self.timeoutSeconds = timeoutSeconds
-    }
 
     func run(_ name: String, event: BreakShortcutEvent, completion: @escaping @MainActor @Sendable (String) -> Void) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -45,9 +41,8 @@ final class BreakShortcutRunner {
                         : "Couldn’t run \(trimmed). Check its name and permissions in Shortcuts.")
             }
         }
-        let timeoutNanoseconds = UInt64(max(0.1, timeoutSeconds) * 1_000_000_000)
         let timeoutTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+            try? await Task.sleep(nanoseconds: Self.timeoutNanoseconds)
             guard !Task.isCancelled, let self, self.running[event]?.id == runID else { return }
             let active = self.running.removeValue(forKey: event)
             if active?.process.isRunning == true {

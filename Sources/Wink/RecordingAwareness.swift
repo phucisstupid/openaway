@@ -49,13 +49,6 @@ struct RecordingAwareness: Equatable {
         }
         return false
     }
-
-    @MainActor
-    static func observeDisplayReconfiguration(
-        _ handler: @escaping @MainActor @Sendable () -> Void
-    ) -> DisplayConfigurationObserver {
-        DisplayConfigurationObserver(handler: handler)
-    }
 }
 
 @MainActor

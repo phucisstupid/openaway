@@ -47,12 +47,6 @@ struct BrowserDomainReport: Codable {
     let date: Date
     let hostname: String
     let changedAt: Date?
-
-    init(date: Date, hostname: String, changedAt: Date? = nil) {
-        self.date = date
-        self.hostname = hostname
-        self.changedAt = changedAt
-    }
 }
 
 struct BrowserBridgeFiles {
@@ -267,20 +261,17 @@ final class BrowserBridge {
 
             for browser in [SupportedBrowser.chrome, .firefox] {
                 try BrowserConnection.register(browser, applicationSupport: support)
-                guard BrowserConnection.isRegistered(browser, applicationSupport: support),
-                    BrowserConnection.registrationStatus(browser, applicationSupport: support) == .connected
+                guard BrowserConnection.registrationStatus(browser, applicationSupport: support) == .connected
                 else { return false }
             }
             let movedExecutable = support.appendingPathComponent("MovedWink")
             guard
                 BrowserConnection.registrationStatus(
-                    .chrome, applicationSupport: support, executable: movedExecutable) == .needsReconnect,
-                !BrowserConnection.isRegistered(.chrome, applicationSupport: support, executable: movedExecutable)
+                    .chrome, applicationSupport: support, executable: movedExecutable) == .needsReconnect
             else { return false }
             try BrowserConnection.unregister(.firefox, applicationSupport: support)
-            guard !BrowserConnection.isRegistered(.firefox, applicationSupport: support),
-                BrowserConnection.registrationStatus(.firefox, applicationSupport: support) == .notConnected,
-                BrowserConnection.isRegistered(.chrome, applicationSupport: support)
+            guard BrowserConnection.registrationStatus(.firefox, applicationSupport: support) == .notConnected,
+                BrowserConnection.registrationStatus(.chrome, applicationSupport: support) == .connected
             else { return false }
             let now = Date()
             var preferences = BrowserPreferences()

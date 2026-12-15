@@ -101,13 +101,11 @@ public struct AppSettings: Codable, Equatable, Sendable {
         browser.normalize()
         breakStartShortcut = String(breakStartShortcut.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))
         breakEndShortcut = String(breakEndShortcut.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))
-        var acceptedShortcuts: [ShortcutBinding] = []
         globalShortcuts = ShortcutAction.allCases.reduce(into: [:]) { accepted, action in
             guard let binding = globalShortcuts[action.rawValue], binding.isValid,
-                !acceptedShortcuts.contains(where: { $0.matches(binding) })
+                !accepted.values.contains(where: { $0.matches(binding) })
             else { return }
             accepted[action.rawValue] = binding
-            acceptedShortcuts.append(binding)
         }
         breakIntervalMinutes = min(max(breakIntervalMinutes, 1), 180)
         breakDurationSeconds = min(max(breakDurationSeconds, 5), 600)

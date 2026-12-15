@@ -125,9 +125,7 @@ private struct PlannedBreakEditor: View {
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Button("Save") {
-                    if NSApp?.keyWindow?.makeFirstResponder(nil) == false {
-                        NSApp?.keyWindow?.endEditing(for: nil)
-                    }
+                    NSApp?.keyWindow?.endFieldEditing()
                     plan.normalize()
                     save(plan)
                     dismiss()
@@ -254,10 +252,8 @@ struct ScheduleUsage: Codable {
         var snoozes = 0
         var advanceSkips = 0
 
-        init(date: Date, snoozes: Int = 0, advanceSkips: Int = 0) {
+        init(date: Date) {
             self.date = date
-            self.snoozes = max(0, snoozes)
-            self.advanceSkips = max(0, advanceSkips)
         }
 
         init(from decoder: Decoder) throws {
@@ -271,10 +267,7 @@ struct ScheduleUsage: Codable {
     var daily: Daily?
     var handledPlans: [UUID: Date] = [:]
 
-    init(daily: Daily? = nil, handledPlans: [UUID: Date] = [:]) {
-        self.daily = daily
-        self.handledPlans = handledPlans
-    }
+    init() {}
 
     init(from decoder: Decoder) {
         guard let values = try? decoder.container(keyedBy: CodingKeys.self) else { return }

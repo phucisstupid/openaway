@@ -113,10 +113,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     func endDashboardEditing() {
-        guard let dashboard else { return }
-        if !dashboard.makeFirstResponder(nil) {
-            dashboard.endEditing(for: nil)
-        }
+        dashboard?.endFieldEditing()
     }
 
     func showDashboard(page: String? = nil) {
@@ -206,9 +203,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window === dashboard else { return }
-        if !window.makeFirstResponder(nil) {
-            window.endEditing(for: nil)
-        }
+        endDashboardEditing()
         window.contentViewController = nil
         window.contentView = nil
     }
@@ -765,7 +760,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if model.canSkipUpcomingBreak {
             addItem("Skip Next Break", action: #selector(skipUpcoming), to: choices)
         }
-        if model.canSnooze && (model.engine.phase != .paused || model.isManuallyPaused) {
+        if model.canSnooze {
             addItem("Snooze 5 Minutes", action: #selector(snoozeFiveMinutes), to: choices)
         }
         guard !choices.items.isEmpty else { return }
@@ -1335,7 +1330,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         check(model.engine.phase == .resting && !breakWindows.isEmpty, "unlock restores break windows")
         model.snooze(minutes: 5)
         check(model.engine.phase == .focusing && breakWindows.isEmpty, "snooze closes break windows")
-        check(model.completedToday == 0, "snooze never counts a completed break")
+        check(model.completedCount(on: Date()) == 0, "snooze never counts a completed break")
         model.startBreak(kind: .long)
         model.skipBreak()
         check(breakWindows.isEmpty && model.engine.phase == .focusing, "skip closes long break windows")

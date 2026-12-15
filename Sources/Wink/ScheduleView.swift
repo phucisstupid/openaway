@@ -1,5 +1,4 @@
 import SwiftUI
-import WinkCore
 
 struct ScheduleView: View {
     @ObservedObject var model: AppModel

@@ -37,7 +37,6 @@ function fixture({ firefox = false, consent = false } = {}) {
     tab: { url: "https://name:password@Example.com/private/path?query=secret#fragment", incognito: false },
     queried: [],
     rule: { id: 1 },
-    ruleUpdates: [],
   };
   const api = {
     runtime: {
@@ -79,7 +78,6 @@ function fixture({ firefox = false, consent = false } = {}) {
     },
     declarativeNetRequest: {
       async updateSessionRules(update) {
-        model.ruleUpdates.push(update);
         if (update.addRules && model.rejectNextRule) {
           model.rejectNextRule = false;
           throw new Error("Replacement rejected");

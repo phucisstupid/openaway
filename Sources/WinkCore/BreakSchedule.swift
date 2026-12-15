@@ -8,8 +8,8 @@ public enum ScheduleDay: Int, CaseIterable, Codable, Sendable, Identifiable {
 }
 
 public struct WorkHours: Codable, Equatable, Sendable {
-    public var startMinute = 9 * 60
-    public var endMinute = 17 * 60
+    public var startMinute: Int
+    public var endMinute: Int
 
     public init(startMinute: Int = 9 * 60, endMinute: Int = 17 * 60) {
         self.startMinute = startMinute

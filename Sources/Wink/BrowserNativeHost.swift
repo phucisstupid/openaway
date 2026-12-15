@@ -133,7 +133,8 @@ enum BrowserNativeHost {
         deinit { stop() }
     }
 
-    static func run(for browser: SupportedBrowser, files: BrowserBridgeFiles = BrowserBridgeFiles()) {
+    static func run(for browser: SupportedBrowser) {
+        let files = BrowserBridgeFiles()
         let wrapper = files.wrapper(for: browser)
         guard FileManager.default.isExecutableFile(atPath: wrapper.path) else { return }
         signal(SIGPIPE, SIG_IGN)

@@ -99,13 +99,6 @@ enum BrowserConnection {
         return .connected
     }
 
-    static func isRegistered(
-        _ browser: SupportedBrowser, applicationSupport: URL = BrowserBridgeFiles.applicationSupport,
-        executable: URL? = Bundle.main.executableURL
-    ) -> Bool {
-        registrationStatus(browser, applicationSupport: applicationSupport, executable: executable) == .connected
-    }
-
     private static func wrapperExecutable(at wrapper: URL, browser: SupportedBrowser) -> String? {
         guard let handle = try? FileHandle(forReadingFrom: wrapper) else { return nil }
         defer { try? handle.close() }

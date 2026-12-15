@@ -100,7 +100,7 @@ final class ScreenTimeLogTests: XCTestCase {
         XCTAssertEqual(day.websites, ["example.com": 45, "negative.example": 0])
     }
 
-    func testMultiDaySamplesSplitExactMidnightBoundariesAndPruneCutoff() throws {
+    func testMultiDaySamplesSplitExactMidnightBoundariesAndPruneCutoff() {
         let day1 = calendar.date(from: DateComponents(year: 2026, month: 6, day: 14, hour: 0))!
         let day2 = day1.addingTimeInterval(86_400)
         let day3 = day2.addingTimeInterval(86_400)

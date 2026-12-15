@@ -1,5 +1,3 @@
-import Foundation
-
 public struct AdaptivePausePreferences: Codable, Equatable, Sendable {
     public var videoFrontmostOnly = false
     public var pauseForGames = false
@@ -15,10 +13,10 @@ public struct AdaptivePausePreferences: Codable, Equatable, Sendable {
 
     public init() {}
 
-    mutating func normalize(excludedBundleIDs: [String]) {
+    mutating func normalize(excludedBundleIDs: [String]? = nil) {
         resumeDelaySeconds = min(max(resumeDelaySeconds, 0), 300)
         idleResetThresholdMinutes = min(max(idleResetThresholdMinutes, 0), 180)
-        fullscreenOnlyBundleIDs.formIntersection(excludedBundleIDs)
+        if let excludedBundleIDs { fullscreenOnlyBundleIDs.formIntersection(excludedBundleIDs) }
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -52,7 +50,6 @@ public struct AdaptivePausePreferences: Codable, Equatable, Sendable {
             (try? values.decodeIfPresent(LossyArray<String>.self, forKey: .fullscreenOnlyBundleIDs)).map {
                 Set($0.elements)
             } ?? fullscreenOnlyBundleIDs
-        resumeDelaySeconds = min(max(resumeDelaySeconds, 0), 300)
-        idleResetThresholdMinutes = min(max(idleResetThresholdMinutes, 0), 180)
+        normalize()
     }
 }

@@ -12,6 +12,14 @@ extension ViewSpacing {
     }
 }
 
+extension NSWindow {
+    func endFieldEditing() {
+        if !makeFirstResponder(nil) {
+            endEditing(for: nil)
+        }
+    }
+}
+
 enum AppIconImage {
     @MainActor static let current: NSImage = {
         if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
@@ -228,6 +236,29 @@ struct NumberPreference: View {
         formatter.allowsFloats = false
         formatter.zeroSymbol = zeroSymbol
         return formatter
+    }
+}
+
+struct VolumePreference: View {
+    let title: String
+    let accessibilityLabel: String
+    @Binding var value: Double
+
+    var body: some View {
+        let percentage = value.formatted(.percent.precision(.fractionLength(0)))
+        LabeledContent(title) {
+            HStack {
+                Slider(value: $value)
+                    .accessibilityLabel(accessibilityLabel)
+                    .accessibilityValue(percentage)
+                Text(percentage)
+                    .font(.callout).foregroundStyle(.secondary).monospacedDigit()
+                    .frame(minWidth: 36, alignment: .trailing)
+                    .accessibilityHidden(true)
+            }
+            .frame(maxWidth: 220)
+        }
+        .accessibilityElement(children: .contain)
     }
 }
 

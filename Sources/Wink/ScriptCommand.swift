@@ -44,7 +44,7 @@ final class WinkScriptCommand: NSScriptCommand {
         case "On__": model.setRemindersEnabled(true)
         case "Off_": model.setRemindersEnabled(false)
         case "Rset":
-            guard model.canRestartCycle, !model.isPreviewing else {
+            guard model.canRestartCycle else {
                 return "The timer can’t be restarted right now."
             }
             model.restartCycle()
@@ -89,20 +89,17 @@ final class WinkScriptCommand: NSScriptCommand {
             guard let duration = durationArg, (1...10_800).contains(duration) else {
                 return "Use a delay of 1 to 10800 seconds."
             }
-            guard !model.isStopped, !model.isPreviewing, model.engine.phase != .paused || model.isManuallyPaused,
-                model.canSnooze
-            else {
+            guard !model.isPreviewing, model.canSnooze else {
                 return "No snooze is available for this break."
             }
             model.snooze(seconds: duration)
         case "Skip":
-            guard !model.isStopped, model.canSkipUpcomingBreak else {
+            guard model.canSkipUpcomingBreak else {
                 return "No upcoming break can be skipped."
             }
             model.skipUpcomingBreak()
         case "Sets":
-            model.selectedPage = "general"
-            model.showDashboard()
+            model.coordinator?.showDashboard(page: "general")
         default: return "Wink doesn’t recognize this command."
         }
         return nil
