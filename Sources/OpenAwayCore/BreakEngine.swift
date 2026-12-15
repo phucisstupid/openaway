@@ -4,6 +4,10 @@ public enum BreakKind: String, Codable, Equatable, Sendable {
     case short, long
 }
 
+public enum BreakSource: String, Codable, Equatable, Sendable {
+    case custom, planned
+}
+
 public enum SessionPhase: Equatable, Sendable {
     case focusing, preparing, resting, paused
 }
@@ -16,13 +20,20 @@ public struct BreakRecord: Codable, Identifiable, Equatable, Sendable {
     public var durationSeconds: Int
     public var kind: BreakKind
     public var completed: Bool
+    public var source: BreakSource?
+    public var title: String?
 
-    public init(id: UUID = UUID(), date: Date, durationSeconds: Int, kind: BreakKind, completed: Bool) {
+    public init(
+        id: UUID = UUID(), date: Date, durationSeconds: Int, kind: BreakKind, completed: Bool,
+        source: BreakSource? = nil, title: String? = nil
+    ) {
         self.id = id
         self.date = date
         self.durationSeconds = max(0, durationSeconds)
         self.kind = kind
         self.completed = completed
+        self.source = source
+        self.title = title
     }
 }
 
@@ -41,19 +52,36 @@ public struct BreakEngine: Sendable {
     public private(set) var settings: AppSettings
     public private(set) var phase: SessionPhase = .focusing
     public private(set) var currentBreakKind: BreakKind = .short
+    public private(set) var currentBreakSource: BreakSource?
+    public private(set) var currentBreakMessage: String?
+    public private(set) var plannedBreak: PlannedBreakOccurrence?
+    public private(set) var snoozedDurationSeconds: Int?
     public private(set) var completedBreaks = 0
     public private(set) var pauseReason: String?
+    public private(set) var isStrictBreak = false
 
     private var deadline: Date
     private var observedTime: Date
     private var timerDuration: TimeInterval
     private var shortBreaksSinceLong = 0
-    private var hasSentHeadsUp = false
     private var suspendedPhase: SessionPhase?
     private var suspendedRemaining: TimeInterval?
     private var resumeAt: Date?
 
     public var remainingSeconds: Int { Int(ceil(remainingInterval)) }
+    public var countdownDeadline: Date? {
+        phase != .paused && remainingInterval > 0 ? deadline : nil
+    }
+    public var hasPendingAutomaticBreak: Bool { effectivePhase == .preparing }
+    public var hasActiveBreak: Bool { effectivePhase == .resting }
+    public var nextBreakDurationSeconds: Int {
+        if let snoozedDurationSeconds { return snoozedDurationSeconds }
+        if let plannedBreak { return plannedBreak.plan.durationMinutes * 60 }
+        return currentBreakKind == .long ? settings.longBreakDurationMinutes * 60 : settings.breakDurationSeconds
+    }
+    public var isHoldingCompletedBreak: Bool {
+        hasActiveBreak && !isStrictBreak && remainingInterval == 0 && settings.breakPresentation.holdUntilEnded
+    }
 
     /// Elapsed fraction of the current focus or rest timer.
     public var progress: Double {
@@ -77,7 +105,9 @@ public struct BreakEngine: Sendable {
         self.deadline = now.addingTimeInterval(timerDuration)
     }
 
-    public mutating func tick(now: Date, allowAutomaticBreak: Bool = true) -> [EngineEvent] {
+    public mutating func tick(
+        now: Date, allowAutomaticBreak: Bool = true, deferRegularBreak: Bool = false
+    ) -> [EngineEvent] {
         observedTime = now
         if phase == .paused {
             guard let resumeAt, now >= resumeAt else { return [] }
@@ -87,28 +117,40 @@ public struct BreakEngine: Sendable {
         }
         switch phase {
         case .focusing, .preparing:
-            if remainingInterval <= TimeInterval(Self.headsUpSeconds), !hasSentHeadsUp {
-                hasSentHeadsUp = true
+            if deferRegularBreak, plannedBreak == nil, snoozedDurationSeconds == nil {
+                phase = .focusing
+                return []
+            }
+            if remainingInterval <= TimeInterval(Self.headsUpSeconds), phase == .focusing {
                 phase = .preparing
                 // Even a late callback must give the user the full visible warning.
+                timerDuration = max(timerDuration, TimeInterval(Self.headsUpSeconds))
                 deadline = now.addingTimeInterval(TimeInterval(Self.headsUpSeconds))
                 return [.headsUp]
             }
             if remainingInterval <= 0, allowAutomaticBreak {
-                return beginBreak(now: now, kind: nextBreakKind)
+                return startNextBreak(now: now)
             }
         case .resting:
-            if remainingInterval <= 0 {
-                let record = makeRecord(now: now, completed: true)
-                completedBreaks += 1
-                if currentBreakKind == .short { shortBreaksSinceLong += 1 } else { shortBreaksSinceLong = 0 }
-                beginFocus(now: now)
-                return [.breakFinished(record)]
+            if remainingInterval <= 0, isStrictBreak || !settings.breakPresentation.holdUntilEnded {
+                return finishBreak(now: now)
             }
         case .paused:
             break
         }
         return []
+    }
+
+    /// A warning hidden by a preview or a pause must be visible for its full duration.
+    public mutating func restartWarning(now: Date) {
+        guard hasPendingAutomaticBreak else { return }
+        observedTime = now
+        let warning = TimeInterval(Self.headsUpSeconds)
+        if phase == .paused {
+            suspendedRemaining = warning
+        } else {
+            deadline = now.addingTimeInterval(warning)
+        }
     }
 
     public mutating func updateSettings(_ settings: AppSettings, now: Date) {
@@ -118,9 +160,11 @@ public struct BreakEngine: Sendable {
         let oldSettings = self.settings
         let elapsed = timerDuration - remainingInterval
         self.settings = normalized
+        // A strict break retains its original deadline even if preferences change.
+        guard !isStrictBreak else { return }
 
         var newDuration: TimeInterval?
-        if effectivePhase == .resting {
+        if effectivePhase == .resting, currentBreakSource == nil {
             if currentBreakKind == .short, oldSettings.breakDurationSeconds != normalized.breakDurationSeconds {
                 newDuration = TimeInterval(normalized.breakDurationSeconds)
             } else if currentBreakKind == .long,
@@ -128,28 +172,26 @@ public struct BreakEngine: Sendable {
             {
                 newDuration = TimeInterval(normalized.longBreakDurationMinutes * 60)
             }
-        } else {
+        } else if effectivePhase != .resting, plannedBreak == nil, snoozedDurationSeconds == nil {
             currentBreakKind = nextBreakKind
             if oldSettings.breakIntervalMinutes != normalized.breakIntervalMinutes {
                 newDuration = TimeInterval(normalized.breakIntervalMinutes * 60)
             }
         }
         if let newDuration {
-            // Keep the announced warning and active time already spent on this timer.
-            let minimumDuration = effectivePhase == .preparing ? timerDuration : elapsed
-            timerDuration = max(newDuration, minimumDuration)
-            let remaining = max(0, timerDuration - elapsed)
+            timerDuration = newDuration
+            let remaining = max(0, newDuration - elapsed)
             if phase == .paused { suspendedRemaining = remaining } else { deadline = now.addingTimeInterval(remaining) }
         }
         if effectivePhase == .preparing, remainingInterval > TimeInterval(Self.headsUpSeconds) {
             // A longer interval can move an already announced break back into focus.
             // Re-arm the heads-up so it is announced at the new deadline as well.
             if phase == .paused { suspendedPhase = .focusing } else { phase = .focusing }
-            hasSentHeadsUp = false
         }
     }
 
     public mutating func startBreak(now: Date, kind: BreakKind = .short) -> [EngineEvent] {
+        guard !isStrictBreak else { return [] }
         observedTime = now
         // Repeated menu actions must not restart a break or create duplicate records.
         if effectivePhase == .resting {
@@ -158,19 +200,88 @@ public struct BreakEngine: Sendable {
         return beginBreak(now: now, kind: kind)
     }
 
-    public mutating func snooze(minutes: Int, now: Date) -> [EngineEvent] {
+    public mutating func startNextBreak(now: Date) -> [EngineEvent] {
+        if let duration = snoozedDurationSeconds {
+            return beginBreak(
+                now: now, kind: currentBreakKind, duration: TimeInterval(duration),
+                source: currentBreakSource, message: currentBreakMessage, planned: plannedBreak)
+        }
+        if let plannedBreak, !hasActiveBreak { return startPlannedBreak(plannedBreak, now: now) }
+        return startBreak(now: now, kind: nextBreakKind)
+    }
+
+    public mutating func startCustomBreak(durationSeconds: Int, message: String?, now: Date) -> [EngineEvent] {
+        guard !hasActiveBreak else { return [] }
+        return beginBreak(
+            now: now, kind: .short, duration: TimeInterval(min(max(durationSeconds, 5), 7200)),
+            source: .custom, message: message)
+    }
+
+    @discardableResult
+    public mutating func startPlannedBreak(_ occurrence: PlannedBreakOccurrence, now: Date) -> [EngineEvent] {
+        guard !hasActiveBreak else { return [] }
+        return beginBreak(
+            now: now, kind: .short, duration: TimeInterval(occurrence.plan.durationMinutes * 60),
+            source: .planned, message: occurrence.plan.title, planned: occurrence)
+    }
+
+    public mutating func preparePlannedBreak(_ occurrence: PlannedBreakOccurrence, now: Date) -> [EngineEvent] {
+        guard phase == .focusing || phase == .preparing, plannedBreak == nil, snoozedDurationSeconds == nil
+        else { return [] }
+        plannedBreak = occurrence
+        currentBreakKind = .short
+        phase = .preparing
         observedTime = now
-        let delay = TimeInterval(min(max(minutes, 1), 180) * 60)
+        timerDuration = TimeInterval(Self.headsUpSeconds)
+        deadline = max(occurrence.date, now.addingTimeInterval(timerDuration))
+        return [.headsUp]
+    }
+
+    public mutating func restartCycle(now: Date) {
+        guard phase == .focusing || phase == .preparing else { return }
+        shortBreaksSinceLong = 0
+        beginFocus(now: now)
+    }
+
+    public mutating func endHeldBreak(now: Date) -> [EngineEvent] {
+        guard !isStrictBreak else { return [] }
+        observedTime = now
+        guard isHoldingCompletedBreak else { return [] }
+        return finishBreak(now: now)
+    }
+
+    public mutating func snooze(minutes: Int, now: Date) -> [EngineEvent] {
+        snooze(seconds: min(max(minutes, 1), 180) * 60, now: now)
+    }
+
+    public mutating func snooze(
+        seconds: Int, now: Date, upcomingPlan: PlannedBreakOccurrence? = nil
+    ) -> [EngineEvent] {
+        guard !isStrictBreak else { return [] }
+        observedTime = now
+        let delay = TimeInterval(min(max(seconds, 1), 10_800))
         if effectivePhase == .resting {
+            if isHoldingCompletedBreak { return [] }
             let record = makeRecord(now: now, completed: false)
-            beginFocus(now: now, duration: delay)
+            // Keep the original kind, title, source and full duration for the retry.
+            snoozedDurationSeconds = Int(timerDuration)
+            clearPause()
+            phase = .focusing
+            timerDuration = delay
+            deadline = now.addingTimeInterval(delay)
             return [.breakFinished(record)]
+        }
+        if let upcomingPlan, plannedBreak == nil, snoozedDurationSeconds == nil {
+            // The menu can show a calendar occurrence before its warning begins.
+            plannedBreak = upcomingPlan
+            currentBreakKind = .short
+            timerDuration = max(0, upcomingPlan.date.timeIntervalSince(now))
+            if phase == .paused { suspendedRemaining = timerDuration } else { deadline = upcomingPlan.date }
         }
         // During focus, "delay five minutes" means adding time to the current
         // schedule. Retain elapsed focus time in the progress denominator.
         let extendedRemaining = remainingInterval + delay
         timerDuration += delay
-        hasSentHeadsUp = false
         if phase == .paused {
             suspendedRemaining = extendedRemaining
             suspendedPhase = .focusing
@@ -182,7 +293,9 @@ public struct BreakEngine: Sendable {
     }
 
     public mutating func skipBreak(now: Date) -> [EngineEvent] {
+        guard !isStrictBreak else { return [] }
         observedTime = now
+        if isHoldingCompletedBreak { return finishBreak(now: now) }
         let events: [EngineEvent] =
             effectivePhase == .resting
             ? [.breakFinished(makeRecord(now: now, completed: false))] : []
@@ -191,6 +304,7 @@ public struct BreakEngine: Sendable {
     }
 
     public mutating func pause(now: Date, reason: String = "Paused", until: Date? = nil) -> [EngineEvent] {
+        guard !isStrictBreak else { return [] }
         observedTime = now
         if phase != .paused {
             suspendedRemaining = remainingInterval
@@ -202,7 +316,10 @@ public struct BreakEngine: Sendable {
         return []
     }
 
-    public mutating func resume(now: Date, reset: Bool = false, allowAutomaticBreak: Bool = true) -> [EngineEvent] {
+    public mutating func resume(
+        now: Date, reset: Bool = false, allowAutomaticBreak: Bool = true, deferRegularBreak: Bool = false
+    ) -> [EngineEvent] {
+        guard !isStrictBreak else { return [] }
         observedTime = now
         guard phase == .paused else { return [] }
         if reset {
@@ -213,34 +330,56 @@ public struct BreakEngine: Sendable {
             return events
         }
         restorePausedTimer(at: now)
-        return tick(now: now, allowAutomaticBreak: allowAutomaticBreak)
+        return tick(now: now, allowAutomaticBreak: allowAutomaticBreak, deferRegularBreak: deferRegularBreak)
     }
 
     private var nextBreakKind: BreakKind {
         settings.longBreakEnabled && shortBreaksSinceLong >= settings.longBreakEvery ? .long : .short
     }
 
-    private mutating func beginBreak(now: Date, kind: BreakKind) -> [EngineEvent] {
+    private mutating func beginBreak(
+        now: Date, kind: BreakKind, duration: TimeInterval? = nil, source: BreakSource? = nil, message: String? = nil,
+        planned: PlannedBreakOccurrence? = nil
+    ) -> [EngineEvent] {
         clearPause()
         phase = .resting
+        isStrictBreak = settings.breakPresentation.strictLockoutEnabled
         currentBreakKind = kind
+        currentBreakSource = source
+        currentBreakMessage = message.map { String($0.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160)) }
+        plannedBreak = planned
+        snoozedDurationSeconds = nil
         observedTime = now
         timerDuration =
-            kind == .short
-            ? TimeInterval(settings.breakDurationSeconds)
-            : TimeInterval(settings.longBreakDurationMinutes * 60)
+            duration
+            ?? TimeInterval(
+                kind == .short ? settings.breakDurationSeconds : settings.longBreakDurationMinutes * 60)
         deadline = now.addingTimeInterval(timerDuration)
         return [.breakStarted(kind)]
     }
 
-    private mutating func beginFocus(now: Date, duration: TimeInterval? = nil) {
+    private mutating func beginFocus(now: Date) {
         clearPause()
         phase = .focusing
+        isStrictBreak = false
         currentBreakKind = nextBreakKind
+        currentBreakSource = nil
+        currentBreakMessage = nil
+        plannedBreak = nil
+        snoozedDurationSeconds = nil
         observedTime = now
-        timerDuration = duration ?? TimeInterval(settings.breakIntervalMinutes * 60)
+        timerDuration = TimeInterval(settings.breakIntervalMinutes * 60)
         deadline = now.addingTimeInterval(timerDuration)
-        hasSentHeadsUp = false
+    }
+
+    private mutating func finishBreak(now: Date) -> [EngineEvent] {
+        let record = makeRecord(now: now, completed: true)
+        completedBreaks += 1
+        if currentBreakSource == nil {
+            if currentBreakKind == .short { shortBreaksSinceLong += 1 } else { shortBreaksSinceLong = 0 }
+        }
+        beginFocus(now: now)
+        return [.breakFinished(record)]
     }
 
     private mutating func restorePausedTimer(at now: Date) {
@@ -262,7 +401,9 @@ public struct BreakEngine: Sendable {
             date: now,
             durationSeconds: Int(completed ? timerDuration : floor(timerDuration - remainingInterval)),
             kind: currentBreakKind,
-            completed: completed
+            completed: completed,
+            source: currentBreakSource,
+            title: currentBreakMessage.flatMap { $0.isEmpty ? nil : $0 }
         )
     }
 }

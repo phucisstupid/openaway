@@ -67,42 +67,58 @@ struct BreakButtonStyle: PrimitiveButtonStyle {
 
 struct NumberPreference: View {
     let title: String
+    var detail: String = ""
     @Binding var value: Int
     let range: ClosedRange<Int>
     var unit: String = "min"
     var step: Int = 1
+    var unlimitedAtZero = false
 
     var body: some View {
-        let controlLabel = "\(title), \(unit)"
+        let controlLabel = unit.isEmpty ? title : "\(title), \(unit)"
+        let formatter = unlimitedAtZero ? Self.limitFormatter : Self.formatter
         LabeledContent {
             HStack {
-                TextField(controlLabel, value: $value, formatter: Self.formatter)
+                TextField(controlLabel, value: $value, formatter: formatter)
                     .textFieldStyle(.roundedBorder)
                     .labelsHidden()
                     .multilineTextAlignment(.trailing)
                     .monospacedDigit()
-                    .frame(width: 48)
+                    .frame(minWidth: 48, maxWidth: unlimitedAtZero ? nil : 48)
                     .onSubmit { value = min(range.upperBound, max(range.lowerBound, value)) }
-                Text(unit).font(.callout).foregroundStyle(.secondary)
-                    .fixedSize()
-                    .accessibilityHidden(true)
+                if !unit.isEmpty {
+                    Text(unit).font(.callout).foregroundStyle(.secondary)
+                        .fixedSize()
+                        .accessibilityHidden(true)
+                }
                 Stepper(controlLabel, value: $value, in: range, step: step)
                     .labelsHidden()
-                    .accessibilityValue(String(value))
+                    .accessibilityValue(formatter.string(for: value) ?? String(value))
             }
             .fixedSize(horizontal: true, vertical: false)
         } label: {
-            Text(title).fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading) {
+                Text(title)
+                if !detail.isEmpty {
+                    Text(detail).font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
         }
         .accessibilityElement(children: .contain)
     }
 
-    private static let formatter: NumberFormatter = {
+    private static let formatter = makeFormatter()
+    private static let limitFormatter = makeFormatter(zeroSymbol: "Unlimited")
+
+    private static func makeFormatter(zeroSymbol: String? = nil) -> NumberFormatter {
         let formatter = NumberFormatter()
         formatter.numberStyle = .none
         formatter.allowsFloats = false
+        formatter.zeroSymbol = zeroSymbol
         return formatter
-    }()
+    }
 }
 
 struct BreakBackgroundView: View {

@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "OpenAway Browser Companion",
+  "version": "1.0.0",
+  "description": "Block web navigation during strict breaks, block selected sites during other breaks, and optionally track domains locally.",
+  "minimum_chrome_version": "121",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuCTL3/qQYR67t8juDJ3W4QM9feHb72ywfNNkmeZslcLvJYcv2SOFhke5O8hAlGsNGdHu+/Gs3Zaycu05GHQ5rbwiXq/k4gzJNOEMRizmhLzuevi22Y8FD6ZshAjIfkMD+f6b4KJ/CiLKpX6MldXodB5Hj7+z2xl4hONf/G7PJWINVV/cpNFXZf5Gip8vCI8M5pR1CU0h44WMgOVU5FlCXNAW49yTqVcsaYjJVV+Erd0TpKUQ1YJY0Ezo9PPNaOx2nm38EyBqbarZ04bnIqTz475ADeFKOkW6mh7LyUG7qnTG4bOv639HAXAop/W1NoCaOYRPfiCwK0tG9vkmv1aBZQIDAQAB",
+  "incognito": "not_allowed",
+  "permissions": ["alarms", "declarativeNetRequest", "nativeMessaging"],
+  "optional_permissions": ["tabs"],
+  "background": {
+    "service_worker": "background.js",
+    "scripts": ["background.js"],
+    "type": "module"
+  },
+  "action": {
+    "default_title": "OpenAway Browser Companion"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "browser@openaway.org",
+      "strict_min_version": "140.0",
+      "data_collection_permissions": {
+        "required": ["none"],
+        "optional": ["browsingActivity"]
+      }
+    }
+  }
+}

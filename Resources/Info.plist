@@ -15,5 +15,17 @@
     <key>NSHighResolutionCapable</key><true/>
     <key>NSPrincipalClass</key><string>NSApplication</string>
     <key>NSHumanReadableCopyright</key><string>OpenAway contributors. MIT License.</string>
+    <key>NSAppleScriptEnabled</key><true/>
+    <key>OSAScriptingDefinition</key><string>OpenAway.sdef</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key><string>org.openaway.OpenAway.timer</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>CFBundleURLSchemes</key><array><string>openaway</string></array>
+        </dict>
+    </array>
+    <key>NSCalendarsUsageDescription</key><string>OpenAway uses event times to pause break reminders during calendar events you select.</string>
+    <key>NSCalendarsFullAccessUsageDescription</key><string>OpenAway uses event times to pause break reminders during calendar events you select.</string>
 </dict>
 </plist>

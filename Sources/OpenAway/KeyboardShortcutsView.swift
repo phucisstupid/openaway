@@ -1,6 +1,27 @@
+import AppKit
+import Carbon
+import OpenAwayCore
 import SwiftUI
 
+extension ShortcutAction {
+    var title: String {
+        switch self {
+        case .takeBreak: "Take an eye break"
+        case .takeLongBreak: "Take a long break"
+        case .customBreak: "Take a custom break"
+        case .pauseResume: "Pause or resume"
+        case .snooze: "Snooze for 5 minutes"
+        case .skipUpcoming: "Skip next break"
+        case .restartCycle: "Restart timer"
+        case .showActivity: "Show activity"
+        }
+    }
+}
+
 struct KeyboardShortcutsView: View {
+    @ObservedObject var model: AppModel
+    @ViewState private var message: (action: ShortcutAction, text: String)?
+
     var body: some View {
         Form {
             Section {
@@ -9,14 +30,156 @@ struct KeyboardShortcutsView: View {
             } header: {
                 Text("During a break")
             } footer: {
-                Text("Press Escape twice within 2 seconds. Holding it down counts as one press.")
+                Text("Press Escape twice within 2 seconds. Strict breaks always run to the end.")
             }
-            Section("App commands") {
-                LabeledContent("Take an eye break", value: "⇧⌘B")
-                LabeledContent("Pause or resume", value: "⇧⌘P")
-                LabeledContent("Open settings", value: "⌘,")
-                LabeledContent("Quit OpenAway", value: "⌘Q")
+            Section {
+                ForEach(ShortcutAction.allCases) { action in
+                    let binding = model.settings.globalShortcuts[action.rawValue]
+                    HStack {
+                        Text(action.title).fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        ShortcutRecorder(
+                            title: binding?.label ?? "Record…", actionName: action.title,
+                            onRecording: { model.coordinator?.setShortcutRecording($0) },
+                            onKey: { save($0, for: action) }
+                        )
+                        .fixedSize()
+                        if binding != nil {
+                            Button {
+                                model.settings.globalShortcuts.removeValue(forKey: action.rawValue)
+                                if message?.action == action { message = nil }
+                            } label: {
+                                Image(systemName: "xmark.circle")
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("Remove shortcut for \(action.title)")
+                        } else {
+                            Image(systemName: "xmark.circle").hidden()
+                        }
+                    }
+                    if let message, message.action == action {
+                        Text(message.text).font(.caption).foregroundStyle(.orange)
+                    } else if model.unavailableShortcuts.contains(action) {
+                        Text("This shortcut is unavailable. Try a different combination.")
+                            .font(.caption).foregroundStyle(.orange)
+                    }
+                }
+            } header: {
+                Text("Global shortcuts")
+            } footer: {
+                Text("Use Control, Option, or Command–Shift with another key. Press Escape to cancel.")
             }
         }
+        .onDisappear { model.coordinator?.setShortcutRecording(false) }
+    }
+
+    private func save(_ key: ShortcutBinding, for action: ShortcutAction) {
+        guard key.isValid else {
+            message = (action, "Use Control, Option, or Command and Shift with a key.")
+            return
+        }
+        if let other = ShortcutAction.allCases.first(where: {
+            $0 != action && model.settings.globalShortcuts[$0.rawValue]?.matches(key) == true
+        }) {
+            message = (action, "\(key.label) is already assigned to \(other.title.lowercased()).")
+            return
+        }
+        model.settings.globalShortcuts[action.rawValue] = key
+        message = nil
+    }
+}
+
+private struct ShortcutRecorder: NSViewRepresentable {
+    var title: String
+    var actionName: String
+    var onRecording: (Bool) -> Void
+    var onKey: (ShortcutBinding) -> Void
+
+    func makeNSView(context: Context) -> ShortcutRecorderButton { ShortcutRecorderButton() }
+
+    func updateNSView(_ view: ShortcutRecorderButton, context: Context) {
+        view.idleTitle = title
+        view.setAccessibilityLabel("Record shortcut for \(actionName)")
+        view.setAccessibilityValue(title)
+        view.onRecording = onRecording
+        view.onKey = onKey
+    }
+}
+
+private final class ShortcutRecorderButton: NSButton {
+    var onRecording: ((Bool) -> Void)?
+    var onKey: ((ShortcutBinding) -> Void)?
+    var idleTitle = "" { didSet { if !recording { title = idleTitle } } }
+    private var recording = false
+
+    init() {
+        super.init(frame: .zero)
+        bezelStyle = .rounded
+        target = self
+        action = #selector(begin)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override var acceptsFirstResponder: Bool { true }
+
+    @objc private func begin() {
+        if recording {
+            finish()
+        } else if window?.makeFirstResponder(self) == true {
+            recording = true
+            title = "Press shortcut…"
+            onRecording?(true)
+        }
+    }
+
+    override func resignFirstResponder() -> Bool {
+        finish()
+        return super.resignFirstResponder()
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard recording, window?.firstResponder === self else { return super.performKeyEquivalent(with: event) }
+        capture(event)
+        return true
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if recording { capture(event) } else { super.keyDown(with: event) }
+    }
+
+    private func capture(_ event: NSEvent) {
+        guard !event.isARepeat else { return }
+        if Int(event.keyCode) == kVK_Escape {
+            finish()
+            return
+        }
+        let flags = event.modifierFlags
+        var modifiers: UInt32 = 0
+        let masks: [(NSEvent.ModifierFlags, UInt32)] = [
+            (.command, ShortcutBinding.command), (.shift, ShortcutBinding.shift),
+            (.option, ShortcutBinding.option), (.control, ShortcutBinding.control),
+        ]
+        for (flag, mask) in masks where flags.contains(flag) {
+            modifiers |= mask
+        }
+        let fixedNames = [
+            kVK_Space: "Space", kVK_Return: "↩", kVK_Tab: "⇥", kVK_Delete: "⌫", kVK_ForwardDelete: "⌦",
+            kVK_LeftArrow: "←", kVK_RightArrow: "→", kVK_UpArrow: "↑", kVK_DownArrow: "↓",
+            kVK_F1: "F1", kVK_F2: "F2", kVK_F3: "F3", kVK_F4: "F4", kVK_F5: "F5", kVK_F6: "F6",
+            kVK_F7: "F7", kVK_F8: "F8", kVK_F9: "F9", kVK_F10: "F10", kVK_F11: "F11", kVK_F12: "F12",
+        ]
+        let characters = event.charactersIgnoringModifiers?.uppercased() ?? ""
+        let name = fixedNames[Int(event.keyCode)] ?? characters.trimmingCharacters(in: .controlCharacters)
+        let key = ShortcutBinding(keyCode: UInt32(event.keyCode), modifiers: modifiers, keyName: name)
+        onKey?(key)
+        finish()
+    }
+
+    private func finish() {
+        guard recording else { return }
+        recording = false
+        title = idleTitle
+        onRecording?(false)
     }
 }

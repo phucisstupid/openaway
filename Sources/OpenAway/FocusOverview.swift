@@ -32,7 +32,7 @@ struct FocusOverview: View {
             .accessibilityLabel(status.spokenSummary)
             .accessibilityValue(status.detail ?? "")
             .accessibilityAddTraits(.isHeader)
-            actions
+            if !model.engine.isStrictBreak { actions }
         }
     }
 
@@ -40,23 +40,50 @@ struct FocusOverview: View {
         HStack {
             if model.isPreviewing {
                 Button("Close Preview") { model.closePreview() }
-            } else if model.manuallyPaused {
-                Button("Resume") { model.resume() }
+            } else if model.engine.isHoldingCompletedBreak {
+                Button("End Break") { model.endHeldBreak() }
                     .buttonStyle(BreakButtonStyle(prominent: true))
-            } else if model.engine.phase != .paused {
-                if model.engine.phase == .resting {
+            } else if model.isStopped && !model.engine.hasActiveBreak {
+                Button("Start Reminders") { model.setRemindersEnabled(true) }
+                    .buttonStyle(BreakButtonStyle(prominent: true))
+            } else {
+                if model.isManuallyPaused {
+                    Button("Resume") { model.resume() }
+                        .buttonStyle(BreakButtonStyle(prominent: true))
+                } else if model.engine.hasActiveBreak {
                     Button("Skip Break") { model.skipBreak() }
-                } else if model.canStartBreak {
+                } else if model.canStartCustomBreak {
                     Button("Take an Eye Break") { model.startBreak() }
                         .buttonStyle(BreakButtonStyle(prominent: true))
                 }
-                Menu("Pause") {
-                    ForEach(PauseOption.allCases, id: \.self) { option in
-                        if option == .untilResumed { Divider() }
-                        Button(option.title) { model.pause(for: option) }
+                if !model.isManuallyPaused && model.engine.phase != .paused {
+                    Menu("Pause") {
+                        ForEach(PauseOption.allCases, id: \.self) { option in
+                            if option == .untilResumed { Divider() }
+                            Button(option.title) { model.pause(for: option) }
+                        }
                     }
+                    .fixedSize()
                 }
+                Spacer()
+                Menu {
+                    if model.isManuallyPaused && model.canStartCustomBreak {
+                        Button("Take an Eye Break") { model.startBreak() }
+                    }
+                    if model.canStartCustomBreak, let title = model.plannedBreakActionTitle {
+                        Button(title) { model.startNextBreak() }
+                    }
+                    Button("Restart Timer") { model.restartCycle() }
+                        .disabled(!model.canRestartCycle)
+                    Button("Turn Off Reminders") { model.setRemindersEnabled(false) }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
                 .fixedSize()
+                .help("More timer actions")
+                .accessibilityLabel("More timer actions")
             }
         }
         .controlSize(.large)

@@ -4,16 +4,32 @@ import SwiftUI
 struct ExperienceView: View {
     @ObservedObject var model: AppModel
     @ViewState private var previewKind = BreakKind.short
+    @ViewState private var screens = NSScreen.screens
     @ViewState private var messageDraft = ""
-    @FocusState private var messageFocused: Bool
+    @ViewState private var longMessageDraft = ""
+    @ViewState private var focusedMessage: BreakKind?
+    @FocusState private var messageFocus: BreakKind?
 
     var body: some View {
         Section("Break screen") {
             preview
-            TextField("Break message", text: $messageDraft)
-                .textFieldStyle(.roundedBorder).focused($messageFocused)
-                .onSubmit { saveMessage() }
-                .onChange(of: messageFocused) { focused in if !focused { saveMessage() } }
+            displayPicker
+            Picker("Timer", selection: $model.settings.breakPresentation.timer) {
+                Text("Countdown").tag(BreakPresentationSettings.Timer.countdown)
+                Text("Progress bar").tag(BreakPresentationSettings.Timer.progress)
+                Text("Hidden").tag(BreakPresentationSettings.Timer.hidden)
+            }
+            Toggle("Show time of day", isOn: $model.settings.breakPresentation.showsClock)
+            Toggle("Show message", isOn: $model.settings.breakPresentation.showsTitle)
+            Group {
+                TextField("Eye break", text: $messageDraft)
+                    .textFieldStyle(.roundedBorder).focused($messageFocus, equals: .short)
+                    .onSubmit { saveMessage(.short) }
+                TextField("Long break", text: $longMessageDraft)
+                    .textFieldStyle(.roundedBorder).focused($messageFocus, equals: .long)
+                    .onSubmit { saveMessage(.long) }
+            }
+            .disabled(!model.settings.breakPresentation.showsTitle)
             LabeledContent("Background") {
                 Picker("Background", selection: $model.settings.breakTheme) {
                     Text("Blur Desktop").tag("blur")
@@ -25,9 +41,20 @@ struct ExperienceView: View {
             }
             pictureControls
         }
-        .onAppear { messageDraft = model.settings.breakMessage }
-        .onDisappear { saveMessage() }
+        .onAppear {
+            messageDraft = model.settings.breakMessage
+            longMessageDraft = model.settings.breakPresentation.longBreakMessage
+        }
+        .onDisappear {
+            if let focusedMessage { saveMessage(focusedMessage) }
+        }
+        .onChange(of: messageFocus) { current in
+            if let focusedMessage { saveMessage(focusedMessage) }
+            focusedMessage = current
+            if let current { previewKind = current }
+        }
         .onChange(of: model.settings.breakMessage) { value in messageDraft = value }
+        .onChange(of: model.settings.breakPresentation.longBreakMessage) { value in longMessageDraft = value }
     }
 
     private var preview: some View {
@@ -46,7 +73,7 @@ struct ExperienceView: View {
                     if model.isPreviewing {
                         model.closePreview()
                     } else {
-                        saveMessage()
+                        if let focusedMessage { saveMessage(focusedMessage) }
                         model.previewBreak(kind: previewKind)
                     }
                 } label: {
@@ -58,7 +85,7 @@ struct ExperienceView: View {
                     model.isPreviewing
                         ? "Close preview" : previewKind == .short ? "Preview eye break" : "Preview long break"
                 )
-                .disabled(!model.isPreviewing && model.engine.phase == .resting)
+                .disabled(!model.isPreviewing && (model.isQuietForRecording || model.engine.phase == .resting))
             }
         }
     }
@@ -79,6 +106,24 @@ struct ExperienceView: View {
         #else
             image.clipShape(container)
         #endif
+    }
+
+    private var displayPicker: some View {
+        Picker("Display", selection: $model.settings.breakPresentation.display) {
+            Text("All displays").tag("all")
+            Text("Active display").tag("active")
+            ForEach(screens, id: \.preferenceID) { screen in
+                if let id = screen.preferenceID { Text(screen.localizedName).tag(id) }
+            }
+            let selected = model.settings.breakPresentation.display
+            if selected != "all" && selected != "active" && !screens.contains(where: { $0.preferenceID == selected }) {
+                Text("Disconnected display").tag(selected)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) {
+            _ in
+            screens = NSScreen.screens
+        }
     }
 
     private var pictureControls: some View {
@@ -139,9 +184,13 @@ struct ExperienceView: View {
         .disabled(!usesPicture)
     }
 
-    private func saveMessage() {
-        guard messageDraft != model.settings.breakMessage else { return }
-        model.settings.breakMessage = messageDraft
-        messageDraft = model.settings.breakMessage
+    private func saveMessage(_ kind: BreakKind) {
+        if kind == .short {
+            model.settings.breakMessage = messageDraft
+            messageDraft = model.settings.breakMessage
+        } else {
+            model.settings.breakPresentation.longBreakMessage = longMessageDraft
+            longMessageDraft = model.settings.breakPresentation.longBreakMessage
+        }
     }
 }

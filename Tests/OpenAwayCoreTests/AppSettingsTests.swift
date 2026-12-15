@@ -9,8 +9,6 @@ final class AppSettingsTests: XCTestCase {
         XCTAssertEqual(settings.breakIntervalMinutes, 20)
         XCTAssertEqual(settings.breakDurationSeconds, 20)
         XCTAssertFalse(settings.longBreakEnabled)
-        XCTAssertFalse(settings.blinkReminderEnabled)
-        XCTAssertFalse(settings.postureReminderEnabled)
         XCTAssertTrue(settings.idlePauseEnabled)
         XCTAssertTrue(settings.pauseForMeetings)
         XCTAssertTrue(settings.pauseForVideo)
@@ -19,19 +17,25 @@ final class AppSettingsTests: XCTestCase {
         XCTAssertNil(settings.breakImagePath)
         XCTAssertNil(settings.breakImageName)
         XCTAssertEqual(settings.breakImageBlurRadius, 0)
+        XCTAssertEqual(settings.breakPresentation, BreakPresentationSettings())
+        XCTAssertEqual(settings.breakSounds, BreakSoundSettings())
+        XCTAssertFalse(settings.postureReminderEnabled)
+        XCTAssertFalse(settings.blinkReminderEnabled)
+        XCTAssertFalse(settings.recordScreenTime)
+        XCTAssertTrue(settings.breakPresentation.showsClock)
+        XCTAssertFalse(settings.breakSounds.playsStart)
+        XCTAssertTrue(settings.soundEnabled && settings.breakSounds.playsEnd)
+        XCTAssertEqual(settings.breakSounds.volume, 0.5)
+        XCTAssertTrue(settings.wellnessPresentation.followsPointer)
     }
 
-    func testSavedReminderChoicesOverrideDefaults() throws {
+    func testSavedLongBreakChoiceOverridesTheDefault() throws {
         for enabled in [true, false] {
             var settings = AppSettings()
             settings.longBreakEnabled = enabled
-            settings.postureReminderEnabled = enabled
-            settings.blinkReminderEnabled = enabled
             let data = try JSONEncoder().encode(settings)
             let restored = try JSONDecoder().decode(AppSettings.self, from: data)
             XCTAssertEqual(restored.longBreakEnabled, enabled)
-            XCTAssertEqual(restored.postureReminderEnabled, enabled)
-            XCTAssertEqual(restored.blinkReminderEnabled, enabled)
         }
     }
 
@@ -71,7 +75,9 @@ final class AppSettingsTests: XCTestCase {
     }
 
     func testOlderSettingsDecodeWithNewDefaultsAndNormalizeValues() throws {
-        let data = Data(#"{"breakIntervalMinutes":10,"breakDurationSeconds":-4}"#.utf8)
+        let data = Data(
+            #"{"breakIntervalMinutes":10,"breakDurationSeconds":-4,"wellnessPresentation":{"blink":{"position":"topRight","size":"large"}}}"#
+                .utf8)
         let settings = try JSONDecoder().decode(AppSettings.self, from: data)
         XCTAssertEqual(settings.breakIntervalMinutes, 10)
         XCTAssertEqual(settings.breakDurationSeconds, 5)
@@ -79,9 +85,19 @@ final class AppSettingsTests: XCTestCase {
         XCTAssertNil(settings.breakImagePath)
         XCTAssertNil(settings.breakImageName)
         XCTAssertEqual(settings.breakImageBlurRadius, 0)
+        XCTAssertEqual(settings.breakPresentation.timer, .countdown)
+        XCTAssertTrue(settings.breakPresentation.showsClock)
+        XCTAssertEqual(settings.breakPresentation.display, "all")
+        XCTAssertFalse(settings.breakPresentation.holdUntilEnded)
+        XCTAssertEqual(settings.breakSounds.pair, .glass)
+        XCTAssertFalse(settings.breakSounds.playsStart)
+        XCTAssertTrue(settings.breakSounds.playsEnd)
         XCTAssertTrue(settings.longBreakEnabled)
         XCTAssertTrue(settings.pauseForMeetings)
         XCTAssertTrue(settings.pauseForVideo)
+        XCTAssertTrue(settings.wellnessPresentation.followsPointer)
+        XCTAssertEqual(settings.wellnessPresentation.blink.position, .topRight)
+        XCTAssertEqual(settings.wellnessPresentation.blink.size, .large)
     }
 
     func testSettingsAndHistoryRoundTrip() throws {
@@ -90,6 +106,27 @@ final class AppSettingsTests: XCTestCase {
         settings.excludedBundleIDs = ["com.apple.Keynote"]
         settings.pauseForMeetings = false
         settings.pauseForVideo = false
+        settings.breakPresentation.timer = .progress
+        settings.breakPresentation.longBreakMessage = "Stand and stretch."
+        settings.breakPresentation.display = UUID().uuidString
+        settings.breakPresentation.showsClock = false
+        settings.breakPresentation.showsTitle = false
+        settings.breakPresentation.holdUntilEnded = true
+        settings.breakSounds.pair = .soft
+        settings.breakSounds.volume = 1
+        settings.breakSounds.playsStart = true
+        settings.postureReminderEnabled = true
+        settings.recordScreenTime = true
+        settings.breakSounds.customEndName = "Chime.aiff"
+        settings.wellnessPresentation.followsPointer = false
+        settings.wellnessPresentation.posture.position = .topLeft
+        var reminder = CustomWellnessReminder()
+        reminder.message = "Drink water."
+        reminder.icon = "drop"
+        reminder.intervalMinutes = 10
+        reminder.tone = .ping
+        reminder.appearance.position = .topRight
+        settings.customWellnessReminders = [reminder]
         let encoded = try JSONEncoder().encode(settings)
         XCTAssertEqual(try JSONDecoder().decode(AppSettings.self, from: encoded), settings)
 
@@ -97,6 +134,31 @@ final class AppSettingsTests: XCTestCase {
             date: Date(timeIntervalSince1970: 100), durationSeconds: 20, kind: .short, completed: true)
         let history = try JSONEncoder().encode([record])
         XCTAssertEqual(try JSONDecoder().decode([BreakRecord].self, from: history), [record])
+    }
+
+    func testAdaptivePausePreferencesDecodePartialSettings() throws {
+        let data = Data(
+            #"""
+            {
+              "excludedBundleIDs": ["org.example.Game"],
+              "adaptivePause": {
+                "pauseForCalendar": true,
+                "selectedCalendarIDs": [],
+                "resumeDelaySeconds": 900,
+                "fullscreenOnlyBundleIDs": ["org.example.Game", "org.example.Other"]
+              }
+            }
+            """#.utf8)
+        let settings = try JSONDecoder().decode(AppSettings.self, from: data)
+        XCTAssertTrue(settings.adaptivePause.pauseForCalendar)
+        XCTAssertFalse(settings.adaptivePause.pauseForGames)
+        XCTAssertFalse(settings.adaptivePause.videoFrontmostOnly)
+        XCTAssertFalse(settings.adaptivePause.keepWellnessReminders)
+        XCTAssertEqual(settings.adaptivePause.selectedCalendarIDs, [])
+        XCTAssertEqual(settings.adaptivePause.resumeDelaySeconds, 300)
+        XCTAssertEqual(settings.adaptivePause.fullscreenOnlyBundleIDs, ["org.example.Game"])
+        let encoded = try JSONEncoder().encode(settings)
+        XCTAssertEqual(try JSONDecoder().decode(AppSettings.self, from: encoded), settings)
     }
 
     func testBlurThemeRoundTripsAndObsoleteHeadsUpSettingIsIgnored() throws {
@@ -166,6 +228,79 @@ final class AppSettingsTests: XCTestCase {
         let data = Data(#"{"breakTheme":"unknown"}"#.utf8)
         let settings = try JSONDecoder().decode(AppSettings.self, from: data)
         XCTAssertEqual(settings.breakTheme, "blur")
+    }
+
+    func testBreakPresentationAndSoundSettingsToleratePartialOrUnknownValues() throws {
+        let data = Data(
+            #"{ "breakPresentation": { "style": "unknown", "timer": "hidden", "display": "unknown", "longBreakMessage": "  " }, "breakSounds": { "pair": "unknown", "volume": 2 } }"#
+                .utf8)
+        let settings = try JSONDecoder().decode(AppSettings.self, from: data)
+        XCTAssertEqual(settings.breakPresentation.timer, .hidden)
+        XCTAssertEqual(settings.breakPresentation.display, "all")
+        XCTAssertEqual(settings.breakPresentation.longBreakMessage, "Stand up and stretch")
+        XCTAssertTrue(settings.breakPresentation.showsClock)
+        XCTAssertTrue(settings.breakPresentation.showsTitle)
+        XCTAssertEqual(settings.breakSounds.pair, .glass)
+        XCTAssertEqual(settings.breakSounds.volume, 1)
+        XCTAssertTrue(settings.breakSounds.playsEnd)
+    }
+
+    func testLegacyBreakStylesAreDroppedWhenSettingsAreSaved() throws {
+        for style in ["cover", "split", "notification"] {
+            let data = Data(
+                #"{"breakPresentation":{"style":"\#(style)","display":"active","timer":"progress"}}"#.utf8)
+            let settings = try JSONDecoder().decode(AppSettings.self, from: data)
+            XCTAssertEqual(settings.breakPresentation.display, "active")
+            XCTAssertEqual(settings.breakPresentation.timer, .progress)
+            let encoded = try JSONEncoder().encode(settings.breakPresentation)
+            let preferences = try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+            XCTAssertEqual(preferences?["display"] as? String, "active")
+            XCTAssertNil(preferences?["style"])
+        }
+    }
+
+    func testLegacyRandomizedBreakTitlesMigrateOnlyWithoutCustomMessages() throws {
+        let oldLists = Data(
+            #"""
+            {"breakMessage":"Look up. Breathe out.","breakPresentation":{"longBreakMessage":"Time to stretch.",
+            "randomShortTitles":true,"shortTitles":[""," Breathe. ","Look away."],"randomLongTitles":true,
+            "longTitles":[" Stretch. "]}}
+            """#
+            .utf8)
+        let migrated = try JSONDecoder().decode(AppSettings.self, from: oldLists)
+        XCTAssertEqual(migrated.breakMessage, "Breathe.")
+        XCTAssertEqual(migrated.breakPresentation.longBreakMessage, "Stretch.")
+
+        let oldFixedMessages = Data(
+            #"{"breakMessage":"Rest your eyes.","breakPresentation":{"longBreakMessage":"Take a walk.","randomShortTitles":true,"shortTitles":["Breathe."],"randomLongTitles":true,"longTitles":["Stretch."]}}"#
+                .utf8)
+        let preserved = try JSONDecoder().decode(AppSettings.self, from: oldFixedMessages)
+        XCTAssertEqual(preserved.breakMessage, "Rest your eyes.")
+        XCTAssertEqual(preserved.breakPresentation.longBreakMessage, "Take a walk.")
+
+        let oldDisabledLists = Data(
+            #"{"breakPresentation":{"randomShortTitles":false,"shortTitles":["Breathe."],"longTitles":["Stretch."]}}"#
+                .utf8)
+        let defaults = try JSONDecoder().decode(AppSettings.self, from: oldDisabledLists)
+        XCTAssertEqual(defaults.breakMessage, AppSettings().breakMessage)
+        XCTAssertEqual(defaults.breakPresentation.longBreakMessage, BreakPresentationSettings().longBreakMessage)
+    }
+
+    func testCustomWellnessNormalizesTimingAndDeduplicatesIdentity() {
+        var reminder = CustomWellnessReminder()
+        reminder.intervalMinutes = -1
+        reminder.message = " Drink water.  "
+        reminder.icon = ""
+        reminder.showsOnScreen = false
+        var settings = AppSettings()
+        settings.customWellnessReminders = [reminder, reminder]
+        settings.normalize()
+        XCTAssertEqual(settings.customWellnessReminders.count, 1)
+        XCTAssertEqual(settings.customWellnessReminders.first?.id, reminder.id)
+        XCTAssertEqual(settings.customWellnessReminders.first?.intervalMinutes, 1)
+        XCTAssertEqual(settings.customWellnessReminders.first?.message, "Drink water.")
+        XCTAssertEqual(settings.customWellnessReminders.first?.icon, "leaf")
+        XCTAssertEqual(settings.customWellnessReminders.first?.showsOnScreen, true)
     }
 
     func testEngineNormalizesSettingsAtEntry() {

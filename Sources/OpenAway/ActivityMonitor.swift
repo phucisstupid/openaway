@@ -1,6 +1,7 @@
 import AVFoundation
 import AppKit
 import CoreAudio
+import CoreGraphics
 import OpenAwayCore
 
 /// Reads activity metadata only: no capture session, audio tap, or permission request.
@@ -10,6 +11,13 @@ final class ActivityMonitor {
     private var meetingUntil = Date.distantPast
     private var videoUntil = Date.distantPast
     private var meetingReason = "Microphone in use"
+    private var lastVideoForeground: String?
+    private var gameProcess: pid_t?
+    private var isGame = false
+    private var fullscreenProcess: pid_t?
+    private var nextFullscreenPoll = Date.distantPast
+    private var isFullscreen = false
+    private let calendar = CalendarPauseMonitor()
 
     private static let browsers = [
         "com.apple.Safari", "com.apple.SafariTechnologyPreview", "com.google.Chrome",
@@ -34,16 +42,44 @@ final class ActivityMonitor {
         )
     }()
 
-    func pauseReason(settings: AppSettings, now: Date = Date()) -> String? {
+    func pauseReason(settings: AppSettings, now: Date = Date(), focusIsPaused: Bool = false) -> String? {
+        let foreground = NSWorkspace.shared.frontmostApplication
+        let preferences = settings.adaptivePause
+        let calendarBusy =
+            preferences.pauseForCalendar
+            && calendar.isBusy(
+                now: now, acceptedOnly: preferences.acceptedCalendarEventsOnly,
+                selectedIDs: preferences.selectedCalendarIDs)
+        if !preferences.pauseForCalendar { calendar.stop() }
+
+        if focusIsPaused { return "Paused for your Focus" }
+        if let foreground, let id = foreground.bundleIdentifier {
+            if settings.excludedBundleIDs.contains(id),
+                !preferences.fullscreenOnlyBundleIDs.contains(id) || occupiesDisplay(foreground, now: now)
+            {
+                return "Paused for \(foreground.localizedName ?? "an excluded app")"
+            }
+            if preferences.pauseForGames && isGameApplication(foreground) { return "Paused while playing a game" }
+        }
+        if calendarBusy { return "Paused for a calendar event" }
+        return mediaPauseReason(settings: settings, foreground: foreground?.bundleIdentifier ?? "", now: now)
+    }
+
+    private func mediaPauseReason(settings: AppSettings, foreground: String, now: Date) -> String? {
         guard settings.pauseForMeetings || settings.pauseForVideo else {
             nextPoll = .distantPast
             meetingUntil = .distantPast
             videoUntil = .distantPast
             return nil
         }
+        let videoForeground = settings.adaptivePause.videoFrontmostOnly ? foreground : nil
+        if videoForeground != lastVideoForeground {
+            lastVideoForeground = videoForeground
+            videoUntil = .distantPast
+            nextPoll = .distantPast
+        }
         if now >= nextPoll {
             nextPoll = now.addingTimeInterval(2)
-            let foreground = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
             var microphone = false
             var meetingAudio = false
             var videoAudio = false
@@ -60,8 +96,10 @@ final class ActivityMonitor {
                     // Safari can route sound through a WebKit helper shared with other apps.
                     let browserHelper =
                         bundleID.hasPrefix("com.apple.WebKit.") && Self.matches(foreground, apps: Self.browsers)
+                    let players = Self.browsers + Self.videoApps
+                    let foregroundMatch = videoForeground.map { Self.matches(bundleID, apps: [$0]) } ?? true
                     videoAudio =
-                        videoAudio || browserHelper || Self.matches(bundleID, apps: Self.browsers + Self.videoApps)
+                        videoAudio || browserHelper || (foregroundMatch && Self.matches(bundleID, apps: players))
                 }
             } else {
                 // ponytail: older macOS exposes device-level activity, not its owner.
@@ -90,6 +128,50 @@ final class ActivityMonitor {
         return nil
     }
 
+    private func isGameApplication(_ application: NSRunningApplication) -> Bool {
+        if gameProcess != application.processIdentifier {
+            gameProcess = application.processIdentifier
+            let category =
+                application.bundleURL.flatMap(Bundle.init(url:))?
+                .object(forInfoDictionaryKey: "LSApplicationCategoryType") as? String ?? ""
+            isGame =
+                category == "public.app-category.games"
+                || (category.hasPrefix("public.app-category.") && category.hasSuffix("-games"))
+        }
+        return isGame
+    }
+
+    private func occupiesDisplay(_ application: NSRunningApplication, now: Date) -> Bool {
+        let pid = application.processIdentifier
+        if fullscreenProcess == pid && now < nextFullscreenPoll { return isFullscreen }
+        fullscreenProcess = pid
+        nextFullscreenPoll = now.addingTimeInterval(1)
+        let displayBounds = NSScreen.screens.compactMap { screen -> CGRect? in
+            guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+            else { return nil }
+            return CGDisplayBounds(id.uint32Value)
+        }
+        // Query window geometry without reading names or capturing window contents.
+        let windows =
+            CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+            as? [[String: Any]] ?? []
+        isFullscreen = windows.contains { window in
+            guard window[kCGWindowOwnerPID as String] as? pid_t == pid,
+                window[kCGWindowLayer as String] as? Int == 0,
+                (window[kCGWindowAlpha as String] as? Double ?? 0) > 0,
+                let bounds = window[kCGWindowBounds as String] as? NSDictionary,
+                let frame = CGRect(dictionaryRepresentation: bounds)
+            else { return false }
+            return displayBounds.contains { Self.coversDisplay(frame, display: $0) }
+        }
+        return isFullscreen
+    }
+
+    private static func coversDisplay(_ frame: CGRect, display: CGRect) -> Bool {
+        abs(frame.minX - display.minX) <= 2 && abs(frame.maxX - display.maxX) <= 2
+            && abs(frame.minY - display.minY) <= 2 && abs(frame.maxY - display.maxY) <= 2
+    }
+
     private static func matches(_ bundleID: String, apps: [String]) -> Bool {
         apps.contains { bundleID == $0 || bundleID.hasPrefix($0 + ".") }
     }
@@ -103,9 +185,16 @@ final class ActivityMonitor {
         settings.pauseForMeetings = false
         settings.pauseForVideo = false
         return monitor.pauseReason(settings: settings) == nil
+            && monitor.pauseReason(settings: settings, focusIsPaused: true) == "Paused for your Focus"
             && matches("com.google.Chrome.helper", apps: browsers)
             && !matches("com.google.ChromeOther", apps: browsers)
             && matches("us.zoom.xos", apps: meetingApps)
+            && coversDisplay(
+                CGRect(x: -1920, y: 60, width: 1920, height: 1080),
+                display: CGRect(x: -1920, y: 60, width: 1920, height: 1080))
+            && !coversDisplay(
+                CGRect(x: 0, y: 24, width: 1920, height: 1056),
+                display: CGRect(x: 0, y: 0, width: 1920, height: 1080))
             && AVCaptureDevice.authorizationStatus(for: .video) == cameraPermission
             && AVCaptureDevice.authorizationStatus(for: .audio) == microphonePermission
     }

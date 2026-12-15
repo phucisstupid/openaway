@@ -37,9 +37,7 @@ struct GeneralView: View {
             }
             AppearanceSection(model: model)
             ExperienceView(model: model)
-            Section("Break sounds") {
-                Toggle("Play break sounds", isOn: $model.settings.soundEnabled)
-            }
+            BreakSoundSettingsView(model: model)
             Section {
                 Button("Reset to Defaults…") { showingReset = true }
             }
@@ -48,7 +46,7 @@ struct GeneralView: View {
             Button("Cancel", role: .cancel) {}
             Button("Reset to Defaults", role: .destructive) { model.resetSettings() }
         } message: {
-            Text("This resets all preferences and removes the imported image. Your activity history is kept.")
+            Text("This resets all preferences and removes imported images and sounds. Your activity history is kept.")
         }
     }
 }

@@ -6,16 +6,28 @@ struct BreakOverlayView: View {
     var sampleKind: BreakKind?
 
     private var kind: BreakKind {
-        sampleKind ?? (model.isPreviewing ? model.previewKind : model.engine.currentBreakKind)
+        sampleKind ?? (model.isPreviewing ? model.previewBreakKind : model.engine.currentBreakKind)
     }
     private var seconds: Int {
         if sampleKind == nil && !model.isPreviewing { return model.engine.remainingSeconds }
         return kind == .long ? model.settings.longBreakDurationMinutes * 60 : model.settings.breakDurationSeconds
     }
-    private var message: String { kind == .long ? "Stand up and stretch" : model.settings.breakMessage }
+    private var live: Bool { sampleKind == nil && !model.isPreviewing }
+    private var holding: Bool { live && model.engine.isHoldingCompletedBreak }
+    private var strict: Bool { live && model.engine.isStrictBreak }
+    private var timerStyle: BreakPresentationSettings.Timer {
+        strict ? .countdown : model.settings.breakPresentation.timer
+    }
+    private var message: String {
+        if holding { return "Break complete" }
+        if !model.settings.breakPresentation.showsTitle { return kind == .long ? "Long break" : "Eye break" }
+        guard sampleKind != nil else { return model.displayBreakMessage }
+        return kind == .long ? model.settings.breakPresentation.longBreakMessage : model.settings.breakMessage
+    }
     private var escapeHint: String {
         if model.isPreviewing { return "Esc to close preview" }
-        return model.escapeArmed ? "Press Esc again to skip" : "Press Esc twice to skip"
+        if model.escapeArmed { return holding ? "Press Esc again to end" : "Press Esc again to skip" }
+        return holding ? "Press Esc twice to end" : "Press Esc twice to skip"
     }
 
     var body: some View {
@@ -24,27 +36,31 @@ struct BreakOverlayView: View {
             let compact = size.height < 500
             let width = min(960, size.width)
             VStack {
-                clock(compact: compact)
+                if model.settings.breakPresentation.showsClock {
+                    clock(compact: compact)
+                } else {
+                    Spacer().frame(maxHeight: .infinity)
+                }
 
                 VStack {
-                    Text(message)
-                        .font(.system(size: min(compact ? 38 : 56, width * 0.075), weight: .medium))
-                        .multilineTextAlignment(.center)
-                        .lineLimit(compact ? 4 : 6)
-                        .minimumScaleFactor(0.35)
-                        .accessibilityAddTraits(.isHeader)
-                    Text(timeString(seconds))
-                        .font(.system(size: compact ? 54 : 88, weight: .light, design: .rounded))
-                        .monospacedDigit()
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.5)
-                        .layoutPriority(1)
-                        .accessibilityLabel("Time remaining")
-                        .accessibilityValue(spokenDuration(seconds))
+                    if strict {
+                        Label("Strict break", systemImage: "lock.fill")
+                            .font(compact ? .headline : .title3)
+                    }
+                    if holding || model.settings.breakPresentation.showsTitle || timerStyle == .hidden {
+                        Text(message)
+                            .font(.system(size: min(compact ? 38 : 56, width * 0.075), weight: .medium))
+                            .multilineTextAlignment(.center)
+                            .lineLimit(compact ? 4 : 6)
+                            .minimumScaleFactor(0.35)
+                            .accessibilityAddTraits(.isHeader)
+                    }
+                    if !holding { timer(compact: compact) }
                 }
                 .frame(width: width)
                 .foregroundStyle(.white)
-                if sampleKind == nil {
+
+                if !strict && sampleKind == nil {
                     VStack {
                         breakActions(compact: compact)
                         Text(escapeHint)
@@ -85,6 +101,31 @@ struct BreakOverlayView: View {
         .frame(maxHeight: .infinity, alignment: .top)
     }
 
+    @ViewBuilder
+    private func timer(compact: Bool) -> some View {
+        switch timerStyle {
+        case .countdown:
+            Text(timeString(seconds))
+                .font(.system(size: compact ? 54 : 88, weight: .light, design: .rounded))
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.5)
+                .layoutPriority(1)
+                .accessibilityLabel("Time remaining")
+                .accessibilityValue(spokenDuration(seconds))
+        case .progress:
+            ProgressView(value: live ? model.engine.progress : 0.5)
+                .progressViewStyle(.linear)
+                .tint(.white)
+                .environment(\.colorScheme, .dark)
+                .frame(maxWidth: 240)
+                .accessibilityLabel(live ? "Time remaining" : "Progress bar preview")
+                .accessibilityValue(live ? spokenDuration(seconds) : "")
+        case .hidden:
+            EmptyView()
+        }
+    }
+
     @ViewBuilder private func breakActions(compact: Bool) -> some View {
         #if compiler(>=6.2)
             if #available(macOS 26, *) {
@@ -103,9 +144,12 @@ struct BreakOverlayView: View {
         HStack {
             if model.isPreviewing {
                 Button("Close Preview") { model.closePreview() }
+            } else if holding {
+                Button("End Break") { model.endHeldBreak() }
             } else {
                 Button("Snooze 5 min") { model.snooze(minutes: 5) }
                     .accessibilityLabel("Snooze for 5 minutes")
+                    .disabled(!model.canSnooze)
                 Button("Skip Break") { model.skipBreak() }
             }
         }
@@ -138,10 +182,23 @@ struct BreakScreenMiniature: View {
     }
 
     private var accessibleAppearance: String {
-        let long = kind == .long
-        let message = long ? "Stand up and stretch" : model.settings.breakMessage
-        let seconds = long ? model.settings.longBreakDurationMinutes * 60 : model.settings.breakDurationSeconds
-        return "\(message), countdown \(spokenDuration(seconds)), time of day shown"
+        let settings = model.settings
+        let presentation = settings.breakPresentation
+        var parts: [String] = []
+        if presentation.showsTitle {
+            parts.append(kind == .long ? presentation.longBreakMessage : settings.breakMessage)
+        }
+        switch presentation.timer {
+        case .countdown:
+            let seconds = kind == .long ? settings.longBreakDurationMinutes * 60 : settings.breakDurationSeconds
+            parts.append("Countdown, \(spokenDuration(seconds))")
+        case .progress:
+            parts.append("Progress bar")
+        case .hidden:
+            parts.append("Timer hidden")
+        }
+        if presentation.showsClock { parts.append("Time of day shown") }
+        return parts.joined(separator: ", ")
     }
 }
 
@@ -191,13 +248,12 @@ struct WellnessReminderView: View {
                             .accessibilityLabel("Snooze for \(spokenDuration(minutes * 60))")
                     }
                 }
-                Button("Start Now") { model.startBreak(kind: model.engine.currentBreakKind) }
+                .disabled(!model.canSnooze)
+                Button("Start Now") { model.startNextBreak() }
                     .buttonStyle(.borderedProminent)
             }
             .controlSize(.large)
-            #if compiler(>=6.0)
-                .onGeometryChange(for: CGFloat.self, of: Self.leadingCorner) { cornerRadius = $0 }
-            #endif
+            .onGeometryChange(for: CGFloat.self, of: Self.leadingCorner) { cornerRadius = $0 }
         }
         .fixedSize()
     }
@@ -210,17 +266,28 @@ struct WellnessReminderView: View {
     }
 
     private var wellnessReminder: some View {
-        HStack {
-            Image(systemName: model.reminderKind == .posture ? "figure.seated.side" : "eye")
-                .font(.title)
-                .accessibilityHidden(true)
-                #if compiler(>=6.0)
-                    .onGeometryChange(for: CGFloat.self, of: Self.leadingCorner) { cornerRadius = $0 }
-                #endif
-            Text(model.reminderKind.message)
-                .font(.headline)
+        let kind = model.reminderKind
+        let scale = model.wellnessAppearance(for: kind).size.scale
+        let symbol: String
+        let custom: Bool
+        if case .custom(let reminder) = kind {
+            symbol = reminder.resolvedIcon
+            custom = true
+        } else {
+            symbol = kind == .posture ? "figure.seated.side" : "eye"
+            custom = false
         }
-        .fixedSize()
+        return HStack {
+            Image(systemName: symbol)
+                .font(.system(size: 20 * scale))
+                .accessibilityHidden(true)
+                .onGeometryChange(for: CGFloat.self, of: Self.leadingCorner) { cornerRadius = $0 }
+            Text(kind.message)
+                .font(.system(size: 14 * scale, weight: .medium))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: custom ? 320 * scale : nil)
+        .fixedSize(horizontal: !custom, vertical: true)
         .accessibilityElement(children: .combine)
     }
 }

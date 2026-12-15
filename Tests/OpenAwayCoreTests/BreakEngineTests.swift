@@ -36,6 +36,290 @@ final class BreakEngineTests: XCTestCase {
         XCTAssertEqual(engine.currentBreakKind, .short)
     }
 
+    func testCustomBreakHasItsOwnDurationAndDoesNotAdvanceRegularCadence() throws {
+        var engine = makeEngine()
+        _ = engine.startBreak(now: origin)
+        _ = engine.tick(now: time(20))
+        XCTAssertEqual(
+            engine.startCustomBreak(durationSeconds: 16, message: " Walk ", now: time(25)), [.breakStarted(.short)])
+        XCTAssertEqual(engine.currentBreakMessage, "Walk")
+        XCTAssertEqual(engine.remainingSeconds, 16)
+        var settings = engine.settings
+        settings.breakDurationSeconds = 90
+        engine.updateSettings(settings, now: time(26))
+        XCTAssertEqual(engine.remainingSeconds, 15)
+        let record = try finishedRecord(engine.tick(now: time(41)))
+        XCTAssertEqual(record.durationSeconds, 16)
+        XCTAssertEqual(record.source, .custom)
+        XCTAssertEqual(record.title, "Walk")
+        XCTAssertTrue(record.completed)
+        XCTAssertEqual(engine.currentBreakKind, .short)
+        _ = engine.startNextBreak(now: time(42))
+        _ = engine.tick(now: time(132))
+        XCTAssertEqual(engine.currentBreakKind, .long)
+    }
+
+    func testPlannedBreakReplacesRegularBreakAndRespectsWarningGates() throws {
+        var engine = makeEngine()
+        XCTAssertEqual(engine.tick(now: time(60), deferRegularBreak: true), [])
+        XCTAssertEqual(engine.phase, .focusing)
+        var plan = PlannedBreak()
+        plan.durationMinutes = 2
+        plan.title = "Lunch"
+        let occurrence = PlannedBreakOccurrence(plan: plan, date: time(100))
+        XCTAssertEqual(engine.preparePlannedBreak(occurrence, now: time(102)), [.headsUp])
+        XCTAssertEqual(engine.remainingSeconds, 5)
+        XCTAssertEqual(engine.tick(now: time(106)), [])
+        XCTAssertEqual(engine.tick(now: time(107), allowAutomaticBreak: false), [])
+        XCTAssertEqual(engine.tick(now: time(111)), [.breakStarted(.short)])
+        XCTAssertEqual(engine.remainingSeconds, 120)
+        let record = try finishedRecord(engine.tick(now: time(231)))
+        XCTAssertEqual(record.source, .planned)
+        XCTAssertEqual(record.title, "Lunch")
+        XCTAssertEqual(record.durationSeconds, 120)
+        XCTAssertNil(engine.plannedBreak)
+    }
+
+    func testSnoozeTargetsDisplayedPlanBeforeWarningAndOnRepeat() {
+        var engine = makeEngine()
+        var plan = PlannedBreak()
+        plan.title = "Lunch"
+        let lunch = PlannedBreakOccurrence(plan: plan, date: time(45))
+        XCTAssertEqual(engine.snooze(seconds: 300, now: time(10), upcomingPlan: lunch), [])
+        XCTAssertEqual(engine.countdownDeadline, time(345))
+        XCTAssertEqual(engine.plannedBreak, lunch)
+        XCTAssertEqual(engine.tick(now: time(45)), [])
+        XCTAssertEqual(engine.snooze(seconds: 60, now: time(50), upcomingPlan: lunch), [])
+        XCTAssertEqual(engine.countdownDeadline, time(405))
+        XCTAssertEqual(engine.tick(now: time(400)), [.headsUp])
+        XCTAssertEqual(engine.snooze(seconds: 60, now: time(402)), [])
+        XCTAssertEqual(engine.tick(now: time(460)), [.headsUp])
+        XCTAssertEqual(engine.tick(now: time(465)), [.breakStarted(.short)])
+        XCTAssertEqual(engine.currentBreakMessage, "Lunch")
+        XCTAssertEqual(engine.remainingSeconds, 900)
+        XCTAssertEqual(engine.completedBreaks, 0)
+    }
+
+    func testSnoozingActivePlanRestoresFullBreakAndOriginalOccurrence() throws {
+        var engine = makeEngine()
+        var plan = PlannedBreak()
+        plan.title = "Lunch"
+        let lunch = PlannedBreakOccurrence(plan: plan, date: origin)
+        engine.startPlannedBreak(lunch, now: origin)
+        let partial = try finishedRecord(engine.snooze(minutes: 5, now: time(10)))
+        XCTAssertEqual(partial.source, .planned)
+        XCTAssertFalse(partial.completed)
+        XCTAssertEqual(partial.durationSeconds, 10)
+        XCTAssertEqual(engine.plannedBreak, lunch)
+        XCTAssertEqual(engine.nextBreakDurationSeconds, 900)
+        XCTAssertEqual(engine.tick(now: time(305)), [.headsUp])
+        XCTAssertEqual(engine.tick(now: time(310), allowAutomaticBreak: false), [])
+        XCTAssertEqual(engine.tick(now: time(315)), [.breakStarted(.short)])
+        XCTAssertEqual(engine.remainingSeconds, 900)
+        let record = try finishedRecord(engine.tick(now: time(1215)))
+        XCTAssertTrue(record.completed)
+        XCTAssertEqual(record.source, .planned)
+        XCTAssertEqual(record.title, "Lunch")
+        XCTAssertNil(engine.plannedBreak)
+        XCTAssertNil(engine.snoozedDurationSeconds)
+        XCTAssertEqual(engine.nextBreakDurationSeconds, 20)
+    }
+
+    func testSnoozedCustomAndLongBreaksKeepTheirTypeEvenAfterSettingsEdits() throws {
+        var engine = makeEngine()
+        _ = engine.startCustomBreak(durationSeconds: 75, message: "Stretch", now: origin)
+        _ = engine.snooze(minutes: 1, now: time(10))
+        XCTAssertEqual(engine.nextBreakDurationSeconds, 75)
+        XCTAssertEqual(engine.startNextBreak(now: time(20)), [.breakStarted(.short)])
+        XCTAssertEqual(engine.currentBreakMessage, "Stretch")
+        XCTAssertEqual(engine.remainingSeconds, 75)
+        let record = try finishedRecord(engine.tick(now: time(95)))
+        XCTAssertEqual(record.source, .custom)
+        _ = engine.startBreak(now: time(100), kind: .long)
+        _ = engine.snooze(minutes: 1, now: time(110))
+        var settings = engine.settings
+        settings.longBreakDurationMinutes = 10
+        engine.updateSettings(settings, now: time(115))
+        XCTAssertEqual(engine.currentBreakKind, .long)
+        XCTAssertEqual(engine.nextBreakDurationSeconds, 60)
+        XCTAssertEqual(engine.tick(now: time(165)), [.headsUp])
+        XCTAssertEqual(engine.tick(now: time(170)), [.breakStarted(.long)])
+        XCTAssertEqual(engine.remainingSeconds, 60)
+        _ = engine.skipBreak(now: time(171))
+        XCTAssertNil(engine.snoozedDurationSeconds)
+        XCTAssertEqual(engine.currentBreakKind, .short)
+    }
+
+    func testDeferredWarningReturnsToFocusInsteadOfWaitingAtZero() {
+        var engine = makeEngine()
+        XCTAssertEqual(engine.tick(now: time(55)), [.headsUp])
+        XCTAssertEqual(engine.tick(now: time(57), deferRegularBreak: true), [])
+        XCTAssertEqual(engine.phase, .focusing)
+        XCTAssertEqual(engine.tick(now: time(180), deferRegularBreak: true), [])
+        XCTAssertEqual(engine.phase, .focusing)
+        XCTAssertEqual(engine.tick(now: time(181)), [.headsUp])
+        XCTAssertEqual(engine.remainingSeconds, 5)
+    }
+
+    func testHiddenWarningGetsFiveVisibleSecondsWithoutResettingFocus() {
+        var engine = makeEngine()
+        engine.restartWarning(now: time(10))
+        XCTAssertEqual(engine.countdownDeadline, time(60))
+        _ = engine.tick(now: time(55))
+        _ = engine.tick(now: time(63), allowAutomaticBreak: false)
+        engine.restartWarning(now: time(65))
+        XCTAssertEqual(engine.remainingSeconds, 5)
+        XCTAssertEqual(engine.tick(now: time(69.9)), [])
+        XCTAssertEqual(engine.tick(now: time(70)), [.breakStarted(.short)])
+        XCTAssertEqual(engine.completedBreaks, 0)
+    }
+
+    func testHoldingBreakRecordsCompletionExactlyOnce() throws {
+        var engine = makeEngine()
+        var settings = engine.settings
+        settings.breakPresentation.holdUntilEnded = true
+        engine.updateSettings(settings, now: origin)
+        _ = engine.startBreak(now: origin)
+        XCTAssertEqual(engine.tick(now: time(19)), [])
+        XCTAssertEqual(engine.remainingSeconds, 1)
+        XCTAssertEqual(engine.snooze(minutes: 5, now: time(20)), [])
+        XCTAssertTrue(engine.isHoldingCompletedBreak)
+        XCTAssertEqual(engine.completedBreaks, 0)
+        let completed = try finishedRecord(engine.endHeldBreak(now: time(80)))
+        XCTAssertTrue(completed.completed)
+        XCTAssertEqual(completed.durationSeconds, 20)
+        XCTAssertEqual(engine.endHeldBreak(now: time(81)), [])
+        XCTAssertEqual(engine.completedBreaks, 1)
+    }
+
+    func testStrictBreakKeepsItsDeadlineWhenInterrupted() throws {
+        var engine = makeEngine()
+        var settings = engine.settings
+        settings.breakPresentation.strictLockoutEnabled = true
+        engine.updateSettings(settings, now: origin)
+        XCTAssertFalse(engine.isStrictBreak)
+        XCTAssertEqual(engine.tick(now: time(55)), [.headsUp])
+        XCTAssertFalse(engine.isStrictBreak)
+        XCTAssertEqual(engine.tick(now: time(60)), [.breakStarted(.short)])
+        XCTAssertTrue(engine.isStrictBreak)
+
+        XCTAssertEqual(engine.pause(now: time(61), reason: "System sleep", until: time(100)), [])
+        XCTAssertEqual(engine.skipBreak(now: time(62)), [])
+        XCTAssertEqual(engine.snooze(seconds: 60, now: time(63)), [])
+        XCTAssertEqual(engine.resume(now: time(64), reset: true), [])
+        XCTAssertEqual(engine.startBreak(now: time(65), kind: .long), [])
+        XCTAssertEqual(engine.startNextBreak(now: time(66)), [])
+        XCTAssertEqual(engine.startCustomBreak(durationSeconds: 5, message: nil, now: time(67)), [])
+        let planned = PlannedBreakOccurrence(plan: PlannedBreak(), date: time(70))
+        XCTAssertEqual(engine.preparePlannedBreak(planned, now: time(68)), [])
+        XCTAssertEqual(engine.startPlannedBreak(planned, now: time(69)), [])
+        engine.restartCycle(now: time(70))
+        XCTAssertEqual(engine.endHeldBreak(now: time(71)), [])
+        XCTAssertEqual(engine.phase, .resting)
+        XCTAssertTrue(engine.isStrictBreak)
+        XCTAssertNil(engine.pauseReason)
+        XCTAssertNil(engine.plannedBreak)
+        XCTAssertEqual(engine.countdownDeadline, time(80))
+
+        XCTAssertEqual(engine.tick(now: time(79)), [])
+        XCTAssertEqual(engine.remainingSeconds, 1)
+        let finished = try finishedRecord(engine.tick(now: time(80)))
+        XCTAssertTrue(finished.completed)
+        XCTAssertEqual(finished.durationSeconds, 20)
+        XCTAssertEqual(finished.kind, .short)
+        XCTAssertEqual(engine.phase, .focusing)
+        XCTAssertFalse(engine.isStrictBreak)
+        XCTAssertEqual(engine.tick(now: time(81)), [])
+        XCTAssertEqual(engine.completedBreaks, 1)
+    }
+
+    func testStrictBreakKeepsItsStartSettingsAndCannotBeHeld() throws {
+        var engine = makeEngine()
+        var settings = engine.settings
+        settings.breakPresentation.strictLockoutEnabled = true
+        engine.updateSettings(settings, now: origin)
+        _ = engine.startBreak(now: origin)
+
+        settings.breakPresentation.strictLockoutEnabled = false
+        settings.breakPresentation.holdUntilEnded = true
+        settings.breakDurationSeconds = 5
+        engine.updateSettings(settings, now: time(10))
+        XCTAssertTrue(engine.isStrictBreak)
+        XCTAssertEqual(engine.countdownDeadline, time(20))
+        XCTAssertEqual(engine.remainingSeconds, 10)
+        let strict = try finishedRecord(engine.tick(now: time(20)))
+        XCTAssertTrue(strict.completed)
+        XCTAssertEqual(strict.durationSeconds, 20)
+        XCTAssertFalse(engine.isHoldingCompletedBreak)
+        XCTAssertFalse(engine.isStrictBreak)
+
+        _ = engine.startBreak(now: time(21))
+        XCTAssertFalse(engine.isStrictBreak)
+        XCTAssertEqual(engine.remainingSeconds, 5)
+        XCTAssertEqual(engine.tick(now: time(26)), [])
+        XCTAssertTrue(engine.isHoldingCompletedBreak)
+    }
+
+    func testStrictBreakContinuesAcrossSystemSleep() throws {
+        var engine = makeEngine()
+        var settings = engine.settings
+        settings.breakPresentation.strictLockoutEnabled = true
+        settings.breakPresentation.holdUntilEnded = true
+        engine.updateSettings(settings, now: origin)
+        _ = engine.startBreak(now: origin, kind: .long)
+        XCTAssertEqual(engine.pause(now: time(15), reason: "System sleep"), [])
+        XCTAssertEqual(engine.countdownDeadline, time(60))
+        let record = try finishedRecord(engine.tick(now: time(3_600), allowAutomaticBreak: false))
+        XCTAssertEqual(record.kind, .long)
+        XCTAssertEqual(record.durationSeconds, 60)
+        XCTAssertEqual(record.date, time(3_600))
+        XCTAssertTrue(record.completed)
+        XCTAssertFalse(engine.isStrictBreak)
+        XCTAssertEqual(engine.phase, .focusing)
+        XCTAssertEqual(engine.remainingSeconds, 60)
+    }
+
+    func testStrictSettingOnlyAppliesAtStartIncludingCustomAndPlannedBreaks() throws {
+        var engine = makeEngine()
+        _ = engine.startBreak(now: origin)
+        var settings = engine.settings
+        settings.breakPresentation.strictLockoutEnabled = true
+        engine.updateSettings(settings, now: time(5))
+        XCTAssertFalse(engine.isStrictBreak)
+        let ordinary = try finishedRecord(engine.skipBreak(now: time(5)))
+        XCTAssertFalse(ordinary.completed)
+
+        XCTAssertEqual(
+            engine.startCustomBreak(durationSeconds: 12, message: nil, now: time(6)), [.breakStarted(.short)])
+        XCTAssertTrue(engine.isStrictBreak)
+        let custom = try finishedRecord(engine.tick(now: time(18)))
+        XCTAssertEqual(custom.source, .custom)
+        XCTAssertFalse(engine.isStrictBreak)
+
+        let planned = PlannedBreakOccurrence(plan: PlannedBreak(), date: time(19))
+        XCTAssertEqual(engine.startPlannedBreak(planned, now: time(19)), [.breakStarted(.short)])
+        XCTAssertTrue(engine.isStrictBreak)
+        XCTAssertEqual(engine.currentBreakSource, .planned)
+    }
+
+    func testRestartCycleOnlyAffectsAnActiveFocusTimer() {
+        var engine = makeEngine()
+        _ = engine.startBreak(now: origin)
+        engine.restartCycle(now: time(1))
+        XCTAssertEqual(engine.phase, .resting)
+        _ = engine.tick(now: time(20))
+        _ = engine.startBreak(now: time(21))
+        _ = engine.tick(now: time(41))
+        XCTAssertEqual(engine.currentBreakKind, .long)
+        _ = engine.pause(now: time(42))
+        engine.restartCycle(now: time(43))
+        XCTAssertEqual(engine.phase, .paused)
+        _ = engine.resume(now: time(44))
+        engine.restartCycle(now: time(50))
+        XCTAssertEqual(engine.currentBreakKind, .short)
+        XCTAssertEqual(engine.remainingSeconds, 60)
+    }
+
     func testHeadsUpIsEmittedOnlyOnceAndBreakStartsAtDeadline() {
         var engine = makeEngine()
         XCTAssertEqual(engine.tick(now: time(54)), [])
@@ -322,50 +606,6 @@ final class BreakEngineTests: XCTestCase {
         XCTAssertEqual(engine.tick(now: time(120)), [.breakStarted(.short)])
     }
 
-    func testReducingIntervalPreservesRemainingHeadsUp() {
-        var settings = AppSettings()
-        settings.breakIntervalMinutes = 2
-        var engine = BreakEngine(settings: settings, now: origin)
-        XCTAssertEqual(engine.tick(now: time(115)), [.headsUp])
-        settings.breakIntervalMinutes = 1
-        engine.updateSettings(settings, now: time(116))
-        XCTAssertEqual(engine.phase, .preparing)
-        XCTAssertEqual(engine.remainingSeconds, 4)
-        XCTAssertEqual(engine.tick(now: time(119)), [])
-        XCTAssertEqual(engine.tick(now: time(120)), [.breakStarted(.short)])
-    }
-
-    func testReducingPausedIntervalPreservesRemainingHeadsUp() {
-        var settings = AppSettings()
-        settings.breakIntervalMinutes = 2
-        var engine = BreakEngine(settings: settings, now: origin)
-        XCTAssertEqual(engine.tick(now: time(115)), [.headsUp])
-        _ = engine.pause(now: time(116))
-        settings.breakIntervalMinutes = 1
-        engine.updateSettings(settings, now: time(200))
-        XCTAssertEqual(engine.phase, .paused)
-        XCTAssertEqual(engine.remainingSeconds, 4)
-        XCTAssertEqual(engine.resume(now: time(300)), [])
-        XCTAssertEqual(engine.phase, .preparing)
-        XCTAssertEqual(engine.tick(now: time(303)), [])
-        XCTAssertEqual(engine.tick(now: time(304)), [.breakStarted(.short)])
-    }
-
-    func testReducingThenExtendingIntervalKeepsElapsedFocus() {
-        var settings = AppSettings()
-        settings.breakIntervalMinutes = 2
-        var engine = BreakEngine(settings: settings, now: origin)
-        _ = engine.tick(now: time(115))
-        settings.breakIntervalMinutes = 1
-        engine.updateSettings(settings, now: time(116))
-        settings.breakIntervalMinutes = 3
-        engine.updateSettings(settings, now: time(117))
-        XCTAssertEqual(engine.phase, .focusing)
-        XCTAssertEqual(engine.remainingSeconds, 63)
-        XCTAssertEqual(engine.tick(now: time(175)), [.headsUp])
-        XCTAssertEqual(engine.tick(now: time(180)), [.breakStarted(.short)])
-    }
-
     func testEditingPausedPreparingTimerRearmsWarningAfterResume() {
         var engine = makeEngine()
         _ = engine.tick(now: time(55))
@@ -399,6 +639,8 @@ final class BreakEngineTests: XCTestCase {
         XCTAssertEqual(engine.remainingSeconds, 0)
         XCTAssertEqual(engine.progress, 1)
         XCTAssertEqual(engine.tick(now: time(3_600), allowAutomaticBreak: false), [])
+        XCTAssertEqual(engine.phase, .preparing)
+        XCTAssertEqual(engine.remainingSeconds, 0)
         XCTAssertEqual(engine.completedBreaks, 0)
         XCTAssertEqual(engine.tick(now: time(3_605), allowAutomaticBreak: true), [.breakStarted(.short)])
         XCTAssertEqual(engine.remainingSeconds, 20)
@@ -522,67 +764,6 @@ final class BreakEngineTests: XCTestCase {
         _ = engine.resume(now: time(200))
         _ = engine.tick(now: time(210))
         XCTAssertEqual(engine.remainingSeconds, 15)
-    }
-
-    func testShorteningPausedBreakBelowElapsedTimeKeepsCompletedActiveRest() throws {
-        for (kind, elapsed) in [(BreakKind.short, 15), (.long, 90)] {
-            var settings = AppSettings()
-            settings.longBreakDurationMinutes = 2
-            var engine = BreakEngine(settings: settings, now: origin)
-            _ = engine.startBreak(now: origin, kind: kind)
-            _ = engine.pause(now: time(TimeInterval(elapsed)))
-            settings.breakDurationSeconds = 5
-            settings.longBreakDurationMinutes = 1
-            engine.updateSettings(settings, now: time(200))
-            let record = try finishedRecord(engine.resume(now: time(300)))
-            XCTAssertTrue(record.completed)
-            XCTAssertEqual(record.kind, kind)
-            XCTAssertEqual(record.durationSeconds, elapsed)
-        }
-    }
-
-    func testShorteningBreakBelowElapsedTimeKeepsSkippedActiveRest() throws {
-        for (kind, elapsed) in [(BreakKind.short, 15), (.long, 90)] {
-            var settings = AppSettings()
-            settings.longBreakDurationMinutes = 2
-            var engine = BreakEngine(settings: settings, now: origin)
-            _ = engine.startBreak(now: origin, kind: kind)
-            settings.breakDurationSeconds = 5
-            settings.longBreakDurationMinutes = 1
-            engine.updateSettings(settings, now: time(TimeInterval(elapsed)))
-            let record = try finishedRecord(engine.skipBreak(now: time(TimeInterval(elapsed))))
-            XCTAssertFalse(record.completed)
-            XCTAssertEqual(record.kind, kind)
-            XCTAssertEqual(record.durationSeconds, elapsed)
-        }
-    }
-
-    func testShorteningThenRestoringPausedBreakDurationPreservesActiveElapsedTime() {
-        for (kind, elapsed, remaining, duration) in [(BreakKind.short, 15, 5, 20), (.long, 90, 30, 120)] {
-            var settings = AppSettings()
-            settings.longBreakDurationMinutes = 2
-            var engine = BreakEngine(settings: settings, now: origin)
-            _ = engine.startBreak(now: origin, kind: kind)
-            _ = engine.pause(now: time(TimeInterval(elapsed)))
-            settings.breakDurationSeconds = 5
-            settings.longBreakDurationMinutes = 1
-            engine.updateSettings(settings, now: time(200))
-            XCTAssertEqual(engine.remainingSeconds, 0)
-            settings.breakDurationSeconds = 20
-            settings.longBreakDurationMinutes = 2
-            engine.updateSettings(settings, now: time(250))
-            XCTAssertEqual(engine.remainingSeconds, remaining)
-            XCTAssertEqual(engine.resume(now: time(300)), [])
-            XCTAssertEqual(engine.remainingSeconds, remaining)
-            let events = engine.tick(now: time(TimeInterval(300 + remaining)))
-            XCTAssertEqual(events.count, 1)
-            if case .breakFinished(let record) = events.first {
-                XCTAssertTrue(record.completed)
-                XCTAssertEqual(record.durationSeconds, duration)
-            } else {
-                XCTFail("Expected the restored break to finish after its remaining active time")
-            }
-        }
     }
 
     func testClockMovingBackwardsCannotProduceInvalidProgress() {

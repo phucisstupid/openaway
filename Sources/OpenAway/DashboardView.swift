@@ -18,7 +18,7 @@ struct DashboardView: View {
             case "wellness": WellnessView(model: model)
             case "breaks": ScheduleView(model: model)
             case "pauses": AutomaticPauseView(model: model)
-            case "shortcuts": KeyboardShortcutsView()
+            case "shortcuts": KeyboardShortcutsView(model: model)
             case "about": AboutView()
             case "insights": InsightsView(model: model)
             default: GeneralView(model: model)
