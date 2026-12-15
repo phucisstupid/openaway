@@ -2,10 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleIdentifier</key><string>org.openaway.OpenAway</string>
-    <key>CFBundleName</key><string>OpenAway</string>
-    <key>CFBundleDisplayName</key><string>OpenAway</string>
-    <key>CFBundleExecutable</key><string>OpenAway</string>
+    <key>CFBundleIdentifier</key><string>org.wink.Wink</string>
+    <key>CFBundleName</key><string>Wink</string>
+    <key>CFBundleDisplayName</key><string>Wink</string>
+    <key>CFBundleExecutable</key><string>Wink</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>0.6.3</string>
     <key>CFBundleVersion</key><string>1</string>
@@ -14,18 +14,18 @@
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSPrincipalClass</key><string>NSApplication</string>
-    <key>NSHumanReadableCopyright</key><string>OpenAway contributors. MIT License.</string>
+    <key>NSHumanReadableCopyright</key><string>Wink contributors. MIT License.</string>
     <key>NSAppleScriptEnabled</key><true/>
-    <key>OSAScriptingDefinition</key><string>OpenAway.sdef</string>
+    <key>OSAScriptingDefinition</key><string>Wink.sdef</string>
     <key>CFBundleURLTypes</key>
     <array>
         <dict>
-            <key>CFBundleURLName</key><string>org.openaway.OpenAway.timer</string>
+            <key>CFBundleURLName</key><string>org.wink.Wink.timer</string>
             <key>CFBundleTypeRole</key><string>Viewer</string>
-            <key>CFBundleURLSchemes</key><array><string>openaway</string></array>
+            <key>CFBundleURLSchemes</key><array><string>wink</string></array>
         </dict>
     </array>
-    <key>NSCalendarsUsageDescription</key><string>OpenAway uses event times to pause break reminders during calendar events you select.</string>
-    <key>NSCalendarsFullAccessUsageDescription</key><string>OpenAway uses event times to pause break reminders during calendar events you select.</string>
+    <key>NSCalendarsUsageDescription</key><string>Wink uses event times to pause break reminders during calendar events you select.</string>
+    <key>NSCalendarsFullAccessUsageDescription</key><string>Wink uses event times to pause break reminders during calendar events you select.</string>
 </dict>
 </plist>

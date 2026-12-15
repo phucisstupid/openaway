@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Run the deterministic core tests using only Swift and Foundation. This fallback
-# compiles OpenAwayCore and Tests/OpenAwayCoreTests with per-file isolation on Macs
+# compiles WinkCore and Tests/WinkCoreTests with per-file isolation on Macs
 # whose Command Line Tools do not include XCTest. Use `swift test` with full Xcode
 # installed for XCTest. To choose the standalone tools explicitly, prefix this
 # command with DEVELOPER_DIR=/Library/Developer/CommandLineTools.
 set -euo pipefail
 
 PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-TEST_WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/openaway-core-tests.XXXXXX")"
+TEST_WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/wink-core-tests.XXXXXX")"
 trap 'rm -rf "$TEST_WORK_DIR"' EXIT
 
 python3 - "$PROJECT_ROOT" "$TEST_WORK_DIR" <<'PY'
@@ -25,7 +25,7 @@ import Foundation
 private let assertionLock = NSLock()
 private var recordedAssertions = 0
 
-public func _openAwayAssertionCount() -> Int {
+public func _winkAssertionCount() -> Int {
     assertionLock.lock()
     defer { assertionLock.unlock() }
     return recordedAssertions
@@ -345,7 +345,7 @@ def top_level_test_methods(class_body: str) -> list[tuple[str, bool, bool]]:
             i += 1
     return methods
 
-test_sources = sorted((root / "Tests/OpenAwayCoreTests").rglob("*.swift"))
+test_sources = sorted((root / "Tests/WinkCoreTests").rglob("*.swift"))
 if not test_sources:
     raise SystemExit("No core test files found.")
 
@@ -395,7 +395,7 @@ enum CoreTestRunner {{
     @MainActor
     static func main() async {{
 {chr(10).join(invocations)}
-        print("PASS: {len(invocations)} core test cases, \\(_openAwayAssertionCount()) assertions (Foundation fallback runner).")
+        print("PASS: {len(invocations)} core test cases, \\(_winkAssertionCount()) assertions (Foundation fallback runner).")
     }}
 }}
 '''
@@ -411,12 +411,12 @@ mkdir -p "$MODULE_CACHE"
 CORE_SOURCES=()
 while IFS= read -r -d '' file; do
     CORE_SOURCES+=("$file")
-done < <(find "$PROJECT_ROOT/Sources/OpenAwayCore" -type f -name '*.swift' -print0 | LC_ALL=C sort -z)
+done < <(find "$PROJECT_ROOT/Sources/WinkCore" -type f -name '*.swift' -print0 | LC_ALL=C sort -z)
 
 TEST_SOURCES=()
 while IFS= read -r -d '' file; do
     TEST_SOURCES+=("$file")
-done < <(find "$PROJECT_ROOT/Tests/OpenAwayCoreTests" -type f -name '*.swift' -print0 | LC_ALL=C sort -z)
+done < <(find "$PROJECT_ROOT/Tests/WinkCoreTests" -type f -name '*.swift' -print0 | LC_ALL=C sort -z)
 
 xcrun swiftc -parse-as-library -whole-module-optimization -module-name XCTest \
     -sdk "$SDK" -target "$TARGET" -module-cache-path "$MODULE_CACHE" \
@@ -424,15 +424,15 @@ xcrun swiftc -parse-as-library -whole-module-optimization -module-name XCTest \
     -emit-library -Xlinker -install_name -Xlinker "@rpath/libXCTest.dylib" \
     "$TEST_WORK_DIR/XCTest.swift" -o "$TEST_WORK_DIR/libXCTest.dylib"
 
-xcrun swiftc -parse-as-library -whole-module-optimization -enable-testing -module-name OpenAwayCore \
+xcrun swiftc -parse-as-library -whole-module-optimization -enable-testing -module-name WinkCore \
     -sdk "$SDK" -target "$TARGET" -module-cache-path "$MODULE_CACHE" \
-    -emit-module -emit-module-path "$TEST_WORK_DIR/OpenAwayCore.swiftmodule" \
-    -emit-library -Xlinker -install_name -Xlinker "@rpath/libOpenAwayCore.dylib" \
-    "${CORE_SOURCES[@]}" -o "$TEST_WORK_DIR/libOpenAwayCore.dylib"
+    -emit-module -emit-module-path "$TEST_WORK_DIR/WinkCore.swiftmodule" \
+    -emit-library -Xlinker -install_name -Xlinker "@rpath/libWinkCore.dylib" \
+    "${CORE_SOURCES[@]}" -o "$TEST_WORK_DIR/libWinkCore.dylib"
 
-xcrun swiftc -parse-as-library -module-name OpenAwayCoreTests \
+xcrun swiftc -parse-as-library -module-name WinkCoreTests \
     -sdk "$SDK" -target "$TARGET" -module-cache-path "$MODULE_CACHE" \
-    -I "$TEST_WORK_DIR" -L "$TEST_WORK_DIR" -lXCTest -lOpenAwayCore \
+    -I "$TEST_WORK_DIR" -L "$TEST_WORK_DIR" -lXCTest -lWinkCore \
     -Xlinker -rpath -Xlinker "$TEST_WORK_DIR" \
     "${TEST_SOURCES[@]}" "$TEST_WORK_DIR/TestMain.swift" -o "$TEST_WORK_DIR/CoreTests"
 

@@ -57,15 +57,15 @@ jobs:
           set -euo pipefail
           [[ "$(uname -m)" == arm64 ]] || exit 1
           ./scripts/build-app.sh
-          mv dist/OpenAway-macos.zip dist/OpenAway-macos-arm64.zip
+          mv dist/Wink-macos.zip dist/Wink-macos-arm64.zip
       - name: Verify arm64 archive and checksum
         run: |
           set -euo pipefail
           VERIFY_DIR=$(mktemp -d)
           trap 'rm -rf "$VERIFY_DIR"' EXIT
-          ditto -x -k dist/OpenAway-macos-arm64.zip "$VERIFY_DIR"
-          APP_BUNDLE="$VERIFY_DIR/OpenAway.app"
-          WIDGET_BUNDLE="$APP_BUNDLE/Contents/PlugIns/OpenAwayWidget.appex"
+          ditto -x -k dist/Wink-macos-arm64.zip "$VERIFY_DIR"
+          APP_BUNDLE="$VERIFY_DIR/Wink.app"
+          WIDGET_BUNDLE="$APP_BUNDLE/Contents/PlugIns/WinkWidget.appex"
           APP_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_BUNDLE/Contents/Info.plist")
           APP_BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_BUNDLE/Contents/Info.plist")
           [[ "$RELEASE_TAG" == "v$APP_VERSION" ]] || exit 1
@@ -74,17 +74,17 @@ jobs:
           test -d "$WIDGET_BUNDLE"
           [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$WIDGET_BUNDLE/Contents/Info.plist")" == "$APP_VERSION" ]] || exit 1
           [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$WIDGET_BUNDLE/Contents/Info.plist")" == "$APP_BUILD" ]] || exit 1
-          [[ "$(lipo -archs "$WIDGET_BUNDLE/Contents/MacOS/OpenAwayWidget")" == arm64 ]] || exit 1
+          [[ "$(lipo -archs "$WIDGET_BUNDLE/Contents/MacOS/WinkWidget")" == arm64 ]] || exit 1
           codesign --verify --strict "$WIDGET_BUNDLE"
           codesign --verify --deep --strict "$APP_BUNDLE"
-          [[ "$(lipo -archs "$APP_BUNDLE/Contents/MacOS/OpenAway")" == arm64 ]] || exit 1
+          [[ "$(lipo -archs "$APP_BUNDLE/Contents/MacOS/Wink")" == arm64 ]] || exit 1
           EXPECTED_SDK="$(xcrun --sdk macosx --show-sdk-version)"
           [[ "$EXPECTED_SDK" == *.* ]] || EXPECTED_SDK="$EXPECTED_SDK.0"
-          [[ "$(otool -arch arm64 -l "$APP_BUNDLE/Contents/MacOS/OpenAway" | awk '/cmd LC_BUILD_VERSION/{f=1} f && $1=="sdk"{print $2; exit}')" == "$EXPECTED_SDK" ]] || exit 1
-          "$APP_BUNDLE/Contents/MacOS/OpenAway" --smoke-test
+          [[ "$(otool -arch arm64 -l "$APP_BUNDLE/Contents/MacOS/Wink" | awk '/cmd LC_BUILD_VERSION/{f=1} f && $1=="sdk"{print $2; exit}')" == "$EXPECTED_SDK" ]] || exit 1
+          "$APP_BUNDLE/Contents/MacOS/Wink" --smoke-test
           cd dist
-          shasum -a 256 OpenAway-macos-arm64.zip > OpenAway-macos-arm64.zip.sha256
-          shasum -a 256 -c OpenAway-macos-arm64.zip.sha256
+          shasum -a 256 Wink-macos-arm64.zip > Wink-macos-arm64.zip.sha256
+          shasum -a 256 -c Wink-macos-arm64.zip.sha256
       - name: Build universal app and icon
         run: ./scripts/build-app.sh --universal
       - name: Verify release archive and checksum
@@ -92,9 +92,9 @@ jobs:
           set -euo pipefail
           VERIFY_DIR=$(mktemp -d)
           trap 'rm -rf "$VERIFY_DIR"' EXIT
-          ditto -x -k dist/OpenAway-macos-universal.zip "$VERIFY_DIR"
-          APP_BUNDLE="$VERIFY_DIR/OpenAway.app"
-          WIDGET_BUNDLE="$APP_BUNDLE/Contents/PlugIns/OpenAwayWidget.appex"
+          ditto -x -k dist/Wink-macos-universal.zip "$VERIFY_DIR"
+          APP_BUNDLE="$VERIFY_DIR/Wink.app"
+          WIDGET_BUNDLE="$APP_BUNDLE/Contents/PlugIns/WinkWidget.appex"
           APP_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_BUNDLE/Contents/Info.plist")
           APP_BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_BUNDLE/Contents/Info.plist")
           [[ "$RELEASE_TAG" == "v$APP_VERSION" ]] || exit 1
@@ -103,21 +103,21 @@ jobs:
           test -d "$WIDGET_BUNDLE"
           [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$WIDGET_BUNDLE/Contents/Info.plist")" == "$APP_VERSION" ]] || exit 1
           [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$WIDGET_BUNDLE/Contents/Info.plist")" == "$APP_BUILD" ]] || exit 1
-          lipo "$WIDGET_BUNDLE/Contents/MacOS/OpenAwayWidget" -verify_arch arm64
-          lipo "$WIDGET_BUNDLE/Contents/MacOS/OpenAwayWidget" -verify_arch x86_64
+          lipo "$WIDGET_BUNDLE/Contents/MacOS/WinkWidget" -verify_arch arm64
+          lipo "$WIDGET_BUNDLE/Contents/MacOS/WinkWidget" -verify_arch x86_64
           codesign --verify --strict "$WIDGET_BUNDLE"
           codesign --verify --deep --strict "$APP_BUNDLE"
-          lipo "$APP_BUNDLE/Contents/MacOS/OpenAway" -verify_arch arm64
-          lipo "$APP_BUNDLE/Contents/MacOS/OpenAway" -verify_arch x86_64
+          lipo "$APP_BUNDLE/Contents/MacOS/Wink" -verify_arch arm64
+          lipo "$APP_BUNDLE/Contents/MacOS/Wink" -verify_arch x86_64
           EXPECTED_SDK="$(xcrun --sdk macosx --show-sdk-version)"
           [[ "$EXPECTED_SDK" == *.* ]] || EXPECTED_SDK="$EXPECTED_SDK.0"
           for ARCH in arm64 x86_64; do
-            [[ "$(otool -arch "$ARCH" -l "$APP_BUNDLE/Contents/MacOS/OpenAway" | awk '/cmd LC_BUILD_VERSION/{f=1} f && $1=="sdk"{print $2; exit}')" == "$EXPECTED_SDK" ]] || exit 1
+            [[ "$(otool -arch "$ARCH" -l "$APP_BUNDLE/Contents/MacOS/Wink" | awk '/cmd LC_BUILD_VERSION/{f=1} f && $1=="sdk"{print $2; exit}')" == "$EXPECTED_SDK" ]] || exit 1
           done
-          "$APP_BUNDLE/Contents/MacOS/OpenAway" --smoke-test
+          "$APP_BUNDLE/Contents/MacOS/Wink" --smoke-test
           cd dist
-          shasum -a 256 OpenAway-macos-universal.zip > OpenAway-macos-universal.zip.sha256
-          shasum -a 256 -c OpenAway-macos-universal.zip.sha256
+          shasum -a 256 Wink-macos-universal.zip > Wink-macos-universal.zip.sha256
+          shasum -a 256 -c Wink-macos-universal.zip.sha256
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -126,9 +126,9 @@ jobs:
           set -euo pipefail
           RELEASE_NOTES=$(git for-each-ref --format='%(contents)' "refs/tags/$RELEASE_TAG")
           gh release create "$RELEASE_TAG" \
-            dist/OpenAway-macos-arm64.zip dist/OpenAway-macos-arm64.zip.sha256 \
-            dist/OpenAway-macos-universal.zip dist/OpenAway-macos-universal.zip.sha256 \
-            --verify-tag --title "OpenAway ${RELEASE_TAG#v}" --notes "$RELEASE_NOTES"
+            dist/Wink-macos-arm64.zip dist/Wink-macos-arm64.zip.sha256 \
+            dist/Wink-macos-universal.zip dist/Wink-macos-universal.zip.sha256 \
+            --verify-tag --title "Wink ${RELEASE_TAG#v}" --notes "$RELEASE_NOTES"
 
   create-dmg:
     needs: release
@@ -147,7 +147,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
-          EXISTING_DMG=$(gh release view "$RELEASE_TAG" --json assets --jq 'any(.assets[]; .name == "OpenAway-macos-universal.dmg" or .name == "OpenAway-macos-universal.dmg.sha256" or .name == "OpenAway-macos.dmg" or .name == "OpenAway-macos.dmg.sha256")')
+          EXISTING_DMG=$(gh release view "$RELEASE_TAG" --json assets --jq 'any(.assets[]; .name == "Wink-macos-universal.dmg" or .name == "Wink-macos-universal.dmg.sha256" or .name == "Wink-macos.dmg" or .name == "Wink-macos.dmg.sha256")')
           if [[ "$EXISTING_DMG" == true ]]; then
             echo "::error::DMG assets already exist; refusing to overwrite published files."
             exit 1
@@ -156,16 +156,16 @@ jobs:
           echo "DMG_WORK_DIR=$WORK_DIR" >> "$GITHUB_ENV"
           cd "$WORK_DIR"
           # Recovery also supports releases published before universal assets were named explicitly.
-          UNIVERSAL_ZIP=$(gh release view "$RELEASE_TAG" --json assets --jq 'if any(.assets[]; .name == "OpenAway-macos-universal.zip") then "OpenAway-macos-universal.zip" else "OpenAway-macos.zip" end')
+          UNIVERSAL_ZIP=$(gh release view "$RELEASE_TAG" --json assets --jq 'if any(.assets[]; .name == "Wink-macos-universal.zip") then "Wink-macos-universal.zip" else "Wink-macos.zip" end')
           gh release download "$RELEASE_TAG" --pattern "$UNIVERSAL_ZIP" --pattern "$UNIVERSAL_ZIP.sha256"
           [[ "$(wc -l < "$UNIVERSAL_ZIP.sha256")" -eq 1 ]] || exit 1
           read -r CHECKSUM ASSET_NAME < "$UNIVERSAL_ZIP.sha256"
           [[ "$CHECKSUM" =~ ^[a-f0-9]{64}$ && "$ASSET_NAME" == "$UNIVERSAL_ZIP" ]] || exit 1
           shasum -a 256 -c "$UNIVERSAL_ZIP.sha256"
           ditto -x -k "$UNIVERSAL_ZIP" "$WORK_DIR"
-          APP_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' OpenAway.app/Contents/Info.plist)
+          APP_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Wink.app/Contents/Info.plist)
           [[ "$RELEASE_TAG" == "v$APP_VERSION" ]] || exit 1
-          codesign --verify --deep --strict OpenAway.app
+          codesign --verify --deep --strict Wink.app
       - name: Resolve latest create-dmg release
         id: create-dmg-version
         env:
@@ -194,35 +194,35 @@ jobs:
           trap cleanup_mount EXIT
           cd "$WORK_DIR"
           mkdir source
-          mv OpenAway.app source/
+          mv Wink.app source/
           "$GITHUB_WORKSPACE/create-dmg/create-dmg" \
-            --volname OpenAway \
+            --volname Wink \
             --window-pos 200 120 --window-size 600 400 \
-            --icon-size 100 --icon OpenAway.app 160 180 \
+            --icon-size 100 --icon Wink.app 160 180 \
             --app-drop-link 440 180 \
-            "$WORK_DIR/OpenAway-macos-universal.dmg" "$WORK_DIR/source"
-          hdiutil verify OpenAway-macos-universal.dmg
+            "$WORK_DIR/Wink-macos-universal.dmg" "$WORK_DIR/source"
+          hdiutil verify Wink-macos-universal.dmg
           mkdir "$WORK_DIR/mount"
-          hdiutil attach OpenAway-macos-universal.dmg -readonly -nobrowse -mountpoint "$WORK_DIR/mount"
+          hdiutil attach Wink-macos-universal.dmg -readonly -nobrowse -mountpoint "$WORK_DIR/mount"
           MOUNTED=true
-          codesign --verify --deep --strict "$WORK_DIR/mount/OpenAway.app"
-          lipo "$WORK_DIR/mount/OpenAway.app/Contents/MacOS/OpenAway" -verify_arch arm64
-          lipo "$WORK_DIR/mount/OpenAway.app/Contents/MacOS/OpenAway" -verify_arch x86_64
-          diff -qr source/OpenAway.app "$WORK_DIR/mount/OpenAway.app"
+          codesign --verify --deep --strict "$WORK_DIR/mount/Wink.app"
+          lipo "$WORK_DIR/mount/Wink.app/Contents/MacOS/Wink" -verify_arch arm64
+          lipo "$WORK_DIR/mount/Wink.app/Contents/MacOS/Wink" -verify_arch x86_64
+          diff -qr source/Wink.app "$WORK_DIR/mount/Wink.app"
           [[ -L "$WORK_DIR/mount/Applications" && "$(readlink "$WORK_DIR/mount/Applications")" == /Applications ]] || exit 1
           hdiutil detach "$WORK_DIR/mount"
           MOUNTED=false
-          shasum -a 256 OpenAway-macos-universal.dmg > OpenAway-macos-universal.dmg.sha256
-          shasum -a 256 -c OpenAway-macos-universal.dmg.sha256
+          shasum -a 256 Wink-macos-universal.dmg > Wink-macos-universal.dmg.sha256
+          shasum -a 256 -c Wink-macos-universal.dmg.sha256
       - name: Publish DMG assets
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$RELEASE_TAG" "$DMG_WORK_DIR/OpenAway-macos-universal.dmg" "$DMG_WORK_DIR/OpenAway-macos-universal.dmg.sha256"
+        run: gh release upload "$RELEASE_TAG" "$DMG_WORK_DIR/Wink-macos-universal.dmg" "$DMG_WORK_DIR/Wink-macos-universal.dmg.sha256"
       - name: Clean packaging files
         if: always()
         run: |
           if [[ -n "${DMG_WORK_DIR:-}" ]]; then
-            if [[ -d "$DMG_WORK_DIR/mount/OpenAway.app" ]]; then
+            if [[ -d "$DMG_WORK_DIR/mount/Wink.app" ]]; then
               hdiutil detach "$DMG_WORK_DIR/mount"
             fi
             rm -rf "$DMG_WORK_DIR"

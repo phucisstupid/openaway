@@ -38,18 +38,18 @@ jobs:
           set -euo pipefail
           swift build --build-tests -Xswiftc -swift-version -Xswiftc 6
           xcrun swiftc -typecheck -swift-version 6 -parse-as-library -application-extension \
-            -module-name OpenAwayWidget \
+            -module-name WinkWidget \
             -sdk "$(xcrun --sdk macosx --show-sdk-path)" \
             -target "$(uname -m)-apple-macos13.0" \
-            Sources/OpenAwayCore/BreakWidgetSnapshot.swift \
-            Sources/OpenAwayWidget/BreakWidget.swift
+            Sources/WinkCore/BreakWidgetSnapshot.swift \
+            Sources/WinkWidget/BreakWidget.swift
       - name: Test core fallback runner
         run: ./scripts/test-core.sh
       - name: Build native app
         run: ./scripts/build-app.sh
       - name: Smoke test bundled app
-        run: dist/OpenAway.app/Contents/MacOS/OpenAway --smoke-test
+        run: dist/Wink.app/Contents/MacOS/Wink --smoke-test
       - uses: actions/upload-artifact@v7
         with:
-          name: OpenAway-${{ matrix.os }}
-          path: dist/OpenAway-macos.zip
+          name: Wink-${{ matrix.os }}
+          path: dist/Wink-macos.zip

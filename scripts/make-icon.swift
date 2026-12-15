@@ -1,9 +1,143 @@
 import AppKit
+import CoreGraphics
 import Foundation
 
-// Original vector icon, rendered locally at each macOS icon size.
+// Original vector icon for Wink ("Calm Eye & Horizon"), rendered locally at each macOS icon size.
 let output = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "Resources/AppIcon.iconset"
 try FileManager.default.createDirectory(atPath: output, withIntermediateDirectories: true)
+
+let srgbSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+
+func rgba(_ red: CGFloat, _ green: CGFloat, _ blue: CGFloat, _ alpha: CGFloat = 1) -> CGColor {
+    CGColor(colorSpace: srgbSpace, components: [red, green, blue, alpha])!
+}
+
+func drawLinear(in context: CGContext, stops: [(CGFloat, CGColor)], from start: CGPoint, to end: CGPoint) {
+    let gradient = CGGradient(colorsSpace: srgbSpace, colors: stops.map(\.1) as CFArray, locations: stops.map(\.0))!
+    context.drawLinearGradient(
+        gradient, start: start, end: end, options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+}
+
+func drawRadial(in context: CGContext, stops: [(CGFloat, CGColor)], center: CGPoint, radius: CGFloat) {
+    let gradient = CGGradient(colorsSpace: srgbSpace, colors: stops.map(\.1) as CFArray, locations: stops.map(\.0))!
+    context.drawRadialGradient(
+        gradient, startCenter: center, startRadius: 0, endCenter: center, endRadius: radius,
+        options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+}
+
+func drawIcon(in context: CGContext) {
+    let baseRect = CGRect(x: 64, y: 64, width: 896, height: 896)
+    let basePath = CGPath(roundedRect: baseRect, cornerWidth: 204, cornerHeight: 204, transform: nil)
+
+    context.saveGState()
+    context.addPath(basePath)
+    context.clip()
+    drawLinear(
+        in: context,
+        stops: [
+            (0.0, rgba(0.055, 0.245, 0.365)),
+            (0.44, rgba(0.075, 0.135, 0.305)),
+            (1.0, rgba(0.045, 0.060, 0.175)),
+        ],
+        from: CGPoint(x: 512, y: 64),
+        to: CGPoint(x: 512, y: 960))
+    drawRadial(
+        in: context,
+        stops: [
+            (0.0, rgba(0.45, 0.72, 1.0, 0.22)),
+            (0.55, rgba(0.28, 0.52, 0.90, 0.08)),
+            (1.0, rgba(0.20, 0.40, 0.80, 0.0)),
+        ],
+        center: CGPoint(x: 270, y: 840),
+        radius: 620)
+    drawRadial(
+        in: context,
+        stops: [
+            (0.0, rgba(0.24, 0.90, 0.86, 0.44)),
+            (0.48, rgba(0.14, 0.68, 0.76, 0.20)),
+            (1.0, rgba(0.08, 0.34, 0.50, 0.0)),
+        ],
+        center: CGPoint(x: 512, y: 420),
+        radius: 520)
+    context.restoreGState()
+
+    let eye = CGMutablePath()
+    eye.move(to: CGPoint(x: 180, y: 512))
+    eye.addCurve(
+        to: CGPoint(x: 844, y: 512),
+        control1: CGPoint(x: 339, y: 768),
+        control2: CGPoint(x: 685, y: 768))
+    eye.addCurve(
+        to: CGPoint(x: 180, y: 512),
+        control1: CGPoint(x: 685, y: 256),
+        control2: CGPoint(x: 339, y: 256))
+    eye.closeSubpath()
+
+    context.saveGState()
+    context.setShadow(offset: CGSize(width: 0, height: -22), blur: 44, color: rgba(0.01, 0.03, 0.12, 0.58))
+    context.addPath(eye)
+    context.setFillColor(rgba(0.86, 0.96, 1.0))
+    context.fillPath()
+    context.restoreGState()
+
+    context.saveGState()
+    context.addPath(eye)
+    context.clip()
+    drawLinear(
+        in: context,
+        stops: [
+            (0.0, rgba(0.64, 0.92, 0.96)),
+            (0.36, rgba(0.88, 0.98, 1.0)),
+            (1.0, rgba(0.98, 0.995, 1.0)),
+        ],
+        from: CGPoint(x: 512, y: 316),
+        to: CGPoint(x: 512, y: 708))
+
+    let irisRect = CGRect(x: 380, y: 380, width: 264, height: 264)
+    context.saveGState()
+    context.setShadow(offset: CGSize(width: 0, height: -8), blur: 18, color: rgba(0.04, 0.16, 0.34, 0.38))
+    context.addEllipse(in: irisRect)
+    context.setFillColor(rgba(0.06, 0.16, 0.36))
+    context.fillPath()
+    context.restoreGState()
+
+    context.saveGState()
+    context.addEllipse(in: irisRect)
+    context.clip()
+    drawLinear(
+        in: context,
+        stops: [
+            (0.0, rgba(0.34, 0.95, 0.90)),
+            (0.34, rgba(0.12, 0.62, 0.78)),
+            (0.72, rgba(0.07, 0.22, 0.46)),
+            (1.0, rgba(0.05, 0.10, 0.26)),
+        ],
+        from: CGPoint(x: 512, y: 380),
+        to: CGPoint(x: 512, y: 644))
+    drawRadial(
+        in: context,
+        stops: [
+            (0.0, rgba(0.78, 1.0, 0.96, 0.95)),
+            (0.5, rgba(0.24, 0.88, 0.88, 0.48)),
+            (1.0, rgba(0.10, 0.48, 0.68, 0.0)),
+        ],
+        center: CGPoint(x: 512, y: 396),
+        radius: 140)
+    context.setFillColor(rgba(0.04, 0.08, 0.20, 0.96))
+    context.fillEllipse(in: CGRect(x: 452, y: 452, width: 120, height: 120))
+    context.setFillColor(rgba(1.0, 1.0, 1.0, 0.95))
+    context.fillEllipse(in: CGRect(x: 540, y: 542, width: 38, height: 38))
+    context.setFillColor(rgba(0.80, 0.99, 1.0, 0.70))
+    context.fillEllipse(in: CGRect(x: 582, y: 518, width: 16, height: 16))
+    context.restoreGState()
+
+    context.addPath(eye)
+    context.setStrokeColor(rgba(1.0, 1.0, 1.0, 0.70))
+    context.setLineWidth(10)
+    context.strokePath()
+    context.restoreGState()
+}
+
 for points in [16, 32, 128, 256, 512] {
     for scale in [1, 2] {
         let pixels = points * scale
@@ -12,37 +146,11 @@ for points in [16, 32, 128, 256, 512] {
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
             isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
         NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
-        let transform = NSAffineTransform()
-        transform.scale(by: CGFloat(pixels) / 1024)
-        transform.concat()
-        let base = NSBezierPath(roundedRect: NSRect(x: 58, y: 58, width: 908, height: 908), xRadius: 212, yRadius: 212)
-        NSGradient(
-            starting: NSColor(srgbRed: 0.07, green: 0.065, blue: 0.06, alpha: 1),
-            ending: NSColor(srgbRed: 0.60, green: 0.46, blue: 0.25, alpha: 1))!.draw(in: base, angle: 45)
-        let face = NSBezierPath(roundedRect: NSRect(x: 63, y: 63, width: 898, height: 898), xRadius: 207, yRadius: 207)
-        NSGradient(
-            starting: NSColor(srgbRed: 0.015, green: 0.015, blue: 0.015, alpha: 1),
-            ending: NSColor(srgbRed: 0.18, green: 0.17, blue: 0.15, alpha: 1))!.draw(in: face, angle: 45)
-        base.addClip()
-        let leaf = NSBezierPath()
-        leaf.move(to: NSPoint(x: 306, y: 324))
-        leaf.curve(
-            to: NSPoint(x: 753, y: 752), controlPoint1: NSPoint(x: 233, y: 603), controlPoint2: NSPoint(x: 574, y: 552))
-        leaf.curve(
-            to: NSPoint(x: 306, y: 324), controlPoint1: NSPoint(x: 829, y: 382), controlPoint2: NSPoint(x: 522, y: 219))
-        NSGradient(
-            colorsAndLocations: (NSColor(srgbRed: 0.91, green: 0.28, blue: 0.85, alpha: 1), 0),
-            (NSColor(srgbRed: 1, green: 0.39, blue: 0.67, alpha: 1), 0.52),
-            (NSColor(srgbRed: 1, green: 0.83, blue: 0.47, alpha: 1), 1))!.draw(in: leaf, angle: 35)
-        let vein = NSBezierPath()
-        vein.move(to: NSPoint(x: 255, y: 263))
-        vein.curve(
-            to: NSPoint(x: 648, y: 599), controlPoint1: NSPoint(x: 394, y: 346), controlPoint2: NSPoint(x: 456, y: 493))
-        vein.lineWidth = 27
-        vein.lineCapStyle = .round
-        NSColor(srgbRed: 0.09, green: 0.07, blue: 0.09, alpha: 1).setStroke()
-        vein.stroke()
+        let graphicsContext = NSGraphicsContext(bitmapImageRep: bitmap)!
+        NSGraphicsContext.current = graphicsContext
+        let cgContext = graphicsContext.cgContext
+        cgContext.scaleBy(x: CGFloat(pixels) / 1024, y: CGFloat(pixels) / 1024)
+        drawIcon(in: cgContext)
         NSGraphicsContext.restoreGraphicsState()
         let suffix = scale == 2 ? "@2x" : ""
         let url = URL(fileURLWithPath: output).appendingPathComponent("icon_\(points)x\(points)\(suffix).png")

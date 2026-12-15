@@ -5,7 +5,7 @@ set -euo pipefail
 PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 HOOK="$PROJECT_ROOT/.githooks/pre-commit"
 xcrun --find swift-format > /dev/null
-TEST_WORK=$(mktemp -d "${TMPDIR:-/tmp}/openaway-hook-tests.XXXXXX")
+TEST_WORK=$(mktemp -d "${TMPDIR:-/tmp}/wink-hook-tests.XXXXXX")
 trap 'rm -rf "$TEST_WORK"' EXIT
 git init -q "$TEST_WORK/repo"
 cd "$TEST_WORK/repo"

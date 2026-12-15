@@ -1,7 +1,7 @@
-const nativeHost = "org.openaway.browser";
+const nativeHost = "org.wink.browser";
 const ruleID = 1;
-const leaseAlarm = "openaway-lease";
-const reconnectAlarm = "openaway-reconnect";
+const leaseAlarm = "wink-lease";
+const reconnectAlarm = "wink-reconnect";
 const maxLeaseMilliseconds = 15_000;
 
 export function normalizeHostname(value) {
@@ -127,7 +127,7 @@ export function startBridge(api, clock = globalThis, now = Date.now) {
     const current = liveState();
     let detail;
     if (!current) {
-      detail = "Open OpenAway to connect";
+      detail = "Open Wink to connect";
     } else if (current.blockAll) {
       detail = "New web navigation is blocked during this break";
     } else if (current.tracking && !hasConsent) {
@@ -135,7 +135,7 @@ export function startBridge(api, clock = globalThis, now = Date.now) {
     } else {
       detail = current.tracking ? "Website domain tracking is on" : "Website domain tracking is off";
     }
-    const title = `OpenAway — ${detail}`;
+    const title = `Wink — ${detail}`;
     if (title === currentTitle) return;
     currentTitle = title;
     void api.action.setTitle({ title }).catch(() => {});

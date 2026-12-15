@@ -42,7 +42,7 @@ function fixture({ firefox = false, consent = false } = {}) {
   const api = {
     runtime: {
       connectNative(name) {
-        assert.equal(name, "org.openaway.browser");
+        assert.equal(name, "org.wink.browser");
         const connection = {
           onMessage: event(),
           onDisconnect: event(),
@@ -136,7 +136,7 @@ test("manifest pins both native-messaging IDs and asks for tab access only when 
   const hash = createHash("sha256").update(Buffer.from(manifest.key, "base64")).digest("hex");
   const chromeID = hash.slice(0, 32).replace(/./g, digit => String.fromCharCode(97 + Number.parseInt(digit, 16)));
   assert.equal(chromeID, "ondlkkgoojehpidcppniiegplknkaioa");
-  assert.equal(manifest.browser_specific_settings.gecko.id, "browser@openaway.org");
+  assert.equal(manifest.browser_specific_settings.gecko.id, "browser@wink.org");
   assert.equal(manifest.incognito, "not_allowed");
   assert.equal(manifest.permissions.includes("tabs"), false);
   assert.deepEqual(manifest.optional_permissions, ["tabs"]);
@@ -343,24 +343,24 @@ test("connected: false clears state, blocking rules, active domain, and updates 
   send({ connected: true, tracking: true, blocking: true, domains: ["example.org"] });
   await settle();
   assert.ok(model.rule);
-  assert.ok(alarms.has("openaway-lease"));
+  assert.ok(alarms.has("wink-lease"));
   assert.deepEqual(ports[0].sent.at(-1), { type: "activeDomain", domain: "example.com" });
 
   send({ connected: false, tracking: false, blocking: false, blockAll: false, domains: [], expiresAt: 0 });
   await settle();
   assert.equal(model.rule, null);
-  assert.equal(alarms.has("openaway-lease"), false);
+  assert.equal(alarms.has("wink-lease"), false);
   assert.deepEqual(ports[0].sent.at(-1), { type: "activeDomain", domain: null });
-  assert.equal(model.title, "OpenAway — Open OpenAway to connect");
+  assert.equal(model.title, "Wink — Open Wink to connect");
 });
 
 test("reconnect alarm clears on connect, permissions.onRemoved invalidates in-flight lookups, and tabs.onAttached updates domain", async () => {
   const { api, model, ports, alarms, send, advance } = fixture({ consent: true });
   await settle();
   ports[0].onDisconnect.emit();
-  assert.ok(alarms.has("openaway-reconnect"));
+  assert.ok(alarms.has("wink-reconnect"));
   advance(1_000);
-  assert.equal(alarms.has("openaway-reconnect"), false);
+  assert.equal(alarms.has("wink-reconnect"), false);
 
   let finishLookup;
   api.tabs.query = () => new Promise(resolve => { finishLookup = resolve; });

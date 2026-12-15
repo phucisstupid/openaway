@@ -1,10 +1,10 @@
 # Architecture
 
-OpenAway has two Swift Package Manager targets and no external dependencies.
+Wink has two Swift Package Manager targets and no external dependencies.
 
 ## Timer engine
 
-`OpenAwayCore` depends only on Foundation. `AppSettings`, `BreakSchedule`, and
+`WinkCore` depends only on Foundation. `AppSettings`, `BreakSchedule`, and
 `ScreenTimeLog` own version-tolerant Codable decoding (using per-field
 `decodeIfPresent` defaults plus `LossyArray`/`LossyDictionary`/`LossyPairDictionary`
 helpers so a single corrupt entry does not drop valid sibling data) and validate ranges.
@@ -48,7 +48,7 @@ with its remaining time.
 
 With idle pausing and restart on return enabled, the default minimum of zero
 also recognizes a natural eye break. If there has already been a full eye
-break's worth of inactivity when the regular warning is due, OpenAway waits for
+break's worth of inactivity when the regular warning is due, Wink waits for
 input and starts fresh. This adds no history or long-break credit. An explicit
 minimum time away overrides this shortcut. Long breaks, calendar plans and
 retries of interrupted breaks keep their own timing.
@@ -99,7 +99,7 @@ display as Unlimited. Turning reminders off in General clears a manual focus
 pause and persists across launches. The
 menu still offers a one-off eye break while reminders are off.
 
-OpenAway receives local Apple events through Cocoa Scripting. Its AppleScript
+Wink receives local Apple events through Cocoa Scripting. Its AppleScript
 dictionary declares `turn reminders on`, `turn reminders off`, `restart routine`,
 `take next break`, `take long break`, `take custom break duration 60 message "Walk"`,
 `pause reminders` (optionally `duration 900`), `resume reminders`,
@@ -126,7 +126,7 @@ ranges against the current clock between refreshes. When limiting pauses to acce
 events, events without a resolved organizer or participant status are treated
 conservatively rather than dropped.
 
-The OpenAway Breaks Focus filter pauses breaks for an individual macOS Focus.
+The Wink Breaks Focus filter pauses breaks for an individual macOS Focus.
 Automation can also require a Focus that explicitly enables breaks before running
 the timer. `AppModel` reloads Focus filter state on launch, activation, wake or
 unlock, periodic refreshes, and live `FocusPauseIntent.onChange` callbacks.
@@ -150,17 +150,17 @@ reconfiguration callback. It pauses reminders while a display is a member of a h
 mirroring set. [Quartz display mirroring](https://developer.apple.com/documentation/coregraphics/cgdisplayisinmirrorset(_:)).
 
 Recorders and other local automations can send a name and active state through
-the **Report a Recording Session to OpenAway** Shortcuts action. Send an active
+the **Report a Recording Session to Wink** Shortcuts action. Send an active
 report before starting the recorder and clear the same name when recording
 ends. AppleScript exposes the same operations.
 
 ```applescript
-tell application id "org.openaway.OpenAway" to report recording started named "my-recorder"
-tell application id "org.openaway.OpenAway" to report recording ended named "my-recorder"
+tell application id "org.wink.Wink" to report recording started named "my-recorder"
+tell application id "org.wink.Wink" to report recording ended named "my-recorder"
 ```
 
 Repeated reports with the same name are idempotent. Different names may overlap,
-and any active report keeps OpenAway quiet. Clear Reported Sessions in Automation
+and any active report keeps Wink quiet. Clear Reported Sessions in Automation
 can recover from a recorder that omitted its final report. Reports and Recording
 Mode are held only for the current app session. Third-party screen capture
 outside a Quartz mirroring set requires an explicit Recording Mode or automation
@@ -193,7 +193,7 @@ records. The confirmed Clear History action deletes both sets of records.
 
 ## Native presentation
 
-`OpenAwayEntry` runs the AppKit event loop with a single app delegate. Settings
+`WinkEntry` runs the AppKit event loop with a single app delegate. Settings
 uses one AppKit window hosting SwiftUI views, including when opened through
 Command-comma or restored after closing.
 SwiftUI and AppKit stacks use system spacing. Grouped forms provide their
@@ -222,12 +222,12 @@ its windows immediately without waiting for the entrance animation.
 Breaks → Break behavior offers an opt-in strict lockout for real breaks. A break
 captures its mode and duration when it starts. In strict mode it covers all
 displays, always displays the countdown, and ends automatically at its deadline.
-OpenAway uses AppKit presentation options to hide the Dock and menu bar and
+Wink uses AppKit presentation options to hide the Dock and menu bar and
 disable ordinary app switching during the overlay. macOS Force Quit remains
-available. OpenAway restores the previous presentation options when the overlay
+available. Wink restores the previous presentation options when the overlay
 closes or the app terminates.
 
-OpenAway's Skip, Pause, Snooze, and replacement-break commands are unavailable
+Wink's Skip, Pause, Snooze, and replacement-break commands are unavailable
 during a strict break. Sleep and screen lock hide the overlay while the deadline
 continues. Recording reports received during strict breaks can pause the next
 focus session. Connected browser extensions block new HTTP and HTTPS navigations
@@ -235,7 +235,7 @@ through the same short-lived local rules and release them at the deadline.
 
 ### Menu bar and reminders
 
-General, the menu bar, and the Get OpenAway Status action share a timer description.
+General, the menu bar, and the Get Wink Status action share a timer description.
 It accounts for planned breaks, snoozes, the idle wait, and timed pause deadlines.
 The menu bar uses a template SF Symbol and an optional countdown. Its menu
 updates the summary while open. Break Options offers the other break durations,
@@ -349,7 +349,7 @@ endpoint is labeled None.
 Keyboard Shortcuts shows the break and preview Escape gestures above the global
 shortcut recorders. A recorder accepts a combination while it has focus and reports
 conflicts beside the affected action. About shows the app identity, version from
-the bundle, a short description, and a native link to the OpenAway GitHub repository.
+the bundle, a short description, and a native link to the Wink GitHub repository.
 Activity opens with totals for the selected date, followed by a seven-day count
 of completed breaks when data is available. Selecting a day on the chart updates
 the daily totals and usage lists, as do the date picker and arrow buttons. Ranked lists show the saved apps and
@@ -379,12 +379,12 @@ consuming the click, so blank space clears focus and controls remain responsive.
 
 ## Timer widget
 
-The small OpenAway Timer widget is available in Notification Center and on the
+The small Wink Timer widget is available in Notification Center and on the
 Mac desktop where macOS supports desktop widgets. After installing and opening
-the app, add OpenAway Timer from the system's Edit Widgets gallery. Clicking it
+the app, add Wink Timer from the system's Edit Widgets gallery. Clicking it
 opens General. [Apple documents WidgetKit placement on Mac](https://developer.apple.com/documentation/widgetkit/widgetfamily/systemsmall).
 
-OpenAway writes the widget's state and absolute countdown deadline (clearing the
+Wink writes the widget's state and absolute countdown deadline (clearing the
 deadline for statuses where `showsCountdown` is false) to one local
 JSON file when those values change. The widget and menu use the planned time
 when a planned break takes priority over the focus timer. `BreakWidgetPublisher`
@@ -405,7 +405,7 @@ call the same main-actor operations as the menu. Builds with the full Xcode
 metadata processor bundle discoverable Spotlight, Shortcuts, and Focus metadata.
 Command Line Tools builds retain the native app and omit this generated metadata.
 
-An optional local shortcut can run when a real break starts or ends. OpenAway
+An optional local shortcut can run when a real break starts or ends. Wink
 passes its name as an argument to macOS's Shortcuts command with a 30-second
 timeout so a stalled shortcut terminates and never locks subsequent runs;
 `AppModel.stop()` cancels any in-flight shortcut processes via
@@ -415,23 +415,23 @@ its end automation when the user ends it.
 
 ## Browser integration
 
-The Browser settings in Automation register OpenAway's native messaging connection
-for Chrome, Chromium, Brave, Edge, or Firefox. Keep OpenAway at its installed
+The Browser settings in Automation register Wink's native messaging connection
+for Chrome, Chromium, Brave, Edge, or Firefox. Keep Wink at its installed
 path. Connect registers the chosen browser and reveals the bundled files.
 `BrowserConnection` checks both the native-messaging manifest and whether the
-generated shell wrapper still executes `Bundle.main.executableURL`; if OpenAway
+generated shell wrapper still executes `Bundle.main.executableURL`; if Wink
 has moved, `BrowserRegistrationStatus` prompts to reconnect.
 In Chromium-based browsers, open the extensions manager, enable developer mode,
 and use Load unpacked. Firefox supports a temporary load through `about:debugging`
 using the bundled `manifest.json`; the temporary extension needs to be loaded again
-after a browser restart. If OpenAway moves, remove and register the connection again.
+after a browser restart. If Wink moves, remove and register the connection again.
 
-Website tracking is opt-in in OpenAway and requires the optional browser permission
+Website tracking is opt-in in Wink and requires the optional browser permission
 granted through the extension toolbar button. The extension sends only the hostname
 of the active tab in a focused regular browser window (falling back to
 `windows.getLastFocused()` if a cached window ID is missing or unfocused) along
 with a `changedAt` timestamp so multiple profiles resolve to the latest focused
-change. OpenAway matches the report
+change. Wink matches the report
 to the current foreground browser and aggregates eligible focused time per domain.
 It stores no URLs, paths, page titles, or page content. Website totals follow the
 same retention and confirmed history deletion as other Activity data.
@@ -440,7 +440,7 @@ Website blocking is separate from tracking. The extension applies native browser
 rules to new top-level navigations for the configured domains and their subdomains
 during an active real break. It leaves already-open pages alone. Preview, pause,
 skip, and end transitions clear blocking. The rules are session-scoped, and a
-missing or expired OpenAway heartbeat clears them. Browser connections run over
+missing or expired Wink heartbeat clears them. Browser connections run over
 local native message pipes without a network service, with bounded framing
 (`BrowserNativeMessage` limits inbound reads to 4 KB and outbound frames to
 1 MB); `BrowserBridge` skips periodic bridge file writes when no browser is
@@ -449,11 +449,11 @@ registered.
 ## Verification
 
 The XCTest suite exercises the pure core with synthetic dates. When Command Line
-Tools do not include XCTest, `test-core.sh` compiles `OpenAwayCore` with
+Tools do not include XCTest, `test-core.sh` compiles `WinkCore` with
 `-enable-testing` alongside a Foundation `XCTest` shim module (`setUp`/`tearDown`,
 `setUpWithError`/`tearDownWithError`, and standard assertions) and compiles
-`Tests/OpenAwayCoreTests/` as separate source files in a compiled
-`OpenAwayCoreTests` test module (matching SwiftPM file-private isolation) with
+`Tests/WinkCoreTests/` as separate source files in a compiled
+`WinkCoreTests` test module (matching SwiftPM file-private isolation) with
 real `#filePath`/`#line` diagnostics. It is a scoped runner for those test files
 rather than a full XCTest replacement.
 
@@ -463,7 +463,7 @@ timer, schedule, midnight-rollover, lockout, natural-break, pause, wellness, and
 reset checks alongside break image import, `BrowserBridge.smokeCheck()`,
 `BreakSoundPlayer.smokeCheck()`, `ActivityMonitor.smokeCheck()`,
 `BreakWidgetPublisher.smokeCheck()`, `CalendarPauseMonitor.smokeCheck()`,
-bundled `OpenAwayScriptCommand.smokeCheck()`, `ScreenTimeTracker` persistence
+bundled `WinkScriptCommand.smokeCheck()`, `ScreenTimeTracker` persistence
 and pruning, and `BreakWidgetSnapshot` state. `--smoke-test --show-windows` additionally
 exercises live dashboard window sizing, full-height sidebar layout, controller
 release, status menu updates and no-op KVO suppression, global hot keys,
@@ -481,7 +481,7 @@ so reminders expire as they do in normal use.
 
 GitHub Actions (`checks.yml`) verifies `swift-format lint --strict`, the
 staged-content checks in `scripts/test-hooks.sh`, and Swift 6 concurrency
-(both SwiftPM targets including tests and `OpenAwayWidget`) on `macos-26`,
+(both SwiftPM targets including tests and `WinkWidget`) on `macos-26`,
 alongside `scripts/test-release.rb`, Node browser extension checks
 (`node --check` and `bridge.test.mjs`), `swift test`, `scripts/test-core.sh`,
 `scripts/build-app.sh`, and background `--smoke-test` across `macos-14` and
@@ -503,30 +503,30 @@ Release archive verification requires a nonempty bundled icon.
 `release.yml` checks out the explicit tag ref, verifies its version, and runs
 `swift test` and the browser extension checks on `macos-26`. It uses
 `./scripts/build-app.sh` for a native arm64 build, verifies `AppIcon.icns`,
-`Metadata.appintents/extract.actionsdata`, `OpenAwayWidget.appex` (version,
+`Metadata.appintents/extract.actionsdata`, `WinkWidget.appex` (version,
 build, architecture, and codesign), linked `LC_BUILD_VERSION` SDK, strict
 bundle signature, architecture, and
 background `--smoke-test` on the extracted app, and names the archive
-`OpenAway-macos-arm64.zip`. It then runs the
+`Wink-macos-arm64.zip`. It then runs the
 same script with `--universal`, verifies both arm64 and x86_64 slices and linked
 SDK versions across the app and widget alongside `--smoke-test`, and
 publishes both ZIPs with their SHA256 files.
 A separate `create-dmg` job downloads and verifies the universal ZIP, then uses
 the latest published `create-dmg/create-dmg` release, resolved at packaging time,
 to package the same ad-hoc signed app in
-`OpenAway-macos-universal.dmg`. The shell tool receives a staging folder containing
+`Wink-macos-universal.dmg`. The shell tool receives a staging folder containing
 only the app (omitting `--hide-extension` so Finder metadata never breaks the
 ad-hoc signature); it sets a Finder layout with the app and an Applications shortcut.
 It verifies the mounted signature,
 arm64/x86_64 architectures, `diff -qr` equality against the staged app, and Applications link before uploading the DMG and
 its SHA256 without overwriting existing assets. A `dmg_only` manual dispatch adds
 these assets to an existing release without rebuilding or replacing the ZIP.
-Recovery accepts the legacy `OpenAway-macos.zip` name and refuses to overwrite
+Recovery accepts the legacy `Wink-macos.zip` name and refuses to overwrite
 either legacy or explicitly named universal DMG assets.
 Local builds continue to produce only the app and ZIP.
 
 The cask and its updater live in `phucisstupid/homebrew-tap`.
-That repository's hourly `Update OpenAway cask` workflow on `macos-26`
+That repository's hourly `Update Wink cask` workflow on `macos-26`
 checks out the tap's default branch,
 downloads the published arm64 ZIP and checksum, and verifies the checksum,
 bundle version, signature, and exact arm64 architecture before committing the
