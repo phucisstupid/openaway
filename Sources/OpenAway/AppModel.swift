@@ -12,7 +12,7 @@ enum ReminderKind: Equatable {
     var message: String {
         switch self {
         case .headsUp: "Break coming up"
-        case .posture: "Relax your shoulders"
+        case .posture: "Sit up straight"
         case .blink: "Blink slowly"
         case .custom(let reminder): reminder.message
         }
