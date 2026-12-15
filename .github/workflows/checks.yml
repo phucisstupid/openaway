@@ -47,6 +47,9 @@ jobs:
         run: ./scripts/test-core.sh
       - name: Build native app
         run: ./scripts/build-app.sh
+      - name: Verify App Intents metadata
+        if: matrix.os == 'macos-26'
+        run: test -s dist/Wink.app/Contents/Resources/Metadata.appintents/extract.actionsdata
       - name: Smoke test bundled app
         run: dist/Wink.app/Contents/MacOS/Wink --smoke-test
       - uses: actions/upload-artifact@v7

@@ -65,13 +65,22 @@ for EXTENSION_FILE in manifest.json background.js bridge.mjs; do
 done
 cp -X "$PROJECT_ROOT/LICENSE" "$APP_DIR/Contents/Resources/LICENSE.txt"
 # SwiftPM does not emit the metadata macOS uses to discover Focus and Shortcuts.
+INTENTS_GATHER_FLAGS=()
+if [[ "$(xcrun swiftc -help-hidden 2>&1 || true)" == *"-const-gather-protocols-list"* ]]; then
+    INTENTS_GATHER_FLAGS=(-const-gather-protocols-list "$APP_WORK_DIR/intents-protocols.json")
+elif [[ "$(xcrun swiftc -frontend -help-hidden 2>&1 || true)" == *"-const-gather-protocols-file"* ]]; then
+    INTENTS_GATHER_FLAGS=(-Xfrontend -const-gather-protocols-file -Xfrontend "$APP_WORK_DIR/intents-protocols.json")
+fi
 if INTENTS_PROCESSOR="$(xcrun --find appintentsmetadataprocessor 2>/dev/null)" &&
     xcrun --find xcodebuild >/dev/null 2>&1 &&
     INTENTS_VERSION="$(xcodebuild -version 2>/dev/null | awk '/^Build version/ { print $3 }')" &&
     [[ -n "$INTENTS_VERSION" ]] &&
     [[ "$("$INTENTS_PROCESSOR" --help 2>&1 || true)" == *"--swift-const-vals-list"* ]] &&
-    [[ "$(xcrun swiftc -help-hidden 2>&1 || true)" == *"-const-gather-protocols-list"* ]]; then
+    [[ ${#INTENTS_GATHER_FLAGS[@]} -gt 0 ]]; then
     INTENTS_TOOLCHAIN="$(cd "$(dirname "$INTENTS_PROCESSOR")/../.." && pwd)"
+    if [[ -d "$INTENTS_TOOLCHAIN/Toolchains/XcodeDefault.xctoolchain" ]]; then
+        INTENTS_TOOLCHAIN="$INTENTS_TOOLCHAIN/Toolchains/XcodeDefault.xctoolchain"
+    fi
     INTENTS_SDK="$(xcrun --sdk macosx --show-sdk-path)"
     INTENTS_ARCH="$(lipo -archs "$INTENTS_BUILD_DIR/Wink")"
     INTENTS_TRIPLE="$INTENTS_ARCH-apple-macos$DEPLOYMENT_TARGET"
@@ -93,7 +102,7 @@ if INTENTS_PROCESSOR="$(xcrun --find appintentsmetadataprocessor 2>/dev/null)" &
         -D SWIFT_PACKAGE -sdk "$INTENTS_SDK" -target "$INTENTS_TRIPLE" \
         -I "$INTENTS_BUILD_DIR" -I "$INTENTS_BUILD_DIR/Modules" \
         -module-cache-path "$CLANG_MODULE_CACHE_PATH" \
-        -const-gather-protocols-list "$APP_WORK_DIR/intents-protocols.json" \
+        "${INTENTS_GATHER_FLAGS[@]}" \
         -emit-const-values-path "$INTENTS_CONSTANTS" -o "$APP_WORK_DIR/intents.o" "${INTENTS_SOURCES[@]}"
     "$INTENTS_PROCESSOR" --output "$APP_DIR/Contents/Resources" --toolchain-dir "$INTENTS_TOOLCHAIN" \
         --module-name Wink --sdk-root "$INTENTS_SDK" --xcode-version "$INTENTS_VERSION" \
