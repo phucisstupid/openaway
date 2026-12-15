@@ -18,6 +18,8 @@ struct BreakSoundSettingsView: View {
                     HStack {
                         Slider(value: $model.settings.breakSounds.volume)
                             .accessibilityLabel("Break sounds volume")
+                            .accessibilityValue(
+                                model.settings.breakSounds.volume.formatted(.percent.precision(.fractionLength(0))))
                         Text(model.settings.breakSounds.volume.formatted(.percent.precision(.fractionLength(0))))
                             .font(.callout).foregroundStyle(.secondary).monospacedDigit()
                             .frame(minWidth: 36, alignment: .trailing)
@@ -31,7 +33,14 @@ struct BreakSoundSettingsView: View {
             .disabled(!model.settings.soundEnabled)
             if let importError {
                 Text(importError).font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
             }
+        }
+        .onChange(of: model.settings.soundEnabled) { enabled in
+            if !enabled { importError = nil }
+        }
+        .onChange(of: model.settingsResetCount) { _ in
+            importError = nil
         }
     }
 
@@ -55,6 +64,7 @@ struct BreakSoundSettingsView: View {
                         if name != nil {
                             Button("Use sound pair") {
                                 model.settings.breakSounds[keyPath: stage.customName] = nil
+                                importError = nil
                             }
                         }
                     } label: {

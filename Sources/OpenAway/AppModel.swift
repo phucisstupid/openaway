@@ -47,16 +47,23 @@ final class AppModel: ObservableObject {
     @Published private(set) var isStopped = false
     @Published var unavailableShortcuts = Set<ShortcutAction>()
     @Published private(set) var breakShortcutResult: String?
+    @Published private(set) var settingsResetCount = 0
 
     weak var coordinator: AppDelegate?
     private let defaults: UserDefaults
     private let persists: Bool
+    private let publishesWidget: Bool
     private let inputIdleSecondsProvider: () -> TimeInterval
+    private let adaptivePauseReasonProvider: (() -> String?)?
     private let breakImageDirectory: URL
     private let breakSoundPlayer: BreakSoundPlayer
     private lazy var breakWidgetPublisher = BreakWidgetPublisher()
     private let activityMonitor = ActivityMonitor()
     private let focusFilterAvailable = FocusPauseIntent.isPackaged
+    private var focusReloadTask: Task<Void, Never>?
+    private var focusReloadGeneration = 0
+    private var displayConfigurationObserver: DisplayConfigurationObserver?
+    private var lastFocusReloadAt = Date.distantPast
     private var adaptivePauseActive = false
     private var adaptivePauseEndedAt: Date?
     private var timer: Timer?
@@ -74,6 +81,7 @@ final class AppModel: ObservableObject {
     private var isDisplaySleeping = false
     private var isLocked = false
     private var lastPulse = Date()
+    private var resumePlannedFloor: Date?
     private var blinkElapsed: TimeInterval = 0
     private var postureElapsed: TimeInterval = 0
     private var customWellnessElapsed: [UUID: TimeInterval] = [:]
@@ -91,11 +99,15 @@ final class AppModel: ObservableObject {
 
     init(
         defaults: UserDefaults = .standard, persists: Bool = true, breakImageDirectory: URL? = nil,
-        inputIdleSecondsProvider: (() -> TimeInterval)? = nil
+        publishesWidget: Bool? = nil,
+        inputIdleSecondsProvider: (() -> TimeInterval)? = nil,
+        adaptivePauseReasonProvider: (() -> String?)? = nil
     ) {
         self.defaults = defaults
         self.persists = persists
+        self.publishesWidget = publishesWidget ?? (persists && breakImageDirectory == nil)
         self.inputIdleSecondsProvider = inputIdleSecondsProvider ?? { Self.inputIdleSeconds }
+        self.adaptivePauseReasonProvider = adaptivePauseReasonProvider
         self.breakImageDirectory =
             breakImageDirectory
             ?? (persists
@@ -114,7 +126,9 @@ final class AppModel: ObservableObject {
         }
         settings = restored
         engine = BreakEngine(settings: restored)
-        records = persists ? Self.decode([BreakRecord].self, key: "history.v1", defaults: defaults) ?? [] : []
+        records =
+            persists
+            ? Self.decode(LossyArray<BreakRecord>.self, key: "history.v1", defaults: defaults)?.elements ?? [] : []
         if persists {
             schedulingUsage =
                 Self.decode(ScheduleUsage.self, key: "scheduleUsage.v1", defaults: defaults)
@@ -133,24 +147,49 @@ final class AppModel: ObservableObject {
         guard timer == nil else { return }
         refreshDisplayMirroring()
         if persists && focusFilterAvailable {
-            Task { [weak self] in
-                await FocusPauseIntent.reloadCurrent()
-                self?.activeApplicationChanged()
+            FocusPauseIntent.onChange = { [weak self] in
+                self?.handleFocusFilterChanged()
             }
         }
-        lastPulse = Date()
-        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.pulse() }
+        displayConfigurationObserver?.invalidate()
+        displayConfigurationObserver = RecordingAwareness.observeDisplayReconfiguration { [weak self] in
+            self?.handleDisplayConfigurationChanged()
         }
-        if let timer {
-            timer.tolerance = 0.05
-            RunLoop.main.add(timer, forMode: .common)
+        let now = Date()
+        lastPulse = now
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] timer in
+            let timerID = ObjectIdentifier(timer)
+            let keepRunning = MainActor.assumeIsolated {
+                guard let self, let activeTimer = self.timer,
+                    ObjectIdentifier(activeTimer) == timerID
+                else {
+                    return false
+                }
+                self.pulse()
+                return true
+            }
+            if !keepRunning {
+                timer.invalidate()
+            }
         }
-        pulse()
+        timer.tolerance = 0.05
+        self.timer = timer
+        RunLoop.main.add(timer, forMode: .common)
+        reloadFocusFilter(now: now, force: true)
+        pulse(now: now)
     }
 
     func stop() {
-        if persists { breakWidgetPublisher.stop() }
+        focusReloadGeneration += 1
+        focusReloadTask?.cancel()
+        focusReloadTask = nil
+        if persists && focusFilterAvailable {
+            FocusPauseIntent.onChange = nil
+        }
+        displayConfigurationObserver?.invalidate()
+        displayConfigurationObserver = nil
+        breakShortcutRunner.cancelAll()
+        if publishesWidget { breakWidgetPublisher.stop() }
         timer?.invalidate()
         timer = nil
         screenTime.save()
@@ -200,7 +239,9 @@ final class AppModel: ObservableObject {
 
     var canStartCustomBreak: Bool { !engine.hasActiveBreak && !isQuietForRecording }
 
-    var canRestartCycle: Bool { !isStopped && (engine.phase == .focusing || engine.phase == .preparing) }
+    var canRestartCycle: Bool {
+        !isStopped && !isPreviewing && (engine.phase == .focusing || engine.phase == .preparing)
+    }
 
     var displayBreakMessage: String {
         if isPreviewing { return previewBreakTitle ?? breakTitle(for: previewBreakKind) }
@@ -216,7 +257,7 @@ final class AppModel: ObservableObject {
         guard !engine.isStrictBreak else { return }
         let now = Date()
         let plannedBreak = nextPlannedBreak(now: now, calendar: .current)
-        beginManualBreak { engine, now in
+        beginManualBreak(now: now) { engine, now in
             if let plannedBreak, engine.plannedBreak == nil {
                 return engine.startPlannedBreak(plannedBreak, now: now)
             }
@@ -232,22 +273,23 @@ final class AppModel: ObservableObject {
     }
 
     func restartCycle() {
-        guard canRestartCycle, !isPreviewing else { return }
-        engine.restartCycle(now: Date())
+        guard canRestartCycle else { return }
+        let now = Date()
+        engine.restartCycle(now: now)
         snoozesForCurrentBreak = 0
-        dismissReminder()
-        refreshPresentation()
+        dismissReminder(now: now)
+        refreshPresentation(now: now)
     }
 
-    private func beginManualBreak(_ start: (inout BreakEngine, Date) -> [EngineEvent]) {
+    private func beginManualBreak(now: Date = Date(), _ start: (inout BreakEngine, Date) -> [EngineEvent]) {
         guard canStartCustomBreak else { return }
         isPreviewing = false
         pauseAfterBreak = manuallyPaused
         focusPausedAt = nil
         clearIdlePause()
-        dismissReminder()
-        consume(start(&engine, Date()))
-        refreshPresentation()
+        dismissReminder(now: now)
+        consume(start(&engine, now), now: now)
+        refreshPresentation(now: now)
     }
 
     var canSnooze: Bool { canSnooze(at: Date(), calendar: .current) }
@@ -257,14 +299,15 @@ final class AppModel: ObservableObject {
     }
 
     private func canSkipUpcomingBreak(at now: Date, calendar: Calendar) -> Bool {
-        guard !engine.hasActiveBreak, !isPreviewing else { return false }
+        guard !isStopped, !engine.hasActiveBreak, !isPreviewing else { return false }
         return settings.allowsAdvanceSkips
             && (settings.advanceSkipsPerDay == 0
                 || schedulingUsage.today(at: now, calendar: calendar).advanceSkips < settings.advanceSkipsPerDay)
     }
 
     private func canSnooze(at now: Date, calendar: Calendar) -> Bool {
-        !engine.isStrictBreak && !engine.isHoldingCompletedBreak
+        !isStopped && !engine.isStrictBreak && !engine.isHoldingCompletedBreak
+            && (engine.phase != .paused || isManuallyPaused)
             && (settings.snoozesPerBreak == 0 || snoozesForCurrentBreak < settings.snoozesPerBreak)
             && (settings.snoozesPerDay == 0
                 || schedulingUsage.today(at: now, calendar: calendar).snoozes < settings.snoozesPerDay)
@@ -281,15 +324,15 @@ final class AppModel: ObservableObject {
             // Save the skipped occurrence and the daily allowance together.
             resolvePlannedBreak(planned, now: now)
             if engine.plannedBreak == planned {
-                consume(engine.skipBreak(now: now))
+                consume(engine.skipBreak(now: now), now: now)
             }
         } else {
             persistSchedulingUsage()
-            consume(engine.skipBreak(now: now))
+            consume(engine.skipBreak(now: now), now: now)
         }
         synchronizePause(now: now)
-        dismissReminder()
-        refreshPresentation()
+        dismissReminder(now: now)
+        refreshPresentation(now: now)
     }
 
     func snooze(minutes: Int) {
@@ -298,16 +341,16 @@ final class AppModel: ObservableObject {
 
     func snooze(seconds: Int, now: Date = Date()) {
         if isPreviewing {
-            closePreview()
+            closePreview(now: now)
             return
         }
         let calendar = Calendar.current
         guard canSnooze(at: now, calendar: calendar) else { return }
         let upcoming = engine.phase == .focusing ? nextPlannedBreak(now: now, calendar: calendar) : nil
         let used = snoozesForCurrentBreak
-        consume(engine.snooze(seconds: seconds, now: now, upcomingPlan: upcoming))
+        consume(engine.snooze(seconds: seconds, now: now, upcomingPlan: upcoming), now: now)
         guard !engine.isHoldingCompletedBreak else {
-            refreshPresentation()
+            refreshPresentation(now: now)
             return
         }
         snoozesForCurrentBreak = used + 1
@@ -315,36 +358,35 @@ final class AppModel: ObservableObject {
         today.snoozes += 1
         schedulingUsage.daily = today
         persistSchedulingUsage()
-        dismissReminder()
-        refreshPresentation()
+        dismissReminder(now: now)
+        refreshPresentation(now: now)
     }
 
-    func skipBreak() {
+    func skipBreak(now: Date = Date()) {
         guard !engine.isStrictBreak else { return }
         if isPreviewing {
-            closePreview()
+            closePreview(now: now)
             return
         }
         if !engine.hasActiveBreak {
-            skipUpcomingBreak()
+            skipUpcomingBreak(now: now)
             return
         }
-        let now = Date()
-        consume(engine.skipBreak(now: now))
+        consume(engine.skipBreak(now: now), now: now)
         synchronizePause(now: now)
-        dismissReminder()
-        refreshPresentation()
+        dismissReminder(now: now)
+        refreshPresentation(now: now)
     }
 
     func handleEscape(isRepeat: Bool = false, now: Date = Date()) {
         guard !isRepeat else { return }
         if isPreviewing {
-            closePreview()
+            closePreview(now: now)
             return
         }
         guard engine.phase == .resting, !engine.isStrictBreak else { return }
-        if let expiry = escapeExpiresAt, now < expiry {
-            skipBreak()
+        if let expiry = escapeExpiresAt, now < expiry, expiry.timeIntervalSince(now) <= 2 {
+            skipBreak(now: now)
         } else {
             escapeExpiresAt = now.addingTimeInterval(2)
             escapeArmed = true
@@ -352,45 +394,44 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func endHeldBreak() {
+    func endHeldBreak(now: Date = Date()) {
         guard engine.isHoldingCompletedBreak else { return }
-        let now = Date()
-        consume(engine.endHeldBreak(now: now))
+        consume(engine.endHeldBreak(now: now), now: now)
         synchronizePause(now: now)
-        refreshPresentation()
+        refreshPresentation(now: now)
     }
 
     func togglePause() {
-        if engine.phase == .paused { resume() } else { pause(minutes: nil) }
+        if isManuallyPaused { resume() } else { pause(minutes: nil) }
     }
 
-    func pause(minutes: Int?) {
-        pause(seconds: minutes.map { min(max($0, 1), 1440) * 60 })
+    func pause(minutes: Int?, now: Date = Date()) {
+        pause(seconds: minutes.map { min(max($0, 1), 1440) * 60 }, now: now)
     }
 
-    func pause(seconds: Int?) {
-        let now = Date()
-        pause(until: seconds.map { now.addingTimeInterval(TimeInterval(min(max(1, $0), 86_400))) })
+    func pause(seconds: Int?, now: Date = Date()) {
+        pause(until: seconds.map { now.addingTimeInterval(TimeInterval(min(max(1, $0), 86_400))) }, now: now)
     }
 
-    func pause(until date: Date?) {
-        guard !engine.isStrictBreak else { return }
-        closePreview()
+    func pause(until date: Date?, now: Date = Date()) {
+        guard !engine.isStrictBreak, !(isStopped && !engine.hasActiveBreak) else { return }
+        closePreview(now: now)
         pauseAfterBreak = false
         manuallyPaused = true
         manualPauseUntil = date
-        synchronizePause(now: Date())
-        dismissReminder()
-        refreshPresentation()
+        synchronizePause(now: now)
+        dismissReminder(now: now)
+        refreshPresentation(now: now)
     }
 
     func resume() {
         guard !engine.isStrictBreak else { return }
+        let now = Date()
         pauseAfterBreak = false
         manuallyPaused = false
         manualPauseUntil = nil
-        synchronizePause(now: Date())
-        refreshPresentation()
+        synchronizePause(now: now)
+        refreshPresentation(now: now)
     }
 
     func setRemindersEnabled(_ enabled: Bool) {
@@ -398,18 +439,35 @@ final class AppModel: ObservableObject {
         guard !engine.isStrictBreak, isStopped != stopped else { return }
         isStopped = stopped
         if persists { defaults.set(isStopped, forKey: "remindersStopped.v1") }
-        if isStopped && !engine.hasActiveBreak {
+        let now = Date()
+        if isStopped {
             manuallyPaused = false
             manualPauseUntil = nil
+            pauseAfterBreak = false
+            closePreview(now: now)
         }
-        if isStopped { closePreview() }
-        synchronizePause(now: Date())
-        refreshPresentation()
+        synchronizePause(now: now)
+        refreshPresentation(now: now)
     }
 
     func resetSettings() {
-        NSApp.keyWindow?.makeFirstResponder(nil)
+        NSApp?.keyWindow?.makeFirstResponder(nil)
         settings = AppSettings()
+        settingsResetCount += 1
+    }
+
+    func clearBreakShortcutResult() {
+        breakShortcutResult = nil
+    }
+
+    func handleFocusFilterChanged() {
+        let now = Date()
+        synchronizePause(now: now)
+        refreshPresentation(now: now)
+    }
+
+    func handleDisplayConfigurationChanged() {
+        refreshDisplayMirroring()
     }
     func clearHistory() {
         screenTime.clear()
@@ -452,15 +510,16 @@ final class AppModel: ObservableObject {
 
     private func applyRecordingAwareness(_ updated: RecordingAwareness) {
         guard updated != recordingAwareness else { return }
+        let now = Date()
         let wasQuiet = isQuietForRecording
         recordingAwareness = updated
         if !wasQuiet && isQuietForRecording {
             isPreviewing = false
             breakSoundPlayer.stop()
-            dismissReminder()
+            dismissReminder(now: now)
         }
-        synchronizePause(now: Date())
-        refreshPresentation()
+        synchronizePause(now: now)
+        refreshPresentation(now: now)
     }
 
     func wellnessAppearance(for kind: ReminderKind) -> WellnessReminderAppearance {
@@ -517,7 +576,18 @@ final class AppModel: ObservableObject {
     }
 
     func importBreakImage(from url: URL) throws {
-        let data = try Data(contentsOf: url)
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        let limit = 15 * 1024 * 1024
+        let info = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        guard info.isRegularFile == true, let size = info.fileSize, 0 < size, size <= limit else {
+            throw CocoaError(.fileReadTooLarge)
+        }
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        guard let data = try handle.read(upToCount: limit + 1), !data.isEmpty, data.count <= limit else {
+            throw CocoaError(.fileReadTooLarge)
+        }
         guard let image = NSImage(data: data), image.isValid else { throw CocoaError(.fileReadCorruptFile) }
         try FileManager.default.createDirectory(at: breakImageDirectory, withIntermediateDirectories: true)
         let destination = breakImageDirectory.appendingPathComponent("break-background")
@@ -526,9 +596,9 @@ final class AppModel: ObservableObject {
         updated.breakImagePath = destination.path
         updated.breakImageName = url.lastPathComponent
         updated.breakTheme = "blurImage"
-        settings = updated
         breakImage = image
         breakImageError = nil
+        settings = updated
     }
 
     func removeBreakImage() {
@@ -542,15 +612,16 @@ final class AppModel: ObservableObject {
 
     func previewBreak(kind: BreakKind = .short) {
         // A preview only changes presentation. The real session continues untouched.
+        let now = Date()
         guard engine.phase != .resting, !isQuietForRecording else {
-            refreshPresentation()
+            refreshPresentation(now: now)
             return
         }
         previewBreakKind = kind
         previewBreakTitle = breakTitle(for: kind)
         isPreviewing = true
-        dismissReminder()
-        refreshPresentation()
+        dismissReminder(now: now)
+        refreshPresentation(now: now)
     }
 
     func closePreview(now: Date = Date()) {
@@ -558,7 +629,7 @@ final class AppModel: ObservableObject {
         if engine.hasPendingAutomaticBreak { engine.restartWarning(now: now) }
         isPreviewing = false
         previewBreakTitle = nil
-        refreshPresentation()
+        refreshPresentation(now: now)
     }
 
     func chooseBreakSound(_ stage: BreakSoundStage) throws {
@@ -580,43 +651,41 @@ final class AppModel: ObservableObject {
 
     func setSleeping(_ value: Bool) {
         isSleeping = value
-        if value {
-            closePreview()
-            dismissReminder()
-        }
-        lastPulse = Date()
-        synchronizePause(now: Date())
-        refreshPresentation()
+        applySystemPauseTransition(paused: value, reloadFocus: !value)
     }
 
     func setLocked(_ value: Bool) {
         isLocked = value
-        if value {
-            closePreview()
-            dismissReminder()
-        }
-        lastPulse = Date()
-        synchronizePause(now: Date())
-        refreshPresentation()
+        applySystemPauseTransition(paused: value, reloadFocus: !value)
     }
 
     func setDisplaySleeping(_ value: Bool) {
         isDisplaySleeping = value
-        if value {
-            closePreview()
-            dismissReminder()
+        applySystemPauseTransition(paused: value, reloadFocus: false)
+    }
+
+    private func applySystemPauseTransition(paused: Bool, reloadFocus: Bool) {
+        let now = Date()
+        if paused {
+            closePreview(now: now)
+            dismissReminder(now: now)
+        } else if reloadFocus {
+            reloadFocusFilter(now: now, force: true)
         }
-        lastPulse = Date()
-        synchronizePause(now: Date())
-        refreshPresentation()
+        lastPulse = now
+        synchronizePause(now: now)
+        refreshPresentation(now: now)
     }
 
     func activeApplicationChanged() {
-        synchronizePause(now: Date())
-        refreshPresentation()
+        let now = Date()
+        reloadFocusFilter(now: now, force: true)
+        synchronizePause(now: now)
+        refreshPresentation(now: now)
     }
 
     private func pulse(now: Date = Date(), inputIdleSeconds: TimeInterval? = nil) {
+        reloadFocusFilter(now: now)
         let idle = inputIdleSeconds ?? inputIdleSecondsProvider()
         let elapsed = max(0, min(now.timeIntervalSince(lastPulse), 2))
         let calendar = Calendar.current
@@ -651,8 +720,9 @@ final class AppModel: ObservableObject {
                 // General still counts down to the plan after the ordinary timer reaches zero.
                 objectWillChange.send()
             }
-            consume(events)
+            consume(events, now: now)
         }
+        resumePlannedFloor = nil
         lastPulse = now
         if activityCalendar != calendar || activityDay != day {
             // Activity totals still roll over while the timer stays paused.
@@ -660,7 +730,7 @@ final class AppModel: ObservableObject {
         }
         activityCalendar = calendar
         activityDay = day
-        if (engine.phase == .focusing || canShowWellnessDuringAdaptivePause) && !isReminderPreview {
+        if (engine.phase == .focusing || canShowWellnessDuringAdaptivePause) && !isReminderPreview && !isPreviewing {
             blinkElapsed += elapsed
             postureElapsed += elapsed
             if reminderText == nil && settings.postureReminderEnabled
@@ -676,14 +746,14 @@ final class AppModel: ObservableObject {
             }
             advanceCustomWellness(elapsed: elapsed, now: now)
         }
-        if let expiry = reminderExpiresAt, now >= expiry {
+        if let expiry = reminderExpiresAt, now >= expiry || expiry.timeIntervalSince(now) > 10 {
             dismissReminder(previewExpired: isReminderPreview, now: now)
         }
-        if let expiry = escapeExpiresAt, now >= expiry {
+        if let expiry = escapeExpiresAt, now >= expiry || expiry.timeIntervalSince(now) > 2 {
             escapeExpiresAt = nil
             escapeArmed = false
         }
-        refreshPresentation()
+        refreshPresentation(now: now)
     }
 
     private static var inputIdleSeconds: TimeInterval {
@@ -701,16 +771,61 @@ final class AppModel: ObservableObject {
     private func synchronizePause(now: Date, inputIdleSeconds: TimeInterval? = nil) {
         if engine.isStrictBreak {
             if let deadline = engine.countdownDeadline, now < deadline { return }
-            consume(engine.tick(now: now))
+            consume(engine.tick(now: now), now: now)
         }
+        let previousPulse = lastPulse
         let idle = inputIdleSeconds ?? inputIdleSecondsProvider()
+        let expiredManualUntil: Date?
         if let until = manualPauseUntil, now >= until {
+            expiredManualUntil = until
             manuallyPaused = false
             manualPauseUntil = nil
+        } else {
+            expiredManualUntil = nil
         }
         let resting = engine.hasActiveBreak
         let sleeping = isSleeping || isDisplaySleeping
-        let idleThreshold = idlePauseThreshold(now: now)
+        let wasAdaptive = adaptivePauseActive
+        adaptivePauseActive = false
+        var higherPriorityReason: String?
+        if sleeping {
+            higherPriorityReason = "Computer is asleep"
+        } else if isLocked {
+            higherPriorityReason = "Screen is locked"
+        } else if isStopped && !resting {
+            higherPriorityReason = "Reminders are off"
+        } else if isManuallyPaused {
+            if let until = manualPauseUntil {
+                let time = until.formatted(.dateTime.hour().minute())
+                higherPriorityReason =
+                    Calendar.current.isDate(until, inSameDayAs: now)
+                    ? "Paused until \(time)" : "Paused until tomorrow at \(time)"
+            } else {
+                higherPriorityReason = "Paused"
+            }
+        } else if let recordingReason = recordingAwareness.pauseReason {
+            adaptivePauseActive = true
+            higherPriorityReason = recordingReason
+        } else if !resting && persists && focusFilterAvailable && settings.adaptivePause.requiresFocusToRun
+            && !FocusPauseIntent.enablesCurrentFocus
+        {
+            higherPriorityReason = "Waiting for a Focus that enables breaks"
+        } else if !resting && !settings.workSchedule.allowsBreaks(at: now, calendar: .current) {
+            higherPriorityReason = "Outside scheduled hours"
+        } else if !resting,
+            let activity = adaptivePauseReasonProvider?()
+                ?? activityMonitor.pauseReason(
+                    settings: settings, now: now, focusIsPaused: persists && FocusPauseIntent.pausesCurrentFocus)
+        {
+            adaptivePauseActive = true
+            higherPriorityReason = activity
+        }
+        let allowNaturalShortcut =
+            higherPriorityReason == nil
+            && (engine.phase == .focusing || (engine.phase == .paused && engine.pauseReason == "Away from your Mac"))
+        let idleThreshold =
+            allowNaturalShortcut
+            ? idlePauseThreshold(now: now) : TimeInterval(settings.idleThresholdMinutes * 60)
         let idlePause = !resting && settings.idlePauseEnabled && idle.isFinite && idle >= idleThreshold
         // Remember genuine time away even if a meeting or a lock screen takes
         // precedence over the idle pause in the menu.
@@ -718,43 +833,8 @@ final class AppModel: ObservableObject {
             pausedForIdle = true
             if idlePauseStartedAt == nil { idlePauseStartedAt = idlePause ? now.addingTimeInterval(-idle) : now }
         }
-        let wasAdaptive = adaptivePauseActive
-        adaptivePauseActive = false
-        var reason: String?
-        if sleeping {
-            reason = "Computer is asleep"
-        } else if isLocked {
-            reason = "Screen is locked"
-        } else if isStopped && !resting {
-            reason = "Reminders are off"
-        } else if isManuallyPaused {
-            if let until = manualPauseUntil {
-                let time = until.formatted(.dateTime.hour().minute())
-                reason =
-                    Calendar.current.isDate(until, inSameDayAs: now)
-                    ? "Paused until \(time)" : "Paused until tomorrow at \(time)"
-            } else {
-                reason = "Paused"
-            }
-        } else if let recordingReason = recordingAwareness.pauseReason {
-            adaptivePauseActive = true
-            reason = recordingReason
-        } else if !resting && persists && focusFilterAvailable && settings.adaptivePause.requiresFocusToRun
-            && !FocusPauseIntent.enablesCurrentFocus
-        {
-            reason = "Waiting for a Focus that enables breaks"
-        } else if !resting && !settings.workSchedule.allowsBreaks(at: now, calendar: .current) {
-            reason = "Outside scheduled hours"
-        } else if !resting,
-            let activity = activityMonitor.pauseReason(
-                settings: settings, now: now, focusIsPaused: persists && FocusPauseIntent.pausesCurrentFocus)
-        {
-            adaptivePauseActive = true
-            reason = activity
-        } else if idlePause {
-            reason = "Away from your Mac"
-        }
-        if !sleeping, let startedAt = idlePauseStartedAt, !idle.isFinite || idle < idleThreshold {
+        var reason = higherPriorityReason ?? (idlePause ? "Away from your Mac" : nil)
+        if !sleeping && !isLocked, let startedAt = idlePauseStartedAt, !idle.isFinite || idle < idleThreshold {
             let inputAt = idle.isFinite ? now.addingTimeInterval(-max(0, idle)) : now
             let endedAt = inputAt >= startedAt ? inputAt : now
             longestIdlePause = max(longestIdlePause, endedAt.timeIntervalSince(startedAt))
@@ -766,6 +846,9 @@ final class AppModel: ObservableObject {
         } else if wasAdaptive {
             adaptivePauseEndedAt = now
         }
+        if let endedAt = adaptivePauseEndedAt, now < endedAt {
+            adaptivePauseEndedAt = nil
+        }
         if reason == nil, let endedAt = adaptivePauseEndedAt,
             now < endedAt.addingTimeInterval(Double(settings.adaptivePause.resumeDelaySeconds))
         {
@@ -774,8 +857,8 @@ final class AppModel: ObservableObject {
         if let reason {
             if !resting && focusPausedAt == nil { focusPausedAt = now }
             if engine.phase != .paused || engine.pauseReason != reason {
-                consume(engine.pause(now: now, reason: reason, until: nil))
-                dismissReminder()
+                consume(engine.pause(now: now, reason: reason, until: nil), now: now)
+                dismissReminder(now: now)
             }
         } else if engine.phase == .paused {
             let wasAway = pausedForIdle && !resting
@@ -784,7 +867,13 @@ final class AppModel: ObservableObject {
                 wasAway && settings.resetAfterIdle
                 && idleDuration >= Double(settings.adaptivePause.idleResetThresholdMinutes * 60)
             let pausedFor = focusPausedAt.map { max(0, now.timeIntervalSince($0)) } ?? 0
+            let previousPauseReason = engine.pauseReason
             focusPausedAt = nil
+            let crossedScheduledBoundary =
+                (previousPauseReason == "Outside scheduled hours" && now.timeIntervalSince(previousPulse) <= 2.0)
+                || (expiredManualUntil.map { $0 >= previousPulse && $0 <= now && now.timeIntervalSince($0) <= 2.0 }
+                    ?? false)
+            resumePlannedFloor = crossedScheduledBoundary ? previousPulse : nil
             lastPulse = now
             // An unfinished snooze still belongs to the user. Discard it only
             // when its deadline passed while reminders were suspended.
@@ -808,7 +897,8 @@ final class AppModel: ObservableObject {
             consume(
                 engine.resume(
                     now: now, reset: reset, allowAutomaticBreak: false,
-                    deferRegularBreak: nextPlannedBreak(now: now, calendar: .current) != nil))
+                    deferRegularBreak: nextPlannedBreak(now: now, calendar: .current) != nil),
+                now: now)
             clearIdlePause()
         }
     }
@@ -833,22 +923,22 @@ final class AppModel: ObservableObject {
         longestIdlePause = 0
     }
 
-    private func consume(_ events: [EngineEvent]) {
+    private func consume(_ events: [EngineEvent], now: Date = Date()) {
         for event in events {
             switch event {
             case .headsUp:
                 // The advance notice follows the preparing phase, including waiting
                 // at zero. It has no expiry and is restored after pauses or previews.
-                if !isReminderPreview { dismissReminder() }
+                if !isReminderPreview { dismissReminder(now: now) }
             case .breakStarted(let kind):
                 activeBreakTitle = breakTitle(for: kind)
                 if persists { runBreakShortcut(.started) }
-                if let planned = engine.plannedBreak { resolvePlannedBreak(planned, now: Date()) }
+                if let planned = engine.plannedBreak { resolvePlannedBreak(planned, now: now) }
                 isPreviewing = false
-                dismissReminder()
+                dismissReminder(now: now)
                 blinkElapsed = 0
                 previewBreakSound(.start)
-                coordinator?.announce(timerStatus().spokenSummary)
+                coordinator?.announce(timerStatus(at: now).spokenSummary)
             case .breakFinished(let record):
                 activeBreakTitle = nil
                 pauseAfterBreak = false
@@ -869,6 +959,7 @@ final class AppModel: ObservableObject {
 
     func runBreakShortcut(_ event: BreakShortcutEvent) {
         let name = event == .started ? settings.breakStartShortcut : settings.breakEndShortcut
+        breakShortcutResult = nil
         guard !name.isEmpty else { return }
         breakShortcutRunner.run(name, event: event) { [weak self] result in self?.breakShortcutResult = result }
     }
@@ -881,7 +972,9 @@ final class AppModel: ObservableObject {
         // warning. Allow a late pulse, but never replay breaks missed during a pause.
         let deadline = engine.countdownDeadline ?? now.addingTimeInterval(Double(engine.remainingSeconds))
         let horizon = min(max(0, deadline.timeIntervalSince(now)) + 300, 8 * 86_400)
-        let start = max(min(lastPulse, now), now.addingTimeInterval(-Double(BreakEngine.headsUpSeconds)))
+        let pulseBaseline =
+            resumePlannedFloor.flatMap { now.timeIntervalSince($0) <= 2.0 ? $0 : nil } ?? lastPulse
+        let start = max(min(pulseBaseline, now), now.addingTimeInterval(-Double(BreakEngine.headsUpSeconds)))
         return BreakPlanner.next(
             in: settings.plannedBreaks, from: start, through: now.addingTimeInterval(horizon), calendar: calendar,
             handled: schedulingUsage.handledPlans)
@@ -910,6 +1003,7 @@ final class AppModel: ObservableObject {
             ("Break and preview titles", breakTitleSmokeCheck()),
             ("Active timer", activePulseSmokeCheck()),
             ("Paused timer", pausedPulseSmokeCheck()),
+            ("Midnight rollover", midnightRolloverSmokeCheck()),
             ("Menu bar and General timer", timerStatusSmokeCheck()),
             (
                 "Custom break duration",
@@ -929,6 +1023,26 @@ final class AppModel: ObservableObject {
             ("Returning after interruptions", returnFromPauseSmokeCheck()),
             ("Recording pauses", recordingAwarenessSmokeCheck()),
             ("Reminder expiry", reminderSmokeCheck()),
+            ("Reset settings", resetSettingsSmokeCheck()),
+            ("Break image import", breakImageSmokeCheck { $0.breakImage != nil }),
+            ("Browser bridge", BrowserBridge.smokeCheck()),
+            ("Break sound player", BreakSoundPlayer.smokeCheck()),
+            ("Activity monitor", ActivityMonitor.smokeCheck()),
+            ("Work hours and grace period", workHoursAndGraceSmokeCheck()),
+            ("Snooze limits", snoozeLimitsSmokeCheck()),
+            ("Resume delay after automatic pause", resumeDelaySmokeCheck()),
+            ("Wellness during adaptive pause", wellnessAdaptivePauseSmokeCheck()),
+            ("Sound-only custom wellness reminders", soundOnlyCustomWellnessSmokeCheck()),
+            ("ScreenTimeTracker persistence and pruning", screenTimeTrackerSmokeCheck()),
+            ("Break widget snapshot state", breakWidgetSnapshotSmokeCheck()),
+            ("Break widget publisher", BreakWidgetPublisher.smokeCheck()),
+            ("Calendar pause monitor", CalendarPauseMonitor.smokeCheck()),
+            (
+                "AppleScript commands",
+                Bundle.main.object(forInfoDictionaryKey: "OSAScriptingDefinition") == nil
+                    || OpenAwayScriptCommand.smokeCheck()
+            ),
+            ("Toggle pause and backward clock guards", togglePauseAndClockGuardSmokeCheck()),
         ]
         return checks.compactMap { name, passed in passed ? nil : name }
     }
@@ -972,6 +1086,24 @@ final class AppModel: ObservableObject {
         start: Date, plans: [PlannedBreak] = [], configure: (inout AppSettings) -> Void = { _ in }
     ) -> AppModel {
         let model = AppModel(persists: false, inputIdleSecondsProvider: { 0 })
+        configureWorkflowModel(model, start: start, plans: plans, configure: configure)
+        return model
+    }
+
+    private static func adaptiveWorkflowModel(
+        start: Date, adaptivePauseReasonProvider: @escaping () -> String?,
+        configure: (inout AppSettings) -> Void = { _ in }
+    ) -> AppModel {
+        let model = AppModel(
+            persists: false, inputIdleSecondsProvider: { 0 },
+            adaptivePauseReasonProvider: adaptivePauseReasonProvider)
+        configureWorkflowModel(model, start: start, plans: [], configure: configure)
+        return model
+    }
+
+    private static func configureWorkflowModel(
+        _ model: AppModel, start: Date, plans: [PlannedBreak], configure: (inout AppSettings) -> Void
+    ) {
         var settings = AppSettings()
         settings.pauseForMeetings = false
         settings.pauseForVideo = false
@@ -981,7 +1113,9 @@ final class AppModel: ObservableObject {
         model.settings = settings
         model.engine = BreakEngine(settings: settings, now: start)
         model.lastPulse = start
-        return model
+        model.focusPausedAt = nil
+        model.adaptivePauseEndedAt = nil
+        model.clearIdlePause()
     }
 
     private static func plannedBreakSmokeCheck() -> Bool {
@@ -1175,6 +1309,269 @@ final class AppModel: ObservableObject {
             && retry.engine.nextBreakDurationSeconds == 90 && retry.timerStatus().title == "Custom break"
     }
 
+    private static func workHoursAndGraceSmokeCheck() -> Bool {
+        let calendar = Calendar.current
+        guard let noon = calendar.date(bySettingHour: 12, minute: 0, second: 0, of: Date()),
+            let weekday = ScheduleDay(rawValue: calendar.component(.weekday, from: noon))
+        else { return false }
+        var plan = PlannedBreak()
+        plan.days = Set(ScheduleDay.allCases)
+        plan.title = "Noon"
+        let start = noon.addingTimeInterval(-0.5)
+        let boundary = workflowModel(start: start, plans: [plan]) {
+            $0.workSchedule.isEnabled = true
+            $0.workSchedule.days = [weekday]
+            $0.workSchedule.sharedHours = WorkHours(startMinute: 12 * 60, endMinute: 17 * 60)
+        }
+        boundary.pulse(now: start, inputIdleSeconds: 0)
+        guard boundary.engine.phase == .paused, boundary.engine.pauseReason == "Outside scheduled hours" else {
+            return false
+        }
+        boundary.pulse(now: noon.addingTimeInterval(0.2), inputIdleSeconds: 0)
+        guard boundary.engine.phase == .preparing, boundary.engine.plannedBreak?.plan.id == plan.id else {
+            return false
+        }
+
+        let grace = workflowModel(start: noon.addingTimeInterval(-1180)) {
+            $0.idlePauseEnabled = false
+            $0.workSchedule.isEnabled = true
+            $0.workSchedule.days = [weekday]
+            $0.workSchedule.sharedHours = WorkHours(startMinute: 0, endMinute: 11 * 60)
+        }
+        grace.pulse(now: noon, inputIdleSeconds: 0)
+        guard grace.engine.phase == .paused, grace.engine.remainingSeconds == 20 else { return false }
+        grace.synchronizingSettings = true
+        grace.settings.workSchedule.sharedHours = WorkHours(startMinute: 0, endMinute: 23 * 60)
+        grace.synchronizingSettings = false
+        grace.pulse(now: noon.addingTimeInterval(300), inputIdleSeconds: 0)
+        guard grace.engine.phase == .focusing, grace.engine.remainingSeconds == 60,
+            grace.schedulingUsage.daily == nil
+        else { return false }
+
+        var pausedForVideo = true
+        let video = adaptiveWorkflowModel(
+            start: noon.addingTimeInterval(-1196),
+            adaptivePauseReasonProvider: { pausedForVideo ? "Video or browser audio" : nil })
+        video.pulse(now: noon, inputIdleSeconds: 25)
+        guard video.engine.phase == .paused, video.engine.pauseReason == "Video or browser audio" else { return false }
+        pausedForVideo = false
+        video.pulse(now: noon.addingTimeInterval(10), inputIdleSeconds: 0)
+        guard video.engine.phase == .preparing, video.engine.remainingSeconds == 5 else { return false }
+
+        let lockIdle = workflowModel(start: noon.addingTimeInterval(-120)) {
+            $0.idleThresholdMinutes = 1
+            $0.adaptivePause.idleResetThresholdMinutes = 5
+        }
+        lockIdle.pulse(now: noon, inputIdleSeconds: 90)
+        guard lockIdle.engine.phase == .paused else { return false }
+        lockIdle.isLocked = true
+        lockIdle.pulse(now: noon.addingTimeInterval(30), inputIdleSeconds: 0)
+        lockIdle.isLocked = false
+        lockIdle.pulse(now: noon.addingTimeInterval(250), inputIdleSeconds: 0)
+        return lockIdle.engine.phase == .focusing && lockIdle.engine.remainingSeconds == 1200
+    }
+
+    private static func snoozeLimitsSmokeCheck() -> Bool {
+        let calendar = Calendar.current
+        guard let noon = calendar.date(bySettingHour: 12, minute: 0, second: 0, of: Date()),
+            let tomorrow = calendar.date(byAdding: .day, value: 1, to: noon)
+        else { return false }
+        let model = workflowModel(start: noon) {
+            $0.idlePauseEnabled = false
+            $0.snoozesPerBreak = 1
+            $0.snoozesPerDay = 2
+        }
+        guard model.canSnooze(at: noon, calendar: calendar) else { return false }
+        model.snooze(seconds: 60, now: noon)
+        guard !model.canSnooze(at: noon, calendar: calendar), model.schedulingUsage.daily?.snoozes == 1 else {
+            return false
+        }
+        let blockedRemaining = model.engine.remainingSeconds
+        model.snooze(seconds: 60, now: noon.addingTimeInterval(1))
+        guard model.engine.remainingSeconds == blockedRemaining, model.schedulingUsage.daily?.snoozes == 1 else {
+            return false
+        }
+        model.startBreak()
+        model.skipBreak()
+        guard model.canSnooze(at: noon, calendar: calendar) else { return false }
+        model.snooze(seconds: 60, now: noon.addingTimeInterval(5))
+        model.startBreak()
+        model.skipBreak()
+        guard model.schedulingUsage.daily?.snoozes == 2, !model.canSnooze(at: noon, calendar: calendar),
+            model.canSnooze(at: tomorrow, calendar: calendar)
+        else { return false }
+
+        model.pause(minutes: 5)
+        model.startBreak()
+        model.setRemindersEnabled(false)
+        guard !model.canSnooze(at: noon, calendar: calendar), !model.canSkipUpcomingBreak(at: noon, calendar: calendar)
+        else { return false }
+        model.skipBreak()
+        model.pause(until: noon.addingTimeInterval(600))
+        guard !model.isManuallyPaused else { return false }
+        model.setRemindersEnabled(true)
+        return model.engine.phase == .focusing
+    }
+
+    private static func resumeDelaySmokeCheck() -> Bool {
+        let now = Date()
+        var paused = false
+        let model = adaptiveWorkflowModel(
+            start: now.addingTimeInterval(-1195),
+            adaptivePauseReasonProvider: { paused ? "Meeting app audio" : nil },
+            configure: {
+                $0.idlePauseEnabled = false
+                $0.adaptivePause.resumeDelaySeconds = 15
+            })
+        model.pulse(now: now, inputIdleSeconds: 0)
+        guard model.isShowingHeadsUp else { return false }
+        paused = true
+        model.pulse(now: now.addingTimeInterval(1), inputIdleSeconds: 0)
+        guard model.engine.phase == .paused else { return false }
+        paused = false
+        model.pulse(now: now.addingTimeInterval(2), inputIdleSeconds: 0)
+        guard model.engine.phase == .paused, model.engine.pauseReason == "Resuming after automatic pause" else {
+            return false
+        }
+        model.pulse(now: now.addingTimeInterval(16), inputIdleSeconds: 0)
+        guard model.engine.phase == .paused else { return false }
+        model.pulse(now: now.addingTimeInterval(17), inputIdleSeconds: 0)
+        return model.isShowingHeadsUp && model.engine.remainingSeconds == 5
+    }
+
+    private static func wellnessAdaptivePauseSmokeCheck() -> Bool {
+        let now = Date()
+        var excluded = true
+        let model = adaptiveWorkflowModel(
+            start: now,
+            adaptivePauseReasonProvider: { excluded ? "Paused for an excluded app" : nil },
+            configure: {
+                $0.idlePauseEnabled = false
+                $0.blinkReminderEnabled = true
+                $0.blinkIntervalMinutes = 1
+                $0.adaptivePause.keepWellnessReminders = true
+            })
+        model.pulse(now: now, inputIdleSeconds: 0)
+        guard model.engine.phase == .paused, model.canShowWellnessDuringAdaptivePause else { return false }
+        for step in 1...30 {
+            model.pulse(now: now.addingTimeInterval(Double(step) * 2), inputIdleSeconds: 0)
+        }
+        guard model.reminderText == "Blink slowly", model.reminderKind == .blink else { return false }
+        model.dismissReminder(now: now.addingTimeInterval(60))
+        model.blinkElapsed = 59
+        model.previewBreak()
+        model.pulse(now: now.addingTimeInterval(62), inputIdleSeconds: 0)
+        guard model.blinkElapsed == 59, model.reminderText == nil else { return false }
+        model.closePreview(now: now.addingTimeInterval(62))
+        model.pulse(now: now.addingTimeInterval(63), inputIdleSeconds: 0)
+        guard model.reminderText == "Blink slowly", model.blinkElapsed == 0 else { return false }
+        model.dismissReminder(now: now.addingTimeInterval(63))
+        model.settings.adaptivePause.keepWellnessReminders = false
+        model.pulse(now: now.addingTimeInterval(65), inputIdleSeconds: 0)
+        excluded = false
+        return !model.canShowWellnessDuringAdaptivePause && model.blinkElapsed == 0
+    }
+
+    private static func soundOnlyCustomWellnessSmokeCheck() -> Bool {
+        let now = Date()
+        var reminder = CustomWellnessReminder()
+        reminder.message = "Breathe"
+        reminder.intervalMinutes = 1
+        reminder.showsOnScreen = false
+        reminder.tone = .ping
+        var forcedVisible = CustomWellnessReminder()
+        forcedVisible.showsOnScreen = false
+        forcedVisible.tone = .none
+        let model = workflowModel(start: now) {
+            $0.idlePauseEnabled = false
+            $0.customWellnessReminders = [reminder, forcedVisible]
+        }
+        guard model.settings.customWellnessReminders.count == 2,
+            !model.settings.customWellnessReminders[0].showsOnScreen,
+            model.settings.customWellnessReminders[1].showsOnScreen
+        else { return false }
+        model.settings.customWellnessReminders = [reminder]
+        for step in 1...30 {
+            model.pulse(now: now.addingTimeInterval(Double(step) * 2), inputIdleSeconds: 0)
+        }
+        return model.customWellnessElapsed[reminder.id] == 0 && model.reminderText == nil
+    }
+
+    private static func screenTimeTrackerSmokeCheck() -> Bool {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "OpenAway-screentime-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let calendar = Calendar.current
+        guard let noon = calendar.date(bySettingHour: 12, minute: 0, second: 0, of: Date()),
+            let retained = calendar.date(byAdding: .day, value: -89, to: noon),
+            let pruned = calendar.date(byAdding: .day, value: -95, to: noon)
+        else { return false }
+        let tracker = ScreenTimeTracker(directory: directory)
+        tracker.sample(now: pruned, elapsed: 10, tracking: true, perApp: false, browser: nil, calendar: calendar)
+        tracker.sample(now: retained, elapsed: 10, tracking: true, perApp: false, browser: nil, calendar: calendar)
+        tracker.sample(now: noon, elapsed: 10, tracking: true, perApp: false, browser: nil, calendar: calendar)
+        tracker.save(now: noon)
+        let reloaded = ScreenTimeTracker(directory: directory)
+        guard reloaded.log.day(containing: noon, calendar: calendar).total == 10,
+            reloaded.log.day(containing: retained, calendar: calendar).total == 10,
+            reloaded.log.day(containing: pruned, calendar: calendar).total == 0
+        else { return false }
+        reloaded.clear()
+        return ScreenTimeTracker(directory: directory).log.isEmpty
+    }
+
+    private static func breakWidgetSnapshotSmokeCheck() -> Bool {
+        let now = Date()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "OpenAway-widget-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var plan = PlannedBreak()
+        plan.days = Set(ScheduleDay.allCases)
+        let calendar = Calendar.current
+        let target = now.addingTimeInterval(300)
+        plan.startMinute = calendar.component(.hour, from: target) * 60 + calendar.component(.minute, from: target)
+        let model = workflowModel(start: now, plans: [plan]) {
+            $0.idlePauseEnabled = false
+            $0.breakPresentation.holdUntilEnded = true
+        }
+        guard let scheduled = model.timerStatus(at: now).scheduledDate else { return false }
+        let focus = BreakWidgetSnapshot(status: .focusing, deadline: scheduled)
+        let waiting = BreakWidgetSnapshot(status: .waiting, deadline: nil)
+        let completed = BreakWidgetSnapshot(status: .completed, deadline: nil)
+        let stopped = BreakWidgetSnapshot(status: .stopped, deadline: nil)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let file = directory.appendingPathComponent("widget.json")
+            try JSONEncoder().encode(focus).write(to: file, options: .atomic)
+            let decoded = try JSONDecoder().decode(BreakWidgetSnapshot.self, from: Data(contentsOf: file))
+            guard decoded == focus, decoded.display(at: scheduled).status == .unavailable,
+                waiting.display(at: scheduled).status == .waiting,
+                completed.display(at: scheduled).status == .completed,
+                stopped.display(at: scheduled).status == .stopped
+            else { return false }
+        } catch {
+            return false
+        }
+        let origin = now.addingTimeInterval(-1225)
+        let lifecycle = workflowModel(start: origin) {
+            $0.idlePauseEnabled = false
+            $0.breakPresentation.holdUntilEnded = true
+        }
+        lifecycle.pulse(now: origin.addingTimeInterval(1195), inputIdleSeconds: 0)
+        guard lifecycle.engine.phase == .preparing, lifecycle.engine.countdownDeadline != nil else { return false }
+        lifecycle.pulse(now: origin.addingTimeInterval(1200), inputIdleSeconds: 0)
+        guard lifecycle.engine.phase == .preparing, lifecycle.engine.countdownDeadline == nil,
+            lifecycle.timerStatus(at: origin.addingTimeInterval(1200)).title == "Waiting for a pause"
+        else { return false }
+        lifecycle.pulse(now: origin.addingTimeInterval(1205), inputIdleSeconds: 3)
+        guard lifecycle.engine.phase == .resting, lifecycle.engine.countdownDeadline != nil else { return false }
+        lifecycle.pulse(now: now, inputIdleSeconds: 3)
+        guard lifecycle.engine.isHoldingCompletedBreak, lifecycle.engine.countdownDeadline == nil else { return false }
+        lifecycle.endHeldBreak(now: now)
+        lifecycle.setRemindersEnabled(false)
+        return lifecycle.isStopped && lifecycle.engine.phase == .paused && lifecycle.engine.countdownDeadline == nil
+    }
+
     private func advanceCustomWellness(elapsed: TimeInterval, now: Date) {
         let reminders = settings.customWellnessReminders.filter(\.isEnabled)
         for reminder in reminders {
@@ -1203,13 +1600,13 @@ final class AppModel: ObservableObject {
         _ kind: ReminderKind, now: Date, preview: Bool = false, duration: TimeInterval = 1.5
     ) {
         guard !isPreviewing && engine.phase != .resting && !isQuietForRecording,
-            preview || engine.phase != .paused || (kind != .headsUp && canShowWellnessDuringAdaptivePause)
+            preview || engine.phase != .paused || canShowWellnessDuringAdaptivePause
         else { return }
         expiredReminderPreview = false
         reminderKind = kind
         isReminderPreview = preview
         reminderText = kind.message
-        reminderExpiresAt = now.addingTimeInterval(kind == .headsUp ? 10 : duration)
+        reminderExpiresAt = now.addingTimeInterval(duration)
         if kind == .blink || kind == .posture {
             let wellness = settings.wellnessPresentation
             let tone = kind == .blink ? wellness.blinkTone : wellness.postureTone
@@ -1534,7 +1931,17 @@ final class AppModel: ObservableObject {
         model.settings.pauseForMeetings = false
         model.settings.pauseForVideo = false
         model.settings.idlePauseEnabled = false
-        model.pause(minutes: 1)
+        let calendar = Calendar.current
+        guard
+            let noon = DateComponents(
+                calendar: Calendar(identifier: .gregorian), timeZone: calendar.timeZone,
+                year: 2026, month: 6, day: 15, hour: 12, minute: 0, second: 0
+            ).date
+        else { return false }
+        model.engine = BreakEngine(settings: model.settings, now: noon)
+        model.lastPulse = noon
+        model.activityDay = calendar.startOfDay(for: noon)
+        model.pause(minutes: 1, now: noon)
         guard let expiry = model.manualPauseUntil else { return false }
         let remaining = model.engine.remainingSeconds
         var publications = 0
@@ -1558,6 +1965,97 @@ final class AppModel: ObservableObject {
         return publications > 0 && model.engine.phase == .focusing && model.engine.remainingSeconds == remaining
     }
 
+    static func midnightRolloverSmokeCheck() -> Bool {
+        let model = AppModel(persists: false)
+        model.settings.pauseForMeetings = false
+        model.settings.pauseForVideo = false
+        model.settings.idlePauseEnabled = false
+        let calendar = Calendar.current
+        guard
+            let beforeMidnight = DateComponents(
+                calendar: Calendar(identifier: .gregorian), timeZone: calendar.timeZone,
+                year: 2026, month: 6, day: 15, hour: 23, minute: 59, second: 30
+            ).date
+        else { return false }
+        model.engine = BreakEngine(settings: model.settings, now: beforeMidnight)
+        model.lastPulse = beforeMidnight
+        model.activityDay = calendar.startOfDay(for: beforeMidnight)
+        model.pause(minutes: 1, now: beforeMidnight)
+        guard let expiry = model.manualPauseUntil else { return false }
+        let expectedTime = expiry.formatted(.dateTime.hour().minute())
+        guard model.engine.phase == .paused,
+            model.engine.pauseReason == "Paused until tomorrow at \(expectedTime)"
+        else { return false }
+        var enginePublications = 0
+        let engineSubscription = model.$engine.dropFirst().sink { _ in enginePublications += 1 }
+        defer { engineSubscription.cancel() }
+        var modelUpdates = 0
+        let modelSubscription = model.objectWillChange.sink { modelUpdates += 1 }
+        defer { modelSubscription.cancel() }
+        let afterMidnight = expiry.addingTimeInterval(-1)
+        model.pulse(now: afterMidnight, inputIdleSeconds: 0)
+        guard model.engine.phase == .paused,
+            model.engine.pauseReason == "Paused until \(expectedTime)",
+            model.activityDay == calendar.startOfDay(for: afterMidnight),
+            enginePublications > 0, modelUpdates > 0
+        else { return false }
+        model.pulse(now: expiry, inputIdleSeconds: 0)
+        return model.engine.phase == .focusing && model.manualPauseUntil == nil
+    }
+
+    static func togglePauseAndClockGuardSmokeCheck() -> Bool {
+        let now = Date()
+        var autoPaused = true
+        let model = adaptiveWorkflowModel(
+            start: now.addingTimeInterval(-1195),
+            adaptivePauseReasonProvider: { autoPaused ? "Meeting app audio" : nil },
+            configure: {
+                $0.idlePauseEnabled = false
+                $0.adaptivePause.resumeDelaySeconds = 15
+            })
+        model.pulse(now: now, inputIdleSeconds: 0)
+        guard model.engine.phase == .paused, !model.isManuallyPaused else { return false }
+        model.togglePause()
+        guard model.isManuallyPaused, model.engine.phase == .paused else { return false }
+        autoPaused = false
+        model.pulse(now: now.addingTimeInterval(1), inputIdleSeconds: 0)
+        guard model.isManuallyPaused, model.engine.phase == .paused else { return false }
+        model.togglePause()
+        guard !model.isManuallyPaused, model.engine.phase != .paused else { return false }
+
+        // canRestartCycle must stay false while previewing a break.
+        model.previewBreak()
+        guard !model.canRestartCycle else { return false }
+        model.closePreview()
+
+        // Backward system-clock steps must clear short-lived deadlines instead of stalling.
+        let backwardModel = adaptiveWorkflowModel(
+            start: now.addingTimeInterval(-1195),
+            adaptivePauseReasonProvider: { autoPaused ? "Meeting app audio" : nil },
+            configure: {
+                $0.idlePauseEnabled = false
+                $0.adaptivePause.resumeDelaySeconds = 15
+            })
+        backwardModel.pulse(now: now, inputIdleSeconds: 0)
+        autoPaused = true
+        backwardModel.pulse(now: now.addingTimeInterval(1), inputIdleSeconds: 0)
+        autoPaused = false
+        backwardModel.pulse(now: now.addingTimeInterval(2), inputIdleSeconds: 0)
+        guard backwardModel.engine.pauseReason == "Resuming after automatic pause" else { return false }
+        backwardModel.pulse(now: now.addingTimeInterval(-30), inputIdleSeconds: 0)
+        guard backwardModel.engine.phase != .paused else { return false }
+
+        backwardModel.showReminder(.blink, now: now, preview: true)
+        backwardModel.pulse(now: now.addingTimeInterval(-30), inputIdleSeconds: 0)
+        guard backwardModel.reminderText == nil else { return false }
+
+        backwardModel.startBreak()
+        backwardModel.handleEscape(now: now)
+        guard backwardModel.escapeArmed else { return false }
+        backwardModel.pulse(now: now.addingTimeInterval(-30), inputIdleSeconds: 0)
+        return !backwardModel.escapeArmed
+    }
+
     static func resetSettingsSmokeCheck() -> Bool {
         let model = AppModel(persists: false)
         model.settings.soundEnabled = false
@@ -1569,7 +2067,9 @@ final class AppModel: ObservableObject {
         model.skipBreak()
         let history = model.records
         model.resetSettings()
+        model.clearBreakShortcutResult()
         return model.settings == AppSettings() && model.records == history && !history.isEmpty
+            && model.settingsResetCount == 1 && model.breakShortcutResult == nil
     }
 
     static func breakImageSmokeCheck(presentationMatches: (AppModel) -> Bool) -> Bool {
@@ -1596,6 +2096,7 @@ final class AppModel: ObservableObject {
             try data.write(to: source)
             let storage = directory.appendingPathComponent("Imported")
             let model = AppModel(defaults: defaults, persists: true, breakImageDirectory: storage)
+            guard !model.publishesWidget else { return false }
             try model.importBreakImage(from: source)
             guard model.settings.breakTheme == "blurImage", model.breakImage != nil,
                 model.settings.breakImageName == "Picture.png", let path = model.settings.breakImagePath,
@@ -1674,13 +2175,32 @@ final class AppModel: ObservableObject {
         return presentationMatches()
     }
 
-    private func refreshPresentation() {
+    private func reloadFocusFilter(now: Date = Date(), force: Bool = false) {
+        guard persists, focusFilterAvailable, timer != nil else { return }
+        let monitoringFocus =
+            settings.adaptivePause.requiresFocusToRun || FocusPauseIntent.pausesCurrentFocus
+            || FocusPauseIntent.enablesCurrentFocus
+        guard force || (monitoringFocus && abs(now.timeIntervalSince(lastFocusReloadAt)) >= 10) else { return }
+        guard focusReloadTask == nil else { return }
+        focusReloadGeneration += 1
+        let generation = focusReloadGeneration
+        lastFocusReloadAt = now
+        focusReloadTask = Task { [weak self] in
+            await FocusPauseIntent.reloadCurrent()
+            guard !Task.isCancelled, let self, self.focusReloadGeneration == generation else { return }
+            self.focusReloadTask = nil
+            guard self.timer != nil else { return }
+            self.handleFocusFilterChanged()
+        }
+    }
+
+    private func refreshPresentation(now: Date = Date()) {
         browserBridge.publish(
             preferences: settings.browser, tracksScreenTime: settings.recordScreenTime,
             resting: engine.phase == .resting && !isPreviewing, strict: engine.isStrictBreak,
-            strictDeadline: engine.isStrictBreak ? engine.countdownDeadline : nil)
-        let status = timerStatus()
-        if persists {
+            strictDeadline: engine.isStrictBreak ? engine.countdownDeadline : nil, now: now)
+        let status = timerStatus(at: now)
+        if publishesWidget {
             breakWidgetPublisher.publish(engine: engine, stopped: isStopped, scheduledDate: status.scheduledDate)
         }
         if engine.phase != .resting || isPreviewing || engine.isStrictBreak {
@@ -1695,6 +2215,7 @@ final class AppModel: ObservableObject {
     private func settingsDidChange(oldValue: AppSettings) {
         guard !synchronizingSettings else { return }
         synchronizingSettings = true
+        let now = Date()
         settings.normalize()
         if oldValue.breakImagePath != settings.breakImagePath {
             breakImage = Self.loadBreakImage(at: settings.breakImagePath)
@@ -1709,10 +2230,16 @@ final class AppModel: ObservableObject {
         {
             breakSoundPlayer.removeCustomSound(stage)
         }
-        engine.updateSettings(settings, now: Date())
+        if (oldValue.breakStartShortcut != settings.breakStartShortcut && settings.breakStartShortcut.isEmpty)
+            || (oldValue.breakEndShortcut != settings.breakEndShortcut && settings.breakEndShortcut.isEmpty)
+        {
+            clearBreakShortcutResult()
+        }
+        engine.updateSettings(settings, now: now)
         if let planned = engine.plannedBreak, !engine.hasActiveBreak, !settings.plannedBreaks.contains(planned.plan) {
-            consume(engine.skipBreak(now: Date()))
+            consume(engine.skipBreak(now: now), now: now)
             snoozesForCurrentBreak = 0
+            focusPausedAt = nil
         }
         if oldValue.blinkReminderEnabled != settings.blinkReminderEnabled { blinkElapsed = 0 }
         if oldValue.postureReminderEnabled != settings.postureReminderEnabled { postureElapsed = 0 }
@@ -1733,8 +2260,8 @@ final class AppModel: ObservableObject {
         if oldValue.adaptivePause.pauseForDisplayMirroring != settings.adaptivePause.pauseForDisplayMirroring {
             refreshDisplayMirroring()
         }
-        synchronizePause(now: Date())
-        refreshPresentation()
+        synchronizePause(now: now)
+        refreshPresentation(now: now)
     }
 
     private func updateLoginItem() {

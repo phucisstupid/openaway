@@ -250,7 +250,7 @@ struct WellnessReminderView: View {
                 }
                 .disabled(!model.canSnooze)
                 Button("Start Now") { model.startNextBreak() }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(BreakButtonStyle(prominent: true))
             }
             .controlSize(.large)
             .onGeometryChange(for: CGFloat.self, of: Self.leadingCorner) { cornerRadius = $0 }
@@ -274,7 +274,7 @@ struct WellnessReminderView: View {
             symbol = reminder.resolvedIcon
             custom = true
         } else {
-            symbol = kind == .posture ? "figure.seated.side" : "eye"
+            symbol = kind == .posture ? WellnessSymbols.posture : "eye"
             custom = false
         }
         return HStack {

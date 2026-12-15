@@ -58,6 +58,7 @@ function fixture({ firefox = false, consent = false } = {}) {
     },
     alarms: {
       async create(name, params) { alarms.set(name, params.when); },
+      async clear(name) { alarms.delete(name); },
       onAlarm: event(),
     },
     windows: {
@@ -71,6 +72,7 @@ function fixture({ firefox = false, consent = false } = {}) {
         return [model.tab];
       },
       onActivated: event(),
+      onAttached: event(),
       onUpdated: event(),
       onRemoved: event(),
       onReplaced: event(),
@@ -146,10 +148,10 @@ test("only canonical web hostnames survive normalization", () => {
   assert.equal(websiteHostname("https://user:pass@ExAmPlE.org./some/path?query=value#tag"), "example.org");
   assert.equal(websiteHostname("https://münich.example"), "xn--mnich-kva.example");
   assert.equal(normalizeHostname(" docs.Example.org. "), "docs.example.org");
-  for (const bad of ["-no.example", "example..org", "*.example.org", "https://example.org", "example.org/path"]) {
+  for (const bad of ["localhost", "intranet", "-no.example", "example..org", "*.example.org", "https://example.org", "example.org/path"]) {
     assert.equal(normalizeHostname(bad), null);
   }
-  for (const url of [undefined, "chrome://settings", "file:///Users/name/document", "about:blank", "not a URL"]) {
+  for (const url of [undefined, "http://localhost:8794/", "chrome://settings", "file:///Users/name/document", "about:blank", "not a URL"]) {
     assert.equal(websiteHostname(url), null);
   }
 });
@@ -332,6 +334,77 @@ test("a replayed strict heartbeat cannot extend its lease after a wall clock cha
   await settle();
   assert.equal(model.rule, null);
   send({ blockAll: true, expiresAt: 101_000 });
+  await settle();
+  assert.equal(model.rule, null);
+});
+
+test("connected: false clears state, blocking rules, active domain, and updates toolbar title", async () => {
+  const { model, ports, alarms, send } = fixture({ consent: true });
+  send({ connected: true, tracking: true, blocking: true, domains: ["example.org"] });
+  await settle();
+  assert.ok(model.rule);
+  assert.ok(alarms.has("openaway-lease"));
+  assert.deepEqual(ports[0].sent.at(-1), { type: "activeDomain", domain: "example.com" });
+
+  send({ connected: false, tracking: false, blocking: false, blockAll: false, domains: [], expiresAt: 0 });
+  await settle();
+  assert.equal(model.rule, null);
+  assert.equal(alarms.has("openaway-lease"), false);
+  assert.deepEqual(ports[0].sent.at(-1), { type: "activeDomain", domain: null });
+  assert.equal(model.title, "OpenAway — Open OpenAway to connect");
+});
+
+test("reconnect alarm clears on connect, permissions.onRemoved invalidates in-flight lookups, and tabs.onAttached updates domain", async () => {
+  const { api, model, ports, alarms, send, advance } = fixture({ consent: true });
+  await settle();
+  ports[0].onDisconnect.emit();
+  assert.ok(alarms.has("openaway-reconnect"));
+  advance(1_000);
+  assert.equal(alarms.has("openaway-reconnect"), false);
+
+  let finishLookup;
+  api.tabs.query = () => new Promise(resolve => { finishLookup = resolve; });
+  send({ tracking: true });
+  await settle();
+  model.consent = false;
+  api.permissions.onRemoved.emit();
+  finishLookup([{ incognito: false, url: "https://stale.example/" }]);
+  await settle();
+  assert.equal(ports[1].sent.some(m => m.domain === "stale.example"), false);
+
+  model.consent = true;
+  api.tabs.query = async () => [{ incognito: false, url: "https://attached.example/page" }];
+  api.permissions.onAdded.emit();
+  await settle();
+  assert.equal(ports[1].sent.at(-1).domain, "attached.example");
+
+  api.windows.onFocusChanged.emit(99);
+  model.window = { id: 17, focused: true, incognito: false, type: "normal", state: "normal" };
+  api.tabs.query = async () => [{ incognito: false, url: "https://reattached.example/path" }];
+  api.tabs.onAttached.emit();
+  await settle();
+  assert.equal(ports[1].sent.at(-1).domain, "reattached.example");
+});
+
+test("windows.get returning unfocused falls back to getLastFocused, tabs.onRemoved clears domain, and strict lease expires after abrupt host death", async () => {
+  const { api, model, ports, send, advance } = fixture({ consent: true });
+  api.windows.get = async id => ({ id, focused: false, type: "normal", incognito: false, state: "normal" });
+  api.windows.onFocusChanged.emit(42);
+  send({ tracking: true, blockAll: true });
+  await settle();
+  assert.equal(ports[0].sent.at(-1).domain, "example.com");
+  assert.equal(model.rule.condition.regexFilter, "^https?://");
+
+  api.tabs.onUpdated.emit(1, { url: "https://ignored.example" }, undefined);
+  await settle();
+  assert.equal(ports[0].sent.at(-1).domain, "example.com");
+
+  api.tabs.query = async () => [];
+  api.tabs.onRemoved.emit();
+  await settle();
+  assert.equal(ports[0].sent.at(-1).domain, null);
+
+  advance(6_000);
   await settle();
   assert.equal(model.rule, null);
 });

@@ -35,6 +35,25 @@ public struct BreakRecord: Codable, Identifiable, Equatable, Sendable {
         self.source = source
         self.title = title
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, date, durationSeconds, kind, completed, source, title
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        let id = (try? values.decodeIfPresent(UUID.self, forKey: .id)) ?? UUID()
+        let date = try values.decode(Date.self, forKey: .date)
+        let durationSeconds = (try? values.decodeIfPresent(Int.self, forKey: .durationSeconds)) ?? 0
+        let kind =
+            (try? values.decodeIfPresent(String.self, forKey: .kind)).flatMap(BreakKind.init(rawValue:)) ?? .short
+        let completed = (try? values.decodeIfPresent(Bool.self, forKey: .completed)) ?? false
+        let source = (try? values.decodeIfPresent(String.self, forKey: .source)).flatMap(BreakSource.init(rawValue:))
+        let title = try? values.decodeIfPresent(String.self, forKey: .title)
+        self.init(
+            id: id, date: date, durationSeconds: durationSeconds, kind: kind, completed: completed, source: source,
+            title: title)
+    }
 }
 
 public enum EngineEvent: Equatable, Sendable {
@@ -63,6 +82,7 @@ public struct BreakEngine: Sendable {
     private var deadline: Date
     private var observedTime: Date
     private var timerDuration: TimeInterval
+    private var focusSnoozeSeconds: TimeInterval = 0
     private var shortBreaksSinceLong = 0
     private var suspendedPhase: SessionPhase?
     private var suspendedRemaining: TimeInterval?
@@ -175,7 +195,7 @@ public struct BreakEngine: Sendable {
         } else if effectivePhase != .resting, plannedBreak == nil, snoozedDurationSeconds == nil {
             currentBreakKind = nextBreakKind
             if oldSettings.breakIntervalMinutes != normalized.breakIntervalMinutes {
-                newDuration = TimeInterval(normalized.breakIntervalMinutes * 60)
+                newDuration = TimeInterval(normalized.breakIntervalMinutes * 60) + focusSnoozeSeconds
             }
         }
         if let newDuration {
@@ -265,6 +285,7 @@ public struct BreakEngine: Sendable {
             let record = makeRecord(now: now, completed: false)
             // Keep the original kind, title, source and full duration for the retry.
             snoozedDurationSeconds = Int(timerDuration)
+            focusSnoozeSeconds = 0
             clearPause()
             phase = .focusing
             timerDuration = delay
@@ -275,6 +296,7 @@ public struct BreakEngine: Sendable {
             // The menu can show a calendar occurrence before its warning begins.
             plannedBreak = upcomingPlan
             currentBreakKind = .short
+            focusSnoozeSeconds = 0
             timerDuration = max(0, upcomingPlan.date.timeIntervalSince(now))
             if phase == .paused { suspendedRemaining = timerDuration } else { deadline = upcomingPlan.date }
         }
@@ -282,6 +304,9 @@ public struct BreakEngine: Sendable {
         // schedule. Retain elapsed focus time in the progress denominator.
         let extendedRemaining = remainingInterval + delay
         timerDuration += delay
+        if plannedBreak == nil && snoozedDurationSeconds == nil {
+            focusSnoozeSeconds += delay
+        }
         if phase == .paused {
             suspendedRemaining = extendedRemaining
             suspendedPhase = .focusing
@@ -349,6 +374,7 @@ public struct BreakEngine: Sendable {
         currentBreakMessage = message.map { String($0.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160)) }
         plannedBreak = planned
         snoozedDurationSeconds = nil
+        focusSnoozeSeconds = 0
         observedTime = now
         timerDuration =
             duration
@@ -367,6 +393,7 @@ public struct BreakEngine: Sendable {
         currentBreakMessage = nil
         plannedBreak = nil
         snoozedDurationSeconds = nil
+        focusSnoozeSeconds = 0
         observedTime = now
         timerDuration = TimeInterval(settings.breakIntervalMinutes * 60)
         deadline = now.addingTimeInterval(timerDuration)
@@ -399,7 +426,7 @@ public struct BreakEngine: Sendable {
     private func makeRecord(now: Date, completed: Bool) -> BreakRecord {
         BreakRecord(
             date: now,
-            durationSeconds: Int(completed ? timerDuration : floor(timerDuration - remainingInterval)),
+            durationSeconds: Int(completed ? timerDuration : floor(max(0, timerDuration - remainingInterval) + 1e-6)),
             kind: currentBreakKind,
             completed: completed,
             source: currentBreakSource,

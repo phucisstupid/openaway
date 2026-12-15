@@ -1,5 +1,54 @@
 import Foundation
 
+private struct LossyBox<Element: Decodable>: Decodable {
+    let value: Element?
+    init(from decoder: Decoder) {
+        value = try? Element(from: decoder)
+    }
+}
+
+public struct LossyArray<Element: Decodable>: Decodable {
+    public let elements: [Element]
+
+    public init(from decoder: Decoder) throws {
+        var container = try decoder.unkeyedContainer()
+        var decoded: [Element] = []
+        while !container.isAtEnd {
+            if let item = try? container.decode(LossyBox<Element>.self), let value = item.value {
+                decoded.append(value)
+            }
+        }
+        elements = decoded
+    }
+}
+
+public struct LossyDictionary<Value: Decodable>: Decodable {
+    public let values: [String: Value]
+
+    public init(from decoder: Decoder) throws {
+        let raw = try [String: LossyBox<Value>](from: decoder)
+        values = raw.compactMapValues(\.value)
+    }
+}
+
+public struct LossyPairDictionary<Key: Hashable & Decodable, Value: Decodable>: Decodable {
+    public let values: [Key: Value]
+
+    public init(from decoder: Decoder) throws {
+        var container = try decoder.unkeyedContainer()
+        var decoded: [Key: Value] = [:]
+        while !container.isAtEnd {
+            let keyBox = try? container.decode(LossyBox<Key>.self)
+            guard !container.isAtEnd else { break }
+            let valueBox = try? container.decode(LossyBox<Value>.self)
+            if let key = keyBox?.value, let value = valueBox?.value {
+                decoded[key] = value
+            }
+        }
+        values = decoded
+    }
+}
+
 /// All user preferences. Decoding older preferences preserves defaults for new keys.
 public struct AppSettings: Codable, Equatable, Sendable {
     private static let defaultBreakMessage = "Look into the distance"
@@ -127,63 +176,71 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.init()
         let values = try decoder.container(keyedBy: CodingKeys.self)
         breakIntervalMinutes =
-            try values.decodeIfPresent(Int.self, forKey: .breakIntervalMinutes) ?? breakIntervalMinutes
+            (try? values.decodeIfPresent(Int.self, forKey: .breakIntervalMinutes)) ?? breakIntervalMinutes
         breakDurationSeconds =
-            try values.decodeIfPresent(Int.self, forKey: .breakDurationSeconds) ?? breakDurationSeconds
+            (try? values.decodeIfPresent(Int.self, forKey: .breakDurationSeconds)) ?? breakDurationSeconds
         // Settings saved before this key existed used the original enabled default.
-        longBreakEnabled = try values.decodeIfPresent(Bool.self, forKey: .longBreakEnabled) ?? true
-        longBreakEvery = try values.decodeIfPresent(Int.self, forKey: .longBreakEvery) ?? longBreakEvery
+        longBreakEnabled = (try? values.decodeIfPresent(Bool.self, forKey: .longBreakEnabled)) ?? true
+        longBreakEvery = (try? values.decodeIfPresent(Int.self, forKey: .longBreakEvery)) ?? longBreakEvery
         longBreakDurationMinutes =
-            try values.decodeIfPresent(Int.self, forKey: .longBreakDurationMinutes) ?? longBreakDurationMinutes
-        workSchedule = try values.decodeIfPresent(WorkSchedule.self, forKey: .workSchedule) ?? workSchedule
-        plannedBreaks = try values.decodeIfPresent([PlannedBreak].self, forKey: .plannedBreaks) ?? plannedBreaks
-        snoozesPerBreak = try values.decodeIfPresent(Int.self, forKey: .snoozesPerBreak) ?? snoozesPerBreak
-        snoozesPerDay = try values.decodeIfPresent(Int.self, forKey: .snoozesPerDay) ?? snoozesPerDay
-        allowsAdvanceSkips = try values.decodeIfPresent(Bool.self, forKey: .allowsAdvanceSkips) ?? allowsAdvanceSkips
-        advanceSkipsPerDay = try values.decodeIfPresent(Int.self, forKey: .advanceSkipsPerDay) ?? advanceSkipsPerDay
-        idlePauseEnabled = try values.decodeIfPresent(Bool.self, forKey: .idlePauseEnabled) ?? idlePauseEnabled
-        pauseForMeetings = try values.decodeIfPresent(Bool.self, forKey: .pauseForMeetings) ?? pauseForMeetings
-        pauseForVideo = try values.decodeIfPresent(Bool.self, forKey: .pauseForVideo) ?? pauseForVideo
+            (try? values.decodeIfPresent(Int.self, forKey: .longBreakDurationMinutes)) ?? longBreakDurationMinutes
+        workSchedule = (try? values.decodeIfPresent(WorkSchedule.self, forKey: .workSchedule)) ?? workSchedule
+        plannedBreaks =
+            (try? values.decodeIfPresent(LossyArray<PlannedBreak>.self, forKey: .plannedBreaks))?.elements
+            ?? plannedBreaks
+        snoozesPerBreak = (try? values.decodeIfPresent(Int.self, forKey: .snoozesPerBreak)) ?? snoozesPerBreak
+        snoozesPerDay = (try? values.decodeIfPresent(Int.self, forKey: .snoozesPerDay)) ?? snoozesPerDay
+        allowsAdvanceSkips = (try? values.decodeIfPresent(Bool.self, forKey: .allowsAdvanceSkips)) ?? allowsAdvanceSkips
+        advanceSkipsPerDay = (try? values.decodeIfPresent(Int.self, forKey: .advanceSkipsPerDay)) ?? advanceSkipsPerDay
+        idlePauseEnabled = (try? values.decodeIfPresent(Bool.self, forKey: .idlePauseEnabled)) ?? idlePauseEnabled
+        pauseForMeetings = (try? values.decodeIfPresent(Bool.self, forKey: .pauseForMeetings)) ?? pauseForMeetings
+        pauseForVideo = (try? values.decodeIfPresent(Bool.self, forKey: .pauseForVideo)) ?? pauseForVideo
         adaptivePause =
-            try values.decodeIfPresent(AdaptivePausePreferences.self, forKey: .adaptivePause) ?? adaptivePause
+            (try? values.decodeIfPresent(AdaptivePausePreferences.self, forKey: .adaptivePause)) ?? adaptivePause
         idleThresholdMinutes =
-            try values.decodeIfPresent(Int.self, forKey: .idleThresholdMinutes) ?? idleThresholdMinutes
-        resetAfterIdle = try values.decodeIfPresent(Bool.self, forKey: .resetAfterIdle) ?? resetAfterIdle
-        soundEnabled = try values.decodeIfPresent(Bool.self, forKey: .soundEnabled) ?? soundEnabled
-        breakSounds = try values.decodeIfPresent(BreakSoundSettings.self, forKey: .breakSounds) ?? breakSounds
+            (try? values.decodeIfPresent(Int.self, forKey: .idleThresholdMinutes)) ?? idleThresholdMinutes
+        resetAfterIdle = (try? values.decodeIfPresent(Bool.self, forKey: .resetAfterIdle)) ?? resetAfterIdle
+        soundEnabled = (try? values.decodeIfPresent(Bool.self, forKey: .soundEnabled)) ?? soundEnabled
+        breakSounds = (try? values.decodeIfPresent(BreakSoundSettings.self, forKey: .breakSounds)) ?? breakSounds
         breakPresentation =
-            try values.decodeIfPresent(BreakPresentationSettings.self, forKey: .breakPresentation) ?? breakPresentation
+            (try? values.decodeIfPresent(BreakPresentationSettings.self, forKey: .breakPresentation))
+            ?? breakPresentation
         blinkReminderEnabled =
-            try values.decodeIfPresent(Bool.self, forKey: .blinkReminderEnabled) ?? blinkReminderEnabled
+            (try? values.decodeIfPresent(Bool.self, forKey: .blinkReminderEnabled)) ?? blinkReminderEnabled
         blinkIntervalMinutes =
-            try values.decodeIfPresent(Int.self, forKey: .blinkIntervalMinutes) ?? blinkIntervalMinutes
+            (try? values.decodeIfPresent(Int.self, forKey: .blinkIntervalMinutes)) ?? blinkIntervalMinutes
         postureReminderEnabled =
-            try values.decodeIfPresent(Bool.self, forKey: .postureReminderEnabled) ?? postureReminderEnabled
+            (try? values.decodeIfPresent(Bool.self, forKey: .postureReminderEnabled)) ?? postureReminderEnabled
         postureIntervalMinutes =
-            try values.decodeIfPresent(Int.self, forKey: .postureIntervalMinutes) ?? postureIntervalMinutes
+            (try? values.decodeIfPresent(Int.self, forKey: .postureIntervalMinutes)) ?? postureIntervalMinutes
         wellnessPresentation =
-            try values.decodeIfPresent(WellnessPresentationSettings.self, forKey: .wellnessPresentation)
+            (try? values.decodeIfPresent(WellnessPresentationSettings.self, forKey: .wellnessPresentation))
             ?? wellnessPresentation
         customWellnessReminders =
-            try values.decodeIfPresent([CustomWellnessReminder].self, forKey: .customWellnessReminders)
+            (try? values.decodeIfPresent(LossyArray<CustomWellnessReminder>.self, forKey: .customWellnessReminders))?
+            .elements
             ?? customWellnessReminders
         showCountdownInMenuBar =
-            try values.decodeIfPresent(Bool.self, forKey: .showCountdownInMenuBar) ?? showCountdownInMenuBar
-        recordScreenTime = try values.decodeIfPresent(Bool.self, forKey: .recordScreenTime) ?? recordScreenTime
-        recordAppUsage = try values.decodeIfPresent(Bool.self, forKey: .recordAppUsage) ?? recordAppUsage
-        browser = try values.decodeIfPresent(BrowserPreferences.self, forKey: .browser) ?? BrowserPreferences()
-        globalShortcuts = try values.decodeIfPresent([String: ShortcutBinding].self, forKey: .globalShortcuts) ?? [:]
-        breakStartShortcut = try values.decodeIfPresent(String.self, forKey: .breakStartShortcut) ?? ""
-        breakEndShortcut = try values.decodeIfPresent(String.self, forKey: .breakEndShortcut) ?? ""
-        launchAtLogin = try values.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? launchAtLogin
-        appearance = try values.decodeIfPresent(String.self, forKey: .appearance) ?? appearance
-        breakTheme = try values.decodeIfPresent(String.self, forKey: .breakTheme) ?? breakTheme
-        breakImagePath = try values.decodeIfPresent(String.self, forKey: .breakImagePath)
-        breakImageName = try values.decodeIfPresent(String.self, forKey: .breakImageName)
+            (try? values.decodeIfPresent(Bool.self, forKey: .showCountdownInMenuBar)) ?? showCountdownInMenuBar
+        recordScreenTime = (try? values.decodeIfPresent(Bool.self, forKey: .recordScreenTime)) ?? recordScreenTime
+        recordAppUsage = (try? values.decodeIfPresent(Bool.self, forKey: .recordAppUsage)) ?? recordAppUsage
+        browser = (try? values.decodeIfPresent(BrowserPreferences.self, forKey: .browser)) ?? BrowserPreferences()
+        globalShortcuts =
+            (try? values.decodeIfPresent(LossyDictionary<ShortcutBinding>.self, forKey: .globalShortcuts))?.values
+            ?? [:]
+        breakStartShortcut = (try? values.decodeIfPresent(String.self, forKey: .breakStartShortcut)) ?? ""
+        breakEndShortcut = (try? values.decodeIfPresent(String.self, forKey: .breakEndShortcut)) ?? ""
+        launchAtLogin = (try? values.decodeIfPresent(Bool.self, forKey: .launchAtLogin)) ?? launchAtLogin
+        appearance = (try? values.decodeIfPresent(String.self, forKey: .appearance)) ?? appearance
+        breakTheme = (try? values.decodeIfPresent(String.self, forKey: .breakTheme)) ?? breakTheme
+        breakImagePath = try? values.decodeIfPresent(String.self, forKey: .breakImagePath)
+        breakImageName = try? values.decodeIfPresent(String.self, forKey: .breakImageName)
         breakImageBlurRadius =
-            try values.decodeIfPresent(Double.self, forKey: .breakImageBlurRadius) ?? breakImageBlurRadius
-        breakMessage = try values.decodeIfPresent(String.self, forKey: .breakMessage) ?? breakMessage
-        excludedBundleIDs = try values.decodeIfPresent([String].self, forKey: .excludedBundleIDs) ?? excludedBundleIDs
+            (try? values.decodeIfPresent(Double.self, forKey: .breakImageBlurRadius)) ?? breakImageBlurRadius
+        breakMessage = (try? values.decodeIfPresent(String.self, forKey: .breakMessage)) ?? breakMessage
+        excludedBundleIDs =
+            (try? values.decodeIfPresent(LossyArray<String>.self, forKey: .excludedBundleIDs))?.elements
+            ?? excludedBundleIDs
         normalize()
         if breakMessage == Self.defaultBreakMessage || breakMessage == "Look up. Breathe out.",
             let legacy = try? values.nestedContainer(

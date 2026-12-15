@@ -12,9 +12,9 @@ final class ActivityMonitor {
     private var videoUntil = Date.distantPast
     private var meetingReason = "Microphone in use"
     private var lastVideoForeground: String?
-    private var gameProcess: pid_t?
+    private var gameApp: (pid: pid_t, bundleID: String)?
     private var isGame = false
-    private var fullscreenProcess: pid_t?
+    private var fullscreenApp: (pid: pid_t, bundleID: String)?
     private var nextFullscreenPoll = Date.distantPast
     private var isFullscreen = false
     private let calendar = CalendarPauseMonitor()
@@ -54,12 +54,21 @@ final class ActivityMonitor {
 
         if focusIsPaused { return "Paused for your Focus" }
         if let foreground, let id = foreground.bundleIdentifier {
+            if fullscreenApp?.pid != foreground.processIdentifier || fullscreenApp?.bundleID != id {
+                fullscreenApp = nil
+                nextFullscreenPoll = .distantPast
+            }
             if settings.excludedBundleIDs.contains(id),
-                !preferences.fullscreenOnlyBundleIDs.contains(id) || occupiesDisplay(foreground, now: now)
+                !preferences.fullscreenOnlyBundleIDs.contains(id) || occupiesDisplay(foreground, bundleID: id, now: now)
             {
                 return "Paused for \(foreground.localizedName ?? "an excluded app")"
             }
-            if preferences.pauseForGames && isGameApplication(foreground) { return "Paused while playing a game" }
+            if preferences.pauseForGames && isGameApplication(foreground, bundleID: id) {
+                return "Paused while playing a game"
+            }
+        } else {
+            fullscreenApp = nil
+            nextFullscreenPoll = .distantPast
         }
         if calendarBusy { return "Paused for a calendar event" }
         return mediaPauseReason(settings: settings, foreground: foreground?.bundleIdentifier ?? "", now: now)
@@ -78,6 +87,9 @@ final class ActivityMonitor {
             videoUntil = .distantPast
             nextPoll = .distantPast
         }
+        if nextPoll.timeIntervalSince(now) > 2 { nextPoll = .distantPast }
+        if meetingUntil.timeIntervalSince(now) > 5 { meetingUntil = .distantPast }
+        if videoUntil.timeIntervalSince(now) > 5 { videoUntil = .distantPast }
         if now >= nextPoll {
             nextPoll = now.addingTimeInterval(2)
             var microphone = false
@@ -128,9 +140,10 @@ final class ActivityMonitor {
         return nil
     }
 
-    private func isGameApplication(_ application: NSRunningApplication) -> Bool {
-        if gameProcess != application.processIdentifier {
-            gameProcess = application.processIdentifier
+    private func isGameApplication(_ application: NSRunningApplication, bundleID: String) -> Bool {
+        let pid = application.processIdentifier
+        if gameApp?.pid != pid || gameApp?.bundleID != bundleID {
+            gameApp = (pid, bundleID)
             let category =
                 application.bundleURL.flatMap(Bundle.init(url:))?
                 .object(forInfoDictionaryKey: "LSApplicationCategoryType") as? String ?? ""
@@ -141,10 +154,14 @@ final class ActivityMonitor {
         return isGame
     }
 
-    private func occupiesDisplay(_ application: NSRunningApplication, now: Date) -> Bool {
+    private func occupiesDisplay(_ application: NSRunningApplication, bundleID: String, now: Date) -> Bool {
         let pid = application.processIdentifier
-        if fullscreenProcess == pid && now < nextFullscreenPoll { return isFullscreen }
-        fullscreenProcess = pid
+        if fullscreenApp?.pid == pid && fullscreenApp?.bundleID == bundleID,
+            now < nextFullscreenPoll, nextFullscreenPoll.timeIntervalSince(now) <= 1
+        {
+            return isFullscreen
+        }
+        fullscreenApp = (pid, bundleID)
         nextFullscreenPoll = now.addingTimeInterval(1)
         let displayBounds = NSScreen.screens.compactMap { screen -> CGRect? in
             guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
@@ -181,7 +198,15 @@ final class ActivityMonitor {
         let microphonePermission = AVCaptureDevice.authorizationStatus(for: .audio)
         let monitor = ActivityMonitor()
         var settings = AppSettings()
-        _ = monitor.pauseReason(settings: settings)
+        let now = Date()
+        monitor.nextPoll = now.addingTimeInterval(60)
+        monitor.meetingUntil = now.addingTimeInterval(60)
+        monitor.videoUntil = now.addingTimeInterval(60)
+        _ = monitor.pauseReason(settings: settings, now: now)
+        guard monitor.nextPoll <= now.addingTimeInterval(2.5),
+            monitor.meetingUntil <= now.addingTimeInterval(5.5),
+            monitor.videoUntil <= now.addingTimeInterval(5.5)
+        else { return false }
         settings.pauseForMeetings = false
         settings.pauseForVideo = false
         return monitor.pauseReason(settings: settings) == nil

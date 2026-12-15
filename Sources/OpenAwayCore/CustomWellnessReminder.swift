@@ -35,14 +35,14 @@ public struct CustomWellnessReminder: Codable, Equatable, Identifiable, Sendable
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        self.init(id: try values.decode(UUID.self, forKey: .id))
-        message = try values.decodeIfPresent(String.self, forKey: .message) ?? message
-        icon = try values.decodeIfPresent(String.self, forKey: .icon) ?? icon
-        intervalMinutes = try values.decodeIfPresent(Int.self, forKey: .intervalMinutes) ?? intervalMinutes
-        isEnabled = try values.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? isEnabled
-        showsOnScreen = try values.decodeIfPresent(Bool.self, forKey: .showsOnScreen) ?? showsOnScreen
-        appearance = try values.decodeIfPresent(WellnessReminderAppearance.self, forKey: .appearance) ?? appearance
-        if let rawTone = try values.decodeIfPresent(String.self, forKey: .tone) {
+        self.init(id: (try? values.decodeIfPresent(UUID.self, forKey: .id)) ?? UUID())
+        message = (try? values.decodeIfPresent(String.self, forKey: .message)) ?? message
+        icon = (try? values.decodeIfPresent(String.self, forKey: .icon)) ?? icon
+        intervalMinutes = (try? values.decodeIfPresent(Int.self, forKey: .intervalMinutes)) ?? intervalMinutes
+        isEnabled = (try? values.decodeIfPresent(Bool.self, forKey: .isEnabled)) ?? isEnabled
+        showsOnScreen = (try? values.decodeIfPresent(Bool.self, forKey: .showsOnScreen)) ?? showsOnScreen
+        appearance = (try? values.decodeIfPresent(WellnessReminderAppearance.self, forKey: .appearance)) ?? appearance
+        if let rawTone = try? values.decodeIfPresent(String.self, forKey: .tone) {
             tone = Tone(rawValue: rawTone) ?? tone
         }
         normalize()

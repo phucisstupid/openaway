@@ -8,6 +8,7 @@ struct ExperienceView: View {
     @ViewState private var messageDraft = ""
     @ViewState private var longMessageDraft = ""
     @ViewState private var focusedMessage: BreakKind?
+    @ViewState private var lastResetCount = 0
     @FocusState private var messageFocus: BreakKind?
 
     var body: some View {
@@ -22,10 +23,10 @@ struct ExperienceView: View {
             Toggle("Show time of day", isOn: $model.settings.breakPresentation.showsClock)
             Toggle("Show message", isOn: $model.settings.breakPresentation.showsTitle)
             Group {
-                TextField("Eye break", text: $messageDraft)
+                TextField("Eye break", text: $messageDraft, prompt: Text("Look into the distance"))
                     .textFieldStyle(.roundedBorder).focused($messageFocus, equals: .short)
                     .onSubmit { saveMessage(.short) }
-                TextField("Long break", text: $longMessageDraft)
+                TextField("Long break", text: $longMessageDraft, prompt: Text("Stand up and stretch"))
                     .textFieldStyle(.roundedBorder).focused($messageFocus, equals: .long)
                     .onSubmit { saveMessage(.long) }
             }
@@ -42,19 +43,27 @@ struct ExperienceView: View {
             pictureControls
         }
         .onAppear {
+            lastResetCount = model.settingsResetCount
             messageDraft = model.settings.breakMessage
             longMessageDraft = model.settings.breakPresentation.longBreakMessage
         }
         .onDisappear {
-            if let focusedMessage { saveMessage(focusedMessage) }
+            if let focusedMessage, model.settingsResetCount == lastResetCount { saveMessage(focusedMessage) }
         }
         .onChange(of: messageFocus) { current in
-            if let focusedMessage { saveMessage(focusedMessage) }
+            if let focusedMessage, model.settingsResetCount == lastResetCount { saveMessage(focusedMessage) }
             focusedMessage = current
             if let current { previewKind = current }
         }
         .onChange(of: model.settings.breakMessage) { value in messageDraft = value }
         .onChange(of: model.settings.breakPresentation.longBreakMessage) { value in longMessageDraft = value }
+        .onChange(of: model.settingsResetCount) { count in
+            lastResetCount = count
+            focusedMessage = nil
+            messageFocus = nil
+            messageDraft = model.settings.breakMessage
+            longMessageDraft = model.settings.breakPresentation.longBreakMessage
+        }
     }
 
     private var preview: some View {
@@ -108,15 +117,31 @@ struct ExperienceView: View {
         #endif
     }
 
+    private var displayChoices: [(id: String, name: String)] {
+        let valid = screens.compactMap { screen in
+            screen.preferenceID.map { (id: $0, name: screen.localizedName) }
+        }
+        var counts: [String: Int] = [:]
+        for entry in valid { counts[entry.name, default: 0] += 1 }
+        var seen: [String: Int] = [:]
+        return valid.map { entry in
+            guard (counts[entry.name] ?? 0) > 1 else { return entry }
+            let index = (seen[entry.name] ?? 0) + 1
+            seen[entry.name] = index
+            return (id: entry.id, name: "\(entry.name) (\(index))")
+        }
+    }
+
     private var displayPicker: some View {
-        Picker("Display", selection: $model.settings.breakPresentation.display) {
+        let choices = displayChoices
+        return Picker("Display", selection: $model.settings.breakPresentation.display) {
             Text("All displays").tag("all")
             Text("Active display").tag("active")
-            ForEach(screens, id: \.preferenceID) { screen in
-                if let id = screen.preferenceID { Text(screen.localizedName).tag(id) }
+            ForEach(choices, id: \.id) { choice in
+                Text(choice.name).tag(choice.id)
             }
             let selected = model.settings.breakPresentation.display
-            if selected != "all" && selected != "active" && !screens.contains(where: { $0.preferenceID == selected }) {
+            if selected != "all" && selected != "active" && !choices.contains(where: { $0.id == selected }) {
                 Text("Disconnected display").tag(selected)
             }
         }
@@ -169,12 +194,14 @@ struct ExperienceView: View {
             LabeledContent("Image blur") {
                 HStack {
                     Text("None").font(.caption).foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
                     Slider(value: $model.settings.breakImageBlurRadius, in: 0...80)
                         .accessibilityLabel("Image blur")
                         .accessibilityValue(
                             "\(model.settings.breakImageBlurRadius.formatted(.number.precision(.fractionLength(0)))) points"
                         )
                     Text("Strong").font(.caption).foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
                 }
                 .frame(maxWidth: 220)
             }

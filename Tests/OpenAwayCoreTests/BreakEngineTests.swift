@@ -772,4 +772,109 @@ final class BreakEngineTests: XCTestCase {
         XCTAssertEqual(engine.remainingSeconds, 60)
         XCTAssertEqual(engine.progress, 0)
     }
+
+    func testEditingIntervalPreservesActiveFocusSnoozeExtension() {
+        var engine = makeEngine()
+        _ = engine.tick(now: time(20))
+        XCTAssertEqual(engine.remainingSeconds, 40)
+        _ = engine.snooze(minutes: 1, now: time(20))
+        XCTAssertEqual(engine.remainingSeconds, 100)
+        var settings = engine.settings
+        settings.breakIntervalMinutes = 2
+        engine.updateSettings(settings, now: time(20))
+        XCTAssertEqual(engine.remainingSeconds, 160)
+        settings.breakIntervalMinutes = 1
+        engine.updateSettings(settings, now: time(20))
+        XCTAssertEqual(engine.remainingSeconds, 100)
+    }
+
+    func testPartialBreakDurationHandlesFractionalTimestampPrecision() throws {
+        let fractionalOrigin = Date(timeIntervalSince1970: 1_765_800_000.3)
+        var engine = BreakEngine(settings: makeEngine().settings, now: fractionalOrigin)
+        _ = engine.startBreak(now: fractionalOrigin)
+        let skipped = try finishedRecord(engine.skipBreak(now: fractionalOrigin.addingTimeInterval(5.0)))
+        XCTAssertEqual(skipped.durationSeconds, 5)
+    }
+
+    func testBreakRecordDecodesPartialAndOutOfRangeLegacyData() throws {
+        let data = Data(#"{"date":0,"durationSeconds":-12,"kind":"unexpected","source":"unknown"}"#.utf8)
+        let record = try JSONDecoder().decode(BreakRecord.self, from: data)
+        XCTAssertEqual(record.date, Date(timeIntervalSinceReferenceDate: 0))
+        XCTAssertEqual(record.durationSeconds, 0)
+        XCTAssertEqual(record.kind, .short)
+        XCTAssertFalse(record.completed)
+        XCTAssertNil(record.source)
+        XCTAssertNil(record.title)
+    }
+
+    func testMultiDayTimedPausePreservesRemainingTimeAcrossRollovers() throws {
+        var engine = makeEngine()
+        _ = engine.tick(now: time(15))
+        XCTAssertEqual(engine.remainingSeconds, 45)
+
+        let threeDays: TimeInterval = 3 * 86_400
+        let resumeDeadline = time(15 + threeDays)
+        _ = engine.pause(now: time(15), reason: "Away", until: resumeDeadline)
+        XCTAssertEqual(engine.phase, .paused)
+        XCTAssertEqual(engine.tick(now: time(15 + 86_400)), [])
+        XCTAssertEqual(engine.tick(now: time(15 + 2 * 86_400)), [])
+        XCTAssertEqual(engine.tick(now: resumeDeadline.addingTimeInterval(-1)), [])
+        XCTAssertEqual(engine.phase, .paused)
+        XCTAssertEqual(engine.remainingSeconds, 45)
+
+        // Callback arrives 10 seconds late after a 3-day timed pause: resumes at promised deadline.
+        XCTAssertEqual(engine.tick(now: resumeDeadline.addingTimeInterval(10), allowAutomaticBreak: false), [])
+        XCTAssertEqual(engine.phase, .focusing)
+        XCTAssertEqual(engine.remainingSeconds, 35)
+
+        // Multi-day timed pause during active rest preserves active rest time too.
+        _ = engine.startBreak(now: resumeDeadline.addingTimeInterval(10))
+        _ = engine.tick(now: resumeDeadline.addingTimeInterval(15))
+        XCTAssertEqual(engine.remainingSeconds, 15)
+        let restResume = resumeDeadline.addingTimeInterval(15 + threeDays)
+        _ = engine.pause(now: resumeDeadline.addingTimeInterval(15), reason: "Multi-day", until: restResume)
+        XCTAssertEqual(engine.tick(now: restResume.addingTimeInterval(-5)), [])
+        XCTAssertEqual(engine.phase, .paused)
+        let finished = try finishedRecord(engine.tick(now: restResume.addingTimeInterval(15)))
+        XCTAssertTrue(finished.completed)
+        XCTAssertEqual(finished.durationSeconds, 20)
+    }
+
+    func testStrictLockoutResistsSleepLockRecordingAndSettingsRacesUntilDeadline() throws {
+        var engine = makeEngine()
+        var settings = engine.settings
+        settings.breakPresentation.strictLockoutEnabled = true
+        engine.updateSettings(settings, now: origin)
+
+        // Strict preference enabled while paused does not lock out pause/resume before break starts.
+        _ = engine.pause(now: time(10), reason: "Screen locked")
+        XCTAssertFalse(engine.isStrictBreak)
+        XCTAssertEqual(engine.resume(now: time(20)), [])
+        XCTAssertEqual(engine.phase, .focusing)
+
+        XCTAssertEqual(engine.startBreak(now: time(20)), [.breakStarted(.short)])
+        XCTAssertTrue(engine.isStrictBreak)
+        XCTAssertEqual(engine.countdownDeadline, time(40))
+
+        // Sleep, screen lock, and recording interrupts cannot pause or alter a running strict break.
+        XCTAssertEqual(engine.pause(now: time(25), reason: "System sleep"), [])
+        XCTAssertEqual(engine.pause(now: time(26), reason: "Screen locked"), [])
+        XCTAssertEqual(engine.pause(now: time(27), reason: "Recording or sharing screen"), [])
+        settings.breakPresentation.strictLockoutEnabled = false
+        settings.breakDurationSeconds = 5
+        engine.updateSettings(settings, now: time(28))
+        XCTAssertEqual(engine.tick(now: time(30)), [])
+        XCTAssertEqual(engine.remainingSeconds, 10)
+        XCTAssertTrue(engine.isStrictBreak)
+        XCTAssertNil(engine.pauseReason)
+
+        // After prolonged sleep past deadline, first tick completes strict break, after which pause works again.
+        let finished = try finishedRecord(engine.tick(now: time(300), allowAutomaticBreak: false))
+        XCTAssertTrue(finished.completed)
+        XCTAssertEqual(finished.durationSeconds, 20)
+        XCTAssertFalse(engine.isStrictBreak)
+        XCTAssertEqual(engine.pause(now: time(300), reason: "Recording or sharing screen"), [])
+        XCTAssertEqual(engine.phase, .paused)
+        XCTAssertEqual(engine.pauseReason, "Recording or sharing screen")
+    }
 }

@@ -12,6 +12,13 @@ extension ViewSpacing {
     }
 }
 
+enum WellnessSymbols {
+    static var posture: String {
+        if #available(macOS 14, *) { return "figure.seated.side" }
+        return "figure.stand"
+    }
+}
+
 struct ReminderSurface: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     let cornerRadius: CGFloat
@@ -19,7 +26,9 @@ struct ReminderSurface: ViewModifier {
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         if reduceTransparency {
-            content.background(Color(nsColor: .windowBackgroundColor), in: shape)
+            content
+                .background(Color(nsColor: .windowBackgroundColor), in: shape)
+                .overlay(shape.strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1))
         } else {
             #if compiler(>=6.2)
                 if #available(macOS 26.0, *) {
@@ -73,6 +82,7 @@ struct NumberPreference: View {
     var unit: String = "min"
     var step: Int = 1
     var unlimitedAtZero = false
+    @FocusState private var isFocused: Bool
 
     var body: some View {
         let controlLabel = unit.isEmpty ? title : "\(title), \(unit)"
@@ -84,8 +94,13 @@ struct NumberPreference: View {
                     .labelsHidden()
                     .multilineTextAlignment(.trailing)
                     .monospacedDigit()
-                    .frame(minWidth: 48, maxWidth: unlimitedAtZero ? nil : 48)
-                    .onSubmit { value = min(range.upperBound, max(range.lowerBound, value)) }
+                    .frame(minWidth: unlimitedAtZero ? 74 : 48, maxWidth: unlimitedAtZero ? nil : 48)
+                    .focused($isFocused)
+                    .onSubmit(clamp)
+                    .onChange(of: isFocused) { focused in
+                        if !focused { clamp() }
+                    }
+                    .onChange(of: value) { _ in clamp() }
                 if !unit.isEmpty {
                     Text(unit).font(.callout).foregroundStyle(.secondary)
                         .fixedSize()
@@ -107,6 +122,11 @@ struct NumberPreference: View {
             .fixedSize(horizontal: false, vertical: true)
         }
         .accessibilityElement(children: .contain)
+    }
+
+    private func clamp() {
+        let clamped = min(range.upperBound, max(range.lowerBound, value))
+        if clamped != value { value = clamped }
     }
 
     private static let formatter = makeFormatter()
@@ -156,6 +176,7 @@ struct DesktopBlurView: NSViewRepresentable {
         view.material = .fullScreenUI
         view.blendingMode = .behindWindow
         view.state = .active
+        view.appearance = NSAppearance(named: .darkAqua)
         return view
     }
 

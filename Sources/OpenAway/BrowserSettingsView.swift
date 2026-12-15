@@ -7,12 +7,15 @@ struct BrowserSettingsView: View {
     @ViewState private var browser: SupportedBrowser = .chrome
     @ViewState private var showingDomains = false
     @ViewState private var registrationError: String?
-    @ViewState private var registered = false
+    @ViewState private var registrationStatus: BrowserRegistrationStatus = .notConnected
 
     var body: some View {
         connection
             .onAppear { loadConnection() }
             .onChange(of: browser) { _ in loadConnection() }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                registrationStatus = BrowserConnection.registrationStatus(browser)
+            }
         websites
             .sheet(isPresented: $showingDomains) {
                 BlockedWebsitesEditor(domains: $model.settings.browser.blockedDomains)
@@ -25,22 +28,36 @@ struct BrowserSettingsView: View {
                 ForEach(SupportedBrowser.allCases) { Text($0.name).tag($0) }
             }
             LabeledContent("Extension") {
-                if registered {
+                switch registrationStatus {
+                case .connected:
                     HStack {
                         Button("Show in Finder") { showExtension() }
                         Button("Disconnect", role: .destructive) { disconnect() }
                     }
-                } else {
+                case .needsReconnect:
+                    HStack {
+                        Button("Reconnect…") { connect() }
+                            .accessibilityHint("Updates the \(browser.name) bridge registration for this app location.")
+                        Button("Disconnect", role: .destructive) { disconnect() }
+                    }
+                case .notConnected:
                     Button("Connect…") { connect() }
+                        .accessibilityHint("Registers OpenAway with \(browser.name) and reveals the extension folder.")
                 }
             }
+            if registrationStatus == .needsReconnect {
+                Text("OpenAway moved or its browser bridge is outdated. Reconnect to update \(browser.name).")
+                    .font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if let registrationError {
-                Text(registrationError).font(.caption).foregroundStyle(.secondary)
+                Text(registrationError).font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         } header: {
             Text("Browser connection")
         } footer: {
-            if registered {
+            if registrationStatus == .connected {
                 Text(
                     browser == .firefox
                         ? "In Firefox’s about:debugging page, load manifest.json as a temporary add-on."
@@ -56,12 +73,18 @@ struct BrowserSettingsView: View {
                 .disabled(!model.settings.recordScreenTime)
             Toggle("Block selected websites during breaks", isOn: $model.settings.browser.blocksDomains)
             LabeledContent("Blocked websites") {
+                let count = model.settings.browser.blockedDomains.count
                 HStack {
-                    Text("\(model.settings.browser.blockedDomains.count)").monospacedDigit()
+                    Text("\(count)")
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .accessibilityHidden(true)
                     Button("Edit…") { showingDomains = true }
                         .accessibilityLabel("Edit blocked websites")
+                        .accessibilityValue(count == 1 ? "1 domain" : "\(count) domains")
                 }
             }
+            .accessibilityElement(children: .contain)
             .disabled(!model.settings.browser.blocksDomains)
         } header: {
             Text("Websites")
@@ -85,7 +108,7 @@ struct BrowserSettingsView: View {
     }
 
     private func loadConnection() {
-        registered = BrowserConnection.isRegistered(browser)
+        registrationStatus = BrowserConnection.registrationStatus(browser)
         registrationError = nil
     }
 
@@ -108,7 +131,7 @@ struct BrowserSettingsView: View {
             loadConnection()
             NSWorkspace.shared.activateFileViewerSelecting([folder])
         } catch {
-            registered = BrowserConnection.isRegistered(browser)
+            registrationStatus = BrowserConnection.registrationStatus(browser)
             registrationError = error.localizedDescription
         }
     }
@@ -118,7 +141,7 @@ struct BrowserSettingsView: View {
             try BrowserConnection.unregister(browser)
             loadConnection()
         } catch {
-            registered = BrowserConnection.isRegistered(browser)
+            registrationStatus = BrowserConnection.registrationStatus(browser)
             registrationError = error.localizedDescription
         }
     }
@@ -133,13 +156,25 @@ private struct BlockedWebsitesEditor: View {
     var body: some View {
         VStack(alignment: .leading) {
             Text("Websites to block").font(.headline)
+                .accessibilityAddTraits(.isHeader)
             Text("Enter one domain per line, such as example.com. Subdomains are included.")
                 .font(.caption).foregroundStyle(.secondary)
             TextEditor(text: $draft)
                 .font(.system(.body, design: .monospaced))
+                .scrollContentBackground(.hidden)
+                .autocorrectionDisabled()
                 .accessibilityLabel("Blocked website domains")
+                .accessibilityHint("Enter one domain per line.")
+                .padding(4)
+                .background(
+                    Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(.separator))
                 .frame(minHeight: 180)
-            if let error { Text(error).foregroundStyle(.orange).font(.caption) }
+            if let error {
+                Text(error).foregroundStyle(.orange).font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)

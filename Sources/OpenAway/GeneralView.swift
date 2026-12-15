@@ -15,6 +15,7 @@ struct GeneralView: View {
                     LabeledContent("Eye break schedule") {
                         HStack {
                             Text(schedule)
+                                .multilineTextAlignment(.trailing)
                             Image(systemName: "chevron.forward")
                                 .font(.caption.weight(.semibold))
                                 .accessibilityHidden(true)
@@ -26,6 +27,7 @@ struct GeneralView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("Eye break schedule")
                 .accessibilityValue(schedule)
+                .accessibilityHint("Opens Breaks settings")
                 .help("Open Breaks settings")
             }
             Section {
@@ -39,12 +41,18 @@ struct GeneralView: View {
             ExperienceView(model: model)
             BreakSoundSettingsView(model: model)
             Section {
-                Button("Reset to Defaults…") { showingReset = true }
+                Button("Reset to Defaults…") {
+                    model.coordinator?.endDashboardEditing()
+                    showingReset = true
+                }
             }
         }
         .alert("Reset settings to defaults?", isPresented: $showingReset) {
             Button("Cancel", role: .cancel) {}
-            Button("Reset to Defaults", role: .destructive) { model.resetSettings() }
+            Button("Reset to Defaults", role: .destructive) {
+                model.coordinator?.endDashboardEditing()
+                model.resetSettings()
+            }
         } message: {
             Text("This resets all preferences and removes imported images and sounds. Your activity history is kept.")
         }

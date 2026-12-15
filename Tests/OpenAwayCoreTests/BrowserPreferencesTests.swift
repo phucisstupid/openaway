@@ -17,6 +17,33 @@ final class BrowserPreferencesTests: XCTestCase {
         let loaded = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
         XCTAssertTrue(loaded.browser.blocksDomains)
         XCTAssertEqual(loaded.browser.blockedDomains, ["example.com", "sub.example.com"])
+        XCTAssertNil(BrowserDomain.normalize("localhost"))
+        XCTAssertNil(BrowserDomain.normalize("intranet"))
+        XCTAssertNil(BrowserDomain.normalize("münich.example"))
+        XCTAssertEqual(BrowserDomain.normalize("192.168.1.1"), "192.168.1.1")
+        XCTAssertEqual(BrowserDomain.normalize("DOCS.Example.Org."), "docs.example.org")
+        XCTAssertNil(BrowserDomain.normalize("-bad.example"))
+        XCTAssertNil(BrowserDomain.normalize("bad-.example"))
+        let maxLabel = String(repeating: "a", count: 63) + ".example"
+        let overLabel = String(repeating: "a", count: 64) + ".example"
+        XCTAssertEqual(BrowserDomain.normalize(maxLabel), maxLabel)
+        XCTAssertNil(BrowserDomain.normalize(overLabel))
+        let overLimit = (1...260).map { "site\($0).example.com" }
+        XCTAssertEqual(BrowserDomain.list(overLimit).count, 250)
+
+        let partial = try JSONDecoder().decode(
+            BrowserPreferences.self, from: Data(#"{"blockedDomains":[" EXAMPLE.org. ","invalid"]}"#.utf8))
+        XCTAssertFalse(partial.tracksDomains)
+        XCTAssertFalse(partial.blocksDomains)
+        XCTAssertEqual(partial.blockedDomains, ["example.org"])
+
+        let corrupt = Data(
+            #"{"browser":{"tracksDomains":"yes","blocksDomains":true,"blockedDomains":["EXAMPLE.org.",null,123,"sub.example.com","invalid"]}}"#
+                .utf8)
+        let recovered = try JSONDecoder().decode(AppSettings.self, from: corrupt)
+        XCTAssertFalse(recovered.browser.tracksDomains)
+        XCTAssertTrue(recovered.browser.blocksDomains)
+        XCTAssertEqual(recovered.browser.blockedDomains, ["example.org", "sub.example.com"])
     }
 
     func testWebsiteSamplesPersistOnlyHostnamesAndRespectMidnight() throws {

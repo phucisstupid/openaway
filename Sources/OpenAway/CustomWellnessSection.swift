@@ -71,6 +71,7 @@ private struct CustomWellnessEditor: View {
     var body: some View {
         VStack(alignment: .leading) {
             Text(existing ? "Edit Reminder" : "Add Reminder").font(.headline)
+                .accessibilityAddTraits(.isHeader)
                 .scenePadding(.horizontal)
             Form {
                 TextField("Message", text: $reminder.message, prompt: Text("Time for some water"))
@@ -94,6 +95,15 @@ private struct CustomWellnessEditor: View {
                 WellnessTonePicker(tone: $reminder.tone)
             }
             .formStyle(.grouped)
+            .frame(minHeight: 310)
+            if !canSave {
+                Text(
+                    reminder.message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? "Enter a reminder message." : "Turn on Show on screen or choose a sound."
+                )
+                .font(.caption).foregroundStyle(.secondary)
+                .scenePadding(.horizontal)
+            }
             HStack {
                 if existing {
                     Button("Remove", role: .destructive) {
@@ -103,6 +113,7 @@ private struct CustomWellnessEditor: View {
                 }
                 Spacer()
                 Button {
+                    NSApp?.keyWindow?.makeFirstResponder(nil)
                     model.previewReminder(.custom(reminder))
                 } label: {
                     Label("Preview", systemImage: "play.fill")
@@ -111,6 +122,7 @@ private struct CustomWellnessEditor: View {
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Button("Save") {
+                    NSApp?.keyWindow?.makeFirstResponder(nil)
                     if let index = model.settings.customWellnessReminders.firstIndex(where: { $0.id == reminder.id }) {
                         model.settings.customWellnessReminders[index] = reminder
                     } else {

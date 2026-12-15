@@ -17,6 +17,18 @@ public struct WorkHours: Codable, Equatable, Sendable {
         normalize()
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case startMinute, endMinute
+    }
+
+    public init(from decoder: Decoder) throws {
+        self.init()
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        startMinute = (try? values.decodeIfPresent(Int.self, forKey: .startMinute)) ?? startMinute
+        endMinute = (try? values.decodeIfPresent(Int.self, forKey: .endMinute)) ?? endMinute
+        normalize()
+    }
+
     mutating func normalize() {
         startMinute = min(max(startMinute, 0), 1439)
         endMinute = min(max(endMinute, 0), 1439)
@@ -31,6 +43,27 @@ public struct WorkSchedule: Codable, Equatable, Sendable {
     public var dailyHours: [ScheduleDay: WorkHours] = [:]
 
     public init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case isEnabled, usesIndividualHours, days, sharedHours, dailyHours
+    }
+
+    public init(from decoder: Decoder) throws {
+        self.init()
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        isEnabled = (try? values.decodeIfPresent(Bool.self, forKey: .isEnabled)) ?? isEnabled
+        usesIndividualHours =
+            (try? values.decodeIfPresent(Bool.self, forKey: .usesIndividualHours)) ?? usesIndividualHours
+        if let rawDays = try? values.decodeIfPresent(LossyArray<Int>.self, forKey: .days) {
+            days = Set(rawDays.elements.compactMap(ScheduleDay.init(rawValue:)))
+        }
+        sharedHours = (try? values.decodeIfPresent(WorkHours.self, forKey: .sharedHours)) ?? sharedHours
+        dailyHours =
+            (try? values.decodeIfPresent(LossyPairDictionary<ScheduleDay, WorkHours>.self, forKey: .dailyHours))?
+            .values
+            ?? dailyHours
+        normalize()
+    }
 
     public func allowsBreaks(at date: Date, calendar: Calendar) -> Bool {
         if !isEnabled { return true }
@@ -72,6 +105,24 @@ public struct PlannedBreak: Codable, Equatable, Sendable, Identifiable {
 
     public init() {}
 
+    private enum CodingKeys: String, CodingKey {
+        case id, title, startMinute, durationMinutes, days, isEnabled
+    }
+
+    public init(from decoder: Decoder) throws {
+        self.init()
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? values.decodeIfPresent(UUID.self, forKey: .id)) ?? id
+        title = (try? values.decodeIfPresent(String.self, forKey: .title)) ?? title
+        startMinute = (try? values.decodeIfPresent(Int.self, forKey: .startMinute)) ?? startMinute
+        durationMinutes = (try? values.decodeIfPresent(Int.self, forKey: .durationMinutes)) ?? durationMinutes
+        if let rawDays = try? values.decodeIfPresent(LossyArray<Int>.self, forKey: .days) {
+            days = Set(rawDays.elements.compactMap(ScheduleDay.init(rawValue:)))
+        }
+        isEnabled = (try? values.decodeIfPresent(Bool.self, forKey: .isEnabled)) ?? isEnabled
+        normalize()
+    }
+
     public mutating func normalize() {
         title = String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))
         startMinute = min(max(startMinute, 0), 1439)
@@ -95,10 +146,14 @@ public enum BreakPlanner {
         var day = calendar.startOfDay(for: start)
         while day <= end {
             let weekday = ScheduleDay(rawValue: calendar.component(.weekday, from: day))
+            let dayComponents = calendar.dateComponents([.era, .year, .month, .day], from: day)
             let occurrence = plans.compactMap { plan -> PlannedBreakOccurrence? in
-                guard plan.isEnabled, let weekday, plan.days.contains(weekday),
-                    let date = calendar.date(
-                        bySettingHour: plan.startMinute / 60, minute: plan.startMinute % 60, second: 0, of: day),
+                guard plan.isEnabled, let weekday, plan.days.contains(weekday) else { return nil }
+                var components = dayComponents
+                components.hour = plan.startMinute / 60
+                components.minute = plan.startMinute % 60
+                components.second = 0
+                guard let date = calendar.date(from: components),
                     calendar.isDate(date, inSameDayAs: day), date >= start, date <= end,
                     handled[plan.id].map({ !calendar.isDate($0, inSameDayAs: date) }) ?? true
                 else { return nil }

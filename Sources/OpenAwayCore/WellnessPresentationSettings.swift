@@ -21,10 +21,10 @@ public struct WellnessReminderAppearance: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         self.init()
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        if let rawPosition = try values.decodeIfPresent(String.self, forKey: .position) {
+        if let rawPosition = try? values.decodeIfPresent(String.self, forKey: .position) {
             position = Position(rawValue: rawPosition) ?? position
         }
-        if let rawSize = try values.decodeIfPresent(String.self, forKey: .size) {
+        if let rawSize = try? values.decodeIfPresent(String.self, forKey: .size) {
             size = Size(rawValue: rawSize) ?? size
         }
     }
@@ -51,16 +51,16 @@ public struct WellnessPresentationSettings: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         self.init()
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        followsPointer = try values.decodeIfPresent(Bool.self, forKey: .followsPointer) ?? followsPointer
-        blink = try values.decodeIfPresent(WellnessReminderAppearance.self, forKey: .blink) ?? blink
-        posture = try values.decodeIfPresent(WellnessReminderAppearance.self, forKey: .posture) ?? posture
-        if let rawTone = try values.decodeIfPresent(String.self, forKey: .blinkTone) {
+        followsPointer = (try? values.decodeIfPresent(Bool.self, forKey: .followsPointer)) ?? followsPointer
+        blink = (try? values.decodeIfPresent(WellnessReminderAppearance.self, forKey: .blink)) ?? blink
+        posture = (try? values.decodeIfPresent(WellnessReminderAppearance.self, forKey: .posture)) ?? posture
+        if let rawTone = try? values.decodeIfPresent(String.self, forKey: .blinkTone) {
             blinkTone = CustomWellnessReminder.Tone(rawValue: rawTone) ?? blinkTone
         }
-        if let rawTone = try values.decodeIfPresent(String.self, forKey: .postureTone) {
+        if let rawTone = try? values.decodeIfPresent(String.self, forKey: .postureTone) {
             postureTone = CustomWellnessReminder.Tone(rawValue: rawTone) ?? postureTone
         }
-        volume = try values.decodeIfPresent(Double.self, forKey: .volume) ?? volume
+        volume = (try? values.decodeIfPresent(Double.self, forKey: .volume)) ?? volume
         normalize()
     }
 }

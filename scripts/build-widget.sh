@@ -13,11 +13,14 @@ read -r -a WIDGET_ARCHITECTURES <<< "$(lipo -archs "$APP_DIR/Contents/MacOS/Open
 WIDGET_WORK="$(mktemp -d "${TMPDIR:-/tmp}/openaway-widget.XXXXXX")"
 trap 'rm -rf "$WIDGET_WORK"' EXIT
 mkdir -p "$WIDGET_DIR/MacOS"
+MODULE_CACHE="${CLANG_MODULE_CACHE_PATH:-$PROJECT_ROOT/.build/ModuleCache}"
+mkdir -p "$MODULE_CACHE"
 WIDGET_SLICES=()
 for WIDGET_ARCH in "${WIDGET_ARCHITECTURES[@]}"; do
     WIDGET_SLICE="$WIDGET_WORK/OpenAwayWidget-$WIDGET_ARCH"
     xcrun swiftc -parse-as-library -application-extension -O -module-name OpenAwayWidget \
         -sdk "$WIDGET_SDK" -target "$WIDGET_ARCH-apple-macos$WIDGET_DEPLOYMENT_TARGET" \
+        -module-cache-path "$MODULE_CACHE" \
         "$PROJECT_ROOT/Sources/OpenAwayCore/BreakWidgetSnapshot.swift" \
         "$PROJECT_ROOT/Sources/OpenAwayWidget/BreakWidget.swift" -o "$WIDGET_SLICE"
     WIDGET_SLICES+=("$WIDGET_SLICE")

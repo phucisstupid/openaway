@@ -18,9 +18,10 @@ public struct BrowserPreferences: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         self.init()
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        tracksDomains = try values.decodeIfPresent(Bool.self, forKey: .tracksDomains) ?? false
-        blocksDomains = try values.decodeIfPresent(Bool.self, forKey: .blocksDomains) ?? false
-        blockedDomains = try values.decodeIfPresent([String].self, forKey: .blockedDomains) ?? []
+        tracksDomains = (try? values.decodeIfPresent(Bool.self, forKey: .tracksDomains)) ?? false
+        blocksDomains = (try? values.decodeIfPresent(Bool.self, forKey: .blocksDomains)) ?? false
+        blockedDomains =
+            (try? values.decodeIfPresent(LossyArray<String>.self, forKey: .blockedDomains))?.elements ?? []
         normalize()
     }
 }

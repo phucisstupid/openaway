@@ -23,7 +23,7 @@ struct WellnessView: View {
                 tone: $model.settings.wellnessPresentation.blinkTone
             ) { model.previewReminder(.blink) }
             WellnessReminderSection(
-                title: "Posture reminder", symbol: "figure.seated.side", intervalRange: 1...180,
+                title: "Posture reminder", symbol: WellnessSymbols.posture, intervalRange: 1...180,
                 previewUnavailable: previewUnavailable, followsPointer: followsPointer,
                 isEnabled: $model.settings.postureReminderEnabled, interval: $model.settings.postureIntervalMinutes,
                 appearance: $model.settings.wellnessPresentation.posture,
@@ -38,10 +38,14 @@ struct WellnessView: View {
                     HStack {
                         Slider(value: $model.settings.wellnessPresentation.volume)
                             .accessibilityLabel("Wellness reminder volume")
+                            .accessibilityValue(volume.formatted(.percent.precision(.fractionLength(0))))
                         Text(volume.formatted(.percent.precision(.fractionLength(0))))
-                            .foregroundStyle(.secondary).monospacedDigit()
+                            .font(.callout).foregroundStyle(.secondary).monospacedDigit()
+                            .frame(minWidth: 36, alignment: .trailing)
+                            .accessibilityHidden(true)
                     }.frame(maxWidth: 220)
                 }
+                .accessibilityElement(children: .contain)
                 .disabled(!hasWellnessSound)
             }
         }

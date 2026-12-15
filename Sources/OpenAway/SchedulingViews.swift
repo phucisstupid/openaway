@@ -32,12 +32,12 @@ struct WorkScheduleControls: View {
     private func hoursRow(_ hours: Binding<WorkHours>) -> some View {
         HStack {
             ScheduleTimePicker(title: "Start", minute: hours.startMinute).labelsHidden()
-            Text("to").foregroundStyle(.secondary)
+            Text("to").foregroundStyle(.secondary).fixedSize().accessibilityHidden(true)
             ScheduleTimePicker(title: "End", minute: hours.endMinute).labelsHidden()
             if hours.wrappedValue.endMinute < hours.wrappedValue.startMinute {
-                Text("next day").foregroundStyle(.secondary)
+                Text("next day").foregroundStyle(.secondary).fixedSize()
             } else if hours.wrappedValue.endMinute == hours.wrappedValue.startMinute {
-                Text("No hours").foregroundStyle(.secondary)
+                Text("No hours").foregroundStyle(.secondary).fixedSize()
             }
         }
     }
@@ -98,6 +98,7 @@ private struct PlannedBreakEditor: View {
     var body: some View {
         VStack(alignment: .leading) {
             Text(editing ? "Edit Planned Break" : "Add Planned Break").font(.headline)
+                .accessibilityAddTraits(.isHeader)
                 .scenePadding(.horizontal)
             Form {
                 TextField("Name", text: $plan.title, prompt: Text("Optional"))
@@ -107,6 +108,12 @@ private struct PlannedBreakEditor: View {
                 NumberPreference(title: "Duration", value: $plan.durationMinutes, range: 1...120)
             }
             .formStyle(.grouped)
+            .frame(minHeight: 230)
+            if plan.days.isEmpty {
+                Text("Select at least one day.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .scenePadding(.horizontal)
+            }
             HStack {
                 if editing {
                     Button("Remove", role: .destructive) {
@@ -118,6 +125,7 @@ private struct PlannedBreakEditor: View {
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Button("Save") {
+                    NSApp?.keyWindow?.makeFirstResponder(nil)
                     plan.normalize()
                     save(plan)
                     dismiss()

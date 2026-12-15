@@ -27,7 +27,7 @@ private struct BreakStatusProvider: TimelineProvider {
         let now = Date()
         let snapshot = readSnapshot().display(at: now)
         var entries = [BreakStatusEntry(date: now, snapshot: snapshot)]
-        if let deadline = snapshot.deadline {
+        if snapshot.status.showsCountdown, let deadline = snapshot.deadline, deadline > now {
             entries.append(BreakStatusEntry(date: deadline, snapshot: snapshot.display(at: deadline)))
         }
         completion(Timeline(entries: entries, policy: .after(snapshot.deadline ?? now.addingTimeInterval(900))))
@@ -45,7 +45,10 @@ private struct BreakStatusProvider: TimelineProvider {
             return URL(fileURLWithPath: String(cString: path), isDirectory: true)
         }
         guard let file = home?.appendingPathComponent(BreakWidgetSnapshot.relativePath),
-            let data = try? Data(contentsOf: file),
+            let handle = try? FileHandle(forReadingFrom: file)
+        else { return BreakWidgetSnapshot(status: .unavailable) }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: 65_537), data.count <= 65_536,
             let snapshot = try? JSONDecoder().decode(BreakWidgetSnapshot.self, from: data)
         else { return BreakWidgetSnapshot(status: .unavailable) }
         return snapshot
@@ -67,8 +70,9 @@ private struct BreakStatusView: View {
         VStack(alignment: .leading) {
             Label("OpenAway", systemImage: "eye")
                 .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                .lineLimit(1)
             Spacer()
-            if let deadline = entry.snapshot.deadline {
+            if entry.snapshot.status.showsCountdown, let deadline = entry.snapshot.deadline, deadline > entry.date {
                 Text(timerInterval: entry.date...deadline, countsDown: true)
                     .font(.system(.largeTitle, design: .rounded).weight(.semibold))
                     .monospacedDigit().minimumScaleFactor(0.65).lineLimit(1)
@@ -76,9 +80,11 @@ private struct BreakStatusView: View {
                 statusLabel.font(.caption).foregroundStyle(.secondary)
             } else {
                 statusLabel.font(.headline)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .accessibilityHint("Opens OpenAway")
         .widgetURL(BreakWidgetSnapshot.launchURL)
     }
 

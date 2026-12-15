@@ -8,9 +8,18 @@ public struct FocusPauseIntent: SetFocusFilterIntent {
     @Parameter(title: "Enable breaks", default: false) public var enableBreaks: Bool
 
     public var displayRepresentation: DisplayRepresentation {
-        DisplayRepresentation(title: "OpenAway Breaks")
+        let subtitle: LocalizedStringResource =
+            if pauseBreaks {
+                "Pause breaks during this Focus"
+            } else if enableBreaks {
+                "Allow breaks during this Focus"
+            } else {
+                "Use default break behavior"
+            }
+        return DisplayRepresentation(title: "OpenAway Breaks", subtitle: subtitle)
     }
 
+    @MainActor static var onChange: (() -> Void)?
     @MainActor private(set) static var pausesCurrentFocus = false
     @MainActor private(set) static var enablesCurrentFocus = false
     @MainActor private static var revision = 0
@@ -22,6 +31,7 @@ public struct FocusPauseIntent: SetFocusFilterIntent {
         Self.revision += 1
         Self.pausesCurrentFocus = pauseBreaks
         Self.enablesCurrentFocus = enableBreaks
+        Self.onChange?()
         return .result()
     }
 

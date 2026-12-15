@@ -5,6 +5,24 @@ public struct ScreenTimeLog: Codable, Sendable {
         public let id: String
         public var name: String
         public var seconds: TimeInterval
+
+        public init(id: String, name: String, seconds: TimeInterval) {
+            self.id = id
+            self.name = name
+            self.seconds = seconds.isFinite ? max(0, seconds) : 0
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case id, name, seconds
+        }
+
+        public init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            let id = try values.decode(String.self, forKey: .id)
+            let name = (try? values.decodeIfPresent(String.self, forKey: .name)) ?? id
+            let seconds = (try? values.decodeIfPresent(TimeInterval.self, forKey: .seconds)) ?? 0
+            self.init(id: id, name: name, seconds: seconds)
+        }
     }
 
     public struct Day: Codable, Sendable {
@@ -21,13 +39,21 @@ public struct ScreenTimeLog: Codable, Sendable {
 
         public init(from decoder: Decoder) throws {
             let values = try decoder.container(keyedBy: CodingKeys.self)
-            if let savedTotal = try values.decodeIfPresent(TimeInterval.self, forKey: .total) {
-                total = savedTotal
+            if let savedTotal = try? values.decodeIfPresent(TimeInterval.self, forKey: .total) {
+                total = savedTotal.isFinite ? max(0, savedTotal) : 0
             } else {
-                total = try values.decodeIfPresent([Date: TimeInterval].self, forKey: .hours)?.values.reduce(0, +) ?? 0
+                let legacyHours = try? values.decodeIfPresent(
+                    LossyPairDictionary<Date, TimeInterval>.self, forKey: .hours)
+                total = legacyHours?.values.values.filter { $0.isFinite && $0 > 0 }.reduce(0, +) ?? 0
             }
-            applications = try values.decodeIfPresent([String: Application].self, forKey: .applications) ?? [:]
-            websiteSeconds = try values.decodeIfPresent([String: TimeInterval].self, forKey: .websiteSeconds)
+            applications =
+                (try? values.decodeIfPresent(LossyDictionary<Application>.self, forKey: .applications))?.values ?? [:]
+            if let websites =
+                (try? values.decodeIfPresent(LossyDictionary<TimeInterval>.self, forKey: .websiteSeconds))?
+                .values
+            {
+                websiteSeconds = websites.compactMapValues { $0.isFinite ? max(0, $0) : nil }
+            }
         }
 
         public func encode(to encoder: Encoder) throws {
@@ -45,7 +71,21 @@ public struct ScreenTimeLog: Codable, Sendable {
 
     private var days: [Date: Day] = [:]
 
+    private enum CodingKeys: String, CodingKey {
+        case days
+    }
+
     public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        days = (try? values.decodeIfPresent(LossyPairDictionary<Date, Day>.self, forKey: .days))?.values ?? [:]
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(days, forKey: .days)
+    }
 
     public var isEmpty: Bool { days.isEmpty }
 

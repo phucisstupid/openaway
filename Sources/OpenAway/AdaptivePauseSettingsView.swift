@@ -1,12 +1,19 @@
 import AppKit
+import EventKit
 import SwiftUI
 
 struct AutomaticPauseView: View {
+    private struct CalendarReloadKey: Equatable {
+        let hasAccess: Bool
+        let token: Int
+    }
+
     @ObservedObject var model: AppModel
     @ViewState private var calendarAccess = CalendarPauseMonitor.hasAccess
     @ViewState private var canRequestAccess = CalendarPauseMonitor.canRequestAccess
     @ViewState private var isRequestingAccess = false
     @ViewState private var calendars: [PauseCalendar] = []
+    @ViewState private var calendarReloadToken = 0
 
     var body: some View {
         Form {
@@ -29,7 +36,9 @@ struct AutomaticPauseView: View {
                     model: model, title: "When a break ends", event: .finished,
                     name: $model.settings.breakEndShortcut)
                 if let result = model.breakShortcutResult {
-                    Text(result).font(.caption).foregroundStyle(.secondary)
+                    Text(result).font(.caption)
+                        .foregroundStyle(result.hasPrefix("Ran ") ? Color.secondary : Color.orange)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             } header: {
                 Text("Apple Shortcuts")
@@ -38,11 +47,22 @@ struct AutomaticPauseView: View {
             }
             BrowserSettingsView(model: model)
         }
-        .task(id: calendarAccess) {
-            calendars = await CalendarPauseMonitor.availableCalendars()
+        .task(id: CalendarReloadKey(hasAccess: calendarAccess, token: calendarReloadToken)) {
+            guard calendarAccess else {
+                calendars = []
+                return
+            }
+            let loaded = await CalendarPauseMonitor.availableCalendars()
+            guard !Task.isCancelled else { return }
+            calendars = loaded
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             updateCalendarAccess()
+            if calendarAccess { calendarReloadToken &+= 1 }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .EKEventStoreChanged)) { _ in
+            updateCalendarAccess()
+            if calendarAccess { calendarReloadToken &+= 1 }
         }
     }
 
@@ -108,6 +128,7 @@ struct AutomaticPauseView: View {
             Text("Allow calendar access in System Settings → Privacy & Security → Calendars.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -120,7 +141,9 @@ struct AutomaticPauseView: View {
                 get: { model.settings.adaptivePause.selectedCalendarIDs == nil },
                 set: { useAll in
                     model.settings.adaptivePause.selectedCalendarIDs = useAll ? nil : Set(calendars.map(\.id))
-                }))
+                })
+        )
+        .disabled(calendars.isEmpty && usesAllCalendars)
         ForEach(calendars) { calendar in
             Toggle(
                 calendar.name,
@@ -151,27 +174,48 @@ private struct BreakShortcutField: View {
     let event: BreakShortcutEvent
     @Binding var name: String
     @ViewState private var draft = ""
+    @ViewState private var lastResetCount = 0
     @FocusState private var editing: Bool
 
     var body: some View {
-        HStack {
-            TextField(title, text: $draft, prompt: Text("Shortcut name"))
-                .focused($editing)
-                .onSubmit(commit)
-                .onAppear { draft = name }
-                .onChange(of: name) { if !editing { draft = $0 } }
-                .onChange(of: editing) { if !$0 { commit() } }
-                .onDisappear { if editing { commit() } }
-            Button("Run") {
-                commit()
-                model.runBreakShortcut(event)
+        LabeledContent(title) {
+            HStack {
+                TextField(title, text: $draft, prompt: Text("Shortcut name"))
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .frame(minWidth: 140, maxWidth: 220)
+                    .focused($editing)
+                    .onSubmit(commit)
+                    .onAppear {
+                        lastResetCount = model.settingsResetCount
+                        draft = name
+                    }
+                    .onChange(of: name) { if !editing { draft = $0 } }
+                    .onChange(of: editing) { focused in
+                        if !focused, model.settingsResetCount == lastResetCount { commit() }
+                    }
+                    .onChange(of: model.settingsResetCount) { count in
+                        lastResetCount = count
+                        editing = false
+                        draft = name
+                    }
+                    .onDisappear {
+                        if editing, model.settingsResetCount == lastResetCount { commit() }
+                    }
+                Button("Run") {
+                    commit()
+                    model.runBreakShortcut(event)
+                }
+                .fixedSize()
+                .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .accessibilityLabel("Test the shortcut for \(title.lowercased())")
             }
-            .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            .accessibilityLabel("Test the shortcut for \(title.lowercased())")
         }
+        .accessibilityElement(children: .contain)
     }
 
     private func commit() {
+        guard draft != name else { return }
         name = draft
         draft = name
     }

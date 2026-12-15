@@ -16,6 +16,36 @@ final class BreakWidgetSnapshotTests: XCTestCase {
         XCTAssertEqual(BreakWidgetSnapshot(status: .paused).display(at: deadline).status, .paused)
     }
 
+    func testNonCountdownStatusesClearDeadlinesAndMissingCountdownFallsBack() throws {
+        let now = Date(timeIntervalSince1970: 500)
+        let future = now.addingTimeInterval(60)
+        for status in [
+            BreakWidgetSnapshot.Status.waiting, .completed, .paused, .stopped, .unavailable,
+        ] {
+            XCTAssertFalse(status.showsCountdown)
+            let snapshot = BreakWidgetSnapshot(status: status, deadline: future)
+            XCTAssertNil(snapshot.deadline)
+            XCTAssertEqual(snapshot.display(at: now).status, status)
+            XCTAssertNil(snapshot.display(at: now).deadline)
+
+            let raw = Data(#"{"status":"\#(status.rawValue)","deadline":1000}"#.utf8)
+            let decoded = try JSONDecoder().decode(BreakWidgetSnapshot.self, from: raw)
+            XCTAssertEqual(decoded.status, status)
+            XCTAssertNil(decoded.deadline)
+        }
+        for countdownStatus in [BreakWidgetSnapshot.Status.focusing, .preparing, .resting] {
+            XCTAssertTrue(countdownStatus.showsCountdown)
+            let missingDeadline = BreakWidgetSnapshot(status: countdownStatus, deadline: nil)
+            XCTAssertEqual(missingDeadline.display(at: now).status, .unavailable)
+            XCTAssertNil(missingDeadline.display(at: now).deadline)
+
+            let active = BreakWidgetSnapshot(status: countdownStatus, deadline: now.addingTimeInterval(0.5))
+            XCTAssertEqual(active.display(at: now).status, countdownStatus)
+            XCTAssertEqual(active.display(at: now.addingTimeInterval(0.5)).status, .unavailable)
+            XCTAssertNil(active.display(at: now.addingTimeInterval(0.5)).deadline)
+        }
+    }
+
     func testCountdownDeadlineStaysStableUntilTimerStateChanges() {
         let date = Date(timeIntervalSince1970: 100)
         var settings = AppSettings()

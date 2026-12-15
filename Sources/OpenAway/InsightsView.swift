@@ -4,6 +4,7 @@ import SwiftUI
 
 struct InsightsView: View {
     @ObservedObject var model: AppModel
+    @Environment(\.colorSchemeContrast) private var contrast
     @ViewState private var showingClear = false
     @ViewState private var selectedDate: Date?
 
@@ -38,7 +39,10 @@ struct InsightsView: View {
         }
         .alert("Clear all activity history?", isPresented: $showingClear) {
             Button("Cancel", role: .cancel) {}
-            Button("Clear History", role: .destructive) { model.clearHistory() }
+            Button("Clear History", role: .destructive) {
+                model.clearHistory()
+                selectedDate = nil
+            }
         } message: {
             Text(
                 "This permanently deletes your break history and saved screen time, including app and website activity."
@@ -56,8 +60,12 @@ struct InsightsView: View {
                         Text("Today")
                     } else if calendar.isDateInYesterday(date) {
                         Text("Yesterday")
-                    } else {
+                    } else if let weekStart = calendar.date(byAdding: .day, value: -6, to: today), date >= weekStart {
                         Text(date, format: .dateTime.weekday(.wide))
+                    } else if calendar.isDate(date, equalTo: today, toGranularity: .year) {
+                        Text(date, format: .dateTime.weekday(.abbreviated).month(.abbreviated).day())
+                    } else {
+                        Text(date, format: .dateTime.weekday(.abbreviated).month(.abbreviated).day().year())
                     }
                 }
                 .font(.title2.weight(.semibold))
@@ -140,7 +148,9 @@ struct InsightsView: View {
                             x: .value("Day", day.date, unit: .day),
                             y: .value("Completed breaks", day.completed)
                         )
-                        .foregroundStyle(Color.accentColor.opacity(day.date == selected ? 1 : 0.5))
+                        .foregroundStyle(
+                            Color.accentColor.opacity(day.date == selected ? 1 : (contrast == .increased ? 0.65 : 0.45))
+                        )
                         .accessibilityLabel(Text(day.date, format: .dateTime.weekday(.wide).month().day()))
                         .accessibilityValue(
                             day.completed == 1 ? "1 completed break" : "\(day.completed) completed breaks")
@@ -161,8 +171,13 @@ struct InsightsView: View {
                         GeometryReader { geometry in
                             Color.clear.contentShape(Rectangle())
                                 .onTapGesture { location in
-                                    let plot = geometry[proxy.plotAreaFrame]
-                                    guard plot.contains(location),
+                                    let plot: CGRect?
+                                    if #available(macOS 14, *) {
+                                        plot = proxy.plotFrame.map { geometry[$0] }
+                                    } else {
+                                        plot = geometry[proxy.plotAreaFrame]
+                                    }
+                                    guard let plot, plot.contains(location),
                                         let day: Date = proxy.value(atX: location.x - plot.minX),
                                         week.contains(where: { calendar.isDate($0.date, inSameDayAs: day) })
                                     else { return }
@@ -172,6 +187,7 @@ struct InsightsView: View {
                         .accessibilityHidden(true)
                     }
                     .frame(height: 126)
+                    .accessibilityElement(children: .contain)
                     .accessibilityLabel("Completed breaks over the last seven days")
                     .help("Select a day to see its activity.")
                 }
@@ -287,7 +303,7 @@ private struct UsageRanking: View {
                     .accessibilityHidden(true)
                 Text(activityDuration(entry.seconds))
                     .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
-                    .frame(minWidth: 66, alignment: .trailing)
+                    .frame(minWidth: 92, alignment: .trailing)
             }
         } label: {
             Text(entry.name).lineLimit(1).truncationMode(.middle).help(entry.name)

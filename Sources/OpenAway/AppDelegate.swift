@@ -34,6 +34,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private var reminderLayoutKind: ReminderKind?
     private var reminderLayoutAppearance = WellnessReminderAppearance()
     private var reminderLayoutFollowsPointer = false
+    private var lastReminderAnnouncementTopic: String?
     private static let windowSpacing = NSSize(
         width: ViewSpacing.standardDistance(along: .horizontal),
         height: ViewSpacing.standardDistance(along: .vertical))
@@ -98,14 +99,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationWillTerminate(_ notification: Notification) {
+        endDashboardEditing()
         model?.stop()
         globalShortcuts.invalidate()
         closeBreakWindows(restoreApplication: false)
         hideReminderPanel()
+        reminderPanel?.contentView = nil
         reminderPanel?.close()
         for observer in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         for observer in localObservers { NotificationCenter.default.removeObserver(observer) }
         for observer in distributedObservers { DistributedNotificationCenter.default().removeObserver(observer) }
+    }
+
+    func endDashboardEditing() {
+        guard let dashboard else { return }
+        if !dashboard.makeFirstResponder(nil) {
+            dashboard.endEditing(for: nil)
+        }
     }
 
     func showDashboard(page: String? = nil) {
@@ -122,7 +132,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             window.titlebarAppearsTransparent = true
             window.titlebarSeparatorStyle = .none
             window.isMovableByWindowBackground = true
-            window.minSize = NSSize(width: width, height: 620)
+            window.minSize = NSSize(width: width, height: 500)
             window.isReleasedWhenClosed = false
             let frameName = smokeTesting ? "OpenAwayDashboardSmoke-\(UUID().uuidString)" : "OpenAwayDashboardExpanded"
             installDashboardContent(in: window)
@@ -145,10 +155,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             dashboard = window
         }
         if let window = dashboard, window.contentViewController == nil {
-            let frame = window.frame
+            var frame = window.frame
+            if !NSScreen.screens.contains(where: { $0.visibleFrame.intersects(frame) }),
+                let visible = (window.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+            {
+                let available = visible.insetBy(dx: Self.windowSpacing.width, dy: Self.windowSpacing.height)
+                let size = NSSize(width: min(frame.width, available.width), height: min(frame.height, available.height))
+                frame = NSRect(
+                    x: visible.midX - size.width / 2, y: visible.midY - size.height / 2,
+                    width: size.width, height: size.height)
+            }
             installDashboardContent(in: window)
             window.setFrame(frame, display: false)
         }
+        if dashboard?.isMiniaturized == true { dashboard?.deminiaturize(nil) }
         dashboard?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -185,7 +205,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window === dashboard else { return }
-        window.endEditing(for: nil)
+        if !window.makeFirstResponder(nil) {
+            window.endEditing(for: nil)
+        }
         window.contentViewController = nil
         window.contentView = nil
     }
@@ -216,8 +238,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         guard shouldShow else {
             if !breakWindows.isEmpty || previousPresentationOptions != nil {
                 closeBreakWindows(restoreApplication: !model.hidesStrictBreakWindows)
-            } else if !model.engine.hasActiveBreak {
-                previousApplication = nil
+            } else {
+                if !strictControlsActive && dashboardWasVisible {
+                    dashboardWasVisible = false
+                    dashboard?.orderFront(nil)
+                }
+                if !model.engine.hasActiveBreak {
+                    previousApplication = nil
+                }
             }
             if !model.engine.hasActiveBreak { activeBreakDisplayID = nil }
             return
@@ -267,7 +295,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             breakWindows.append(window)
             window.orderFrontRegardless()
         }
-        if let window = breakWindows.first {
+        let activeFrame = NSScreen.activeBreakDisplay?.frame
+        if let window = breakWindows.first(where: { $0.frame == activeFrame }) ?? breakWindows.first {
             if strict { enterStrictPresentation() }
             window.makeKey()
             NSApp.activate(ignoringOtherApps: true)
@@ -294,33 +323,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             dashboardWasVisible = dashboard?.isVisible == true
             dashboard?.orderOut(nil)
             if NSApp.modalWindow != nil { NSApp.abortModal() }
-        } else if dashboardWasVisible {
-            dashboard?.orderFront(nil)
-            dashboardWasVisible = false
         }
         refreshGlobalShortcuts()
     }
 
     private func fadeInBreakWindows() {
-        let start = ProcessInfo.processInfo.systemUptime
         let duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0.12 : 0.55
-        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
-            MainActor.assumeIsolated {
-                guard let self, self.breakFadeTimer === timer else {
-                    timer.invalidate()
-                    return
-                }
-                let progress = min((ProcessInfo.processInfo.systemUptime - start) / duration, 1)
-                let opacity = CGFloat(progress * progress * (3 - 2 * progress))
+        startSmoothstepFade(
+            duration: duration,
+            assign: { breakFadeTimer = $0 },
+            isCurrent: { [weak self] id in
+                self?.breakFadeTimer.map(ObjectIdentifier.init) == id
+            },
+            step: { [weak self] opacity in
+                guard let self else { return }
                 for window in self.breakWindows { window.alphaValue = opacity }
-                if progress == 1 {
-                    timer.invalidate()
-                    self.breakFadeTimer = nil
-                }
-            }
-        }
-        breakFadeTimer = timer
-        RunLoop.main.add(timer, forMode: .common)
+            },
+            finish: { [weak self] in
+                self?.breakFadeTimer = nil
+            })
     }
 
     private func breakDisplays(selected: String) -> [NSScreen] {
@@ -346,6 +367,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         screenSignature = ""
         for window in windows {
             window.orderOut(nil)
+            window.contentView = nil
             window.close()
         }
         if !preserveStrictPresentation, let previousPresentationOptions {
@@ -357,11 +379,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if restoreApplication {
             let previous = previousApplication
             previousApplication = nil
-            if wasActive, let previous, previous.processIdentifier != ProcessInfo.processInfo.processIdentifier,
-                !previous.isTerminated
-            {
-                previous.activate(options: [.activateIgnoringOtherApps])
+            let restoredSelf = previous?.processIdentifier == ProcessInfo.processInfo.processIdentifier
+            if !preserveStrictPresentation && !strictControlsActive && dashboardWasVisible {
+                dashboardWasVisible = false
+                if restoredSelf {
+                    dashboard?.makeKeyAndOrderFront(nil)
+                } else {
+                    dashboard?.orderFront(nil)
+                }
             }
+            if wasActive, let previous, !restoredSelf, !previous.isTerminated {
+                if #available(macOS 14.0, *) {
+                    NSApp.yieldActivation(to: previous)
+                    previous.activate()
+                } else {
+                    previous.activate(options: [.activateIgnoringOtherApps])
+                }
+            }
+        } else if !preserveStrictPresentation && !strictControlsActive && dashboardWasVisible {
+            dashboardWasVisible = false
+            dashboard?.orderFront(nil)
         }
     }
 
@@ -376,9 +413,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             return
         }
         let shouldShow = (model.isShowingHeadsUp || model.reminderText != nil) && mayPresent
+        let showsHeadsUp = model.isShowingHeadsUp && !model.isReminderPreview
+        let headsUpStatus = shouldShow && showsHeadsUp ? model.timerStatus() : nil
+        let announcementTopic: String? =
+            shouldShow
+            ? (headsUpStatus.map { "headsUp:\($0.title)" } ?? "reminder:\(model.reminderKind.message)")
+            : nil
         if shouldShow, let panel = reminderPanel {
             sizeReminderPanel(panel)
-            if reminderPresented { synchronizeReminderPointerTracking(panel) }
+            if reminderPresented {
+                synchronizeReminderPointerTracking(panel)
+                if let announcementTopic, announcementTopic != lastReminderAnnouncementTopic {
+                    lastReminderAnnouncementTopic = announcementTopic
+                    announce(headsUpStatus?.spokenSummary ?? model.reminderKind.message)
+                }
+            }
         }
         guard shouldShow != reminderPresented else { return }
         reminderPresented = shouldShow
@@ -386,6 +435,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         reminderFadeTimer = nil
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         guard shouldShow else {
+            lastReminderAnnouncementTopic = nil
             guard let panel = reminderPanel else { return }
             if !animateTransitions || reminderLayoutKind == .headsUp {
                 hideReminderPanel()
@@ -418,14 +468,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             hideReminderPanel()
             return
         }
+        let wasVisible = panel.isVisible && panel.alphaValue > 0
         let offset: CGFloat =
-            reduceMotion || !animateTransitions || isShowingBuiltInReminder || reminderLayoutFollowsPointer ? 0 : 12
+            wasVisible || reduceMotion || !animateTransitions || isShowingBuiltInReminder
+                || reminderLayoutFollowsPointer ? 0 : 12
         panel.setFrameOrigin(NSPoint(x: destination.x, y: destination.y + offset))
-        panel.alphaValue = animateTransitions ? 0 : 1
+        if !wasVisible { panel.alphaValue = animateTransitions ? 0 : 1 }
         panel.orderFrontRegardless()
-        announce(
-            model.isShowingHeadsUp && !model.isReminderPreview
-                ? model.timerStatus().spokenSummary : model.reminderKind.message)
+        lastReminderAnnouncementTopic = announcementTopic
+        announce(headsUpStatus?.spokenSummary ?? model.reminderKind.message)
         synchronizeReminderPointerTracking(panel)
         if animateTransitions {
             let duration = reduceMotion ? 0.12 : isShowingBuiltInReminder ? 0.16 : 0.30
@@ -440,27 +491,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private func animateReminderPanel(_ panel: NSPanel, opacity: CGFloat, offset: CGFloat, duration: TimeInterval) {
         let startingOpacity = panel.alphaValue
         let startingY = panel.frame.minY
-        let start = ProcessInfo.processInfo.systemUptime
-        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self, weak panel] timer in
-            MainActor.assumeIsolated {
-                guard let self, let panel, self.reminderFadeTimer === timer else {
-                    timer.invalidate()
-                    return
-                }
-                let progress = min((ProcessInfo.processInfo.systemUptime - start) / duration, 1)
-                let eased = CGFloat(progress * progress * (3 - 2 * progress))
+        startSmoothstepFade(
+            duration: duration,
+            assign: { reminderFadeTimer = $0 },
+            isCurrent: { [weak self, weak panel] id in
+                panel != nil && self?.reminderFadeTimer.map(ObjectIdentifier.init) == id
+            },
+            step: { [weak panel] eased in
+                guard let panel else { return }
                 panel.alphaValue = startingOpacity + (opacity - startingOpacity) * eased
                 if offset != 0 {
                     panel.setFrameOrigin(NSPoint(x: panel.frame.minX, y: startingY + offset * eased))
                 }
+            },
+            finish: { [weak self] in
+                guard let self else { return }
+                self.reminderFadeTimer = nil
+                if opacity == 0 { self.hideReminderPanel() }
+            })
+    }
+
+    private func startSmoothstepFade(
+        duration: TimeInterval,
+        assign: (Timer) -> Void,
+        isCurrent: @escaping @Sendable @MainActor (ObjectIdentifier) -> Bool,
+        step: @escaping @Sendable @MainActor (CGFloat) -> Void,
+        finish: @escaping @Sendable @MainActor () -> Void
+    ) {
+        let start = ProcessInfo.processInfo.systemUptime
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { timer in
+            let id = ObjectIdentifier(timer)
+            let keepRunning = MainActor.assumeIsolated { () -> Bool in
+                guard isCurrent(id) else { return false }
+                let progress = min((ProcessInfo.processInfo.systemUptime - start) / duration, 1)
+                let eased = CGFloat(progress * progress * (3 - 2 * progress))
+                step(eased)
                 if progress == 1 {
-                    timer.invalidate()
-                    self.reminderFadeTimer = nil
-                    if opacity == 0 { self.hideReminderPanel() }
+                    finish()
+                    return false
                 }
+                return true
             }
+            if !keepRunning { timer.invalidate() }
         }
-        reminderFadeTimer = timer
+        assign(timer)
         RunLoop.main.add(timer, forMode: .common)
     }
 
@@ -471,20 +545,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
         guard reminderPointerTimer == nil else { return }
         let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self, weak panel] timer in
-            MainActor.assumeIsolated {
-                guard let self, let panel else {
-                    timer.invalidate()
-                    return
-                }
-                guard panel.isVisible else {
-                    self.stopReminderPointerTracking()
-                    return
+            let id = ObjectIdentifier(timer)
+            let keepRunning = MainActor.assumeIsolated { () -> Bool in
+                guard let self, self.reminderPointerTimer.map(ObjectIdentifier.init) == id else { return false }
+                guard let panel, panel.isVisible else {
+                    self.reminderPointerTimer = nil
+                    return false
                 }
                 // Position changes stay independent from the opacity transition.
                 if let origin = self.reminderOrigin(for: panel), panel.frame.origin != origin {
                     panel.setFrameOrigin(origin)
                 }
+                return true
             }
+            if !keepRunning { timer.invalidate() }
         }
         reminderPointerTimer = timer
         RunLoop.main.add(timer, forMode: .common)
@@ -499,6 +573,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         stopReminderPointerTracking()
         reminderFadeTimer?.invalidate()
         reminderFadeTimer = nil
+        lastReminderAnnouncementTopic = nil
         if let panel = reminderPanel, panel.isVisible { panel.orderOut(nil) }
     }
 
@@ -516,11 +591,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             (panel.contentView as? NSHostingView<WellnessReminderView>)?.rootView = WellnessReminderView(model: model)
             reminderLayoutKind = kind
             reminderLayoutAppearance = appearance
-            panel.contentView?.layoutSubtreeIfNeeded()
         }
+        panel.contentView?.layoutSubtreeIfNeeded()
         guard let size = panel.contentView?.fittingSize, size.width > 0, size.height > 0 else { return }
         let sizeChanged = panel.frame.size != size
         if sizeChanged { panel.setContentSize(size) }
+        if layoutChanged || sizeChanged { panel.invalidateShadow() }
         if layoutChanged || sizeChanged || placementChanged { repositionReminderPanel(panel) }
     }
 
@@ -540,7 +616,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 Self.pointerReminderOrigin(at: pointer, size: panel.frame.size, in: $0.visibleFrame)
             }
         }
-        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return nil }
+        guard
+            let screen = NSApp.keyWindow?.screen
+                ?? NSScreen.display(containing: reminderPointerLocation())
+                ?? NSScreen.main
+                ?? NSScreen.screens.first
+        else { return nil }
         let visible = screen.visibleFrame.insetBy(dx: Self.windowSpacing.width, dy: Self.windowSpacing.height)
         let topY = visible.maxY - panel.frame.height
         if model.isShowingHeadsUp && !model.isReminderPreview {
@@ -848,6 +929,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     @objc private func snoozeFiveMinutes() { model.snooze(minutes: 5) }
     @objc private func quit() {
         guard !model.engine.isStrictBreak else { return }
+        endDashboardEditing()
         NSApp.terminate(nil)
     }
 
@@ -1027,6 +1109,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                     "general", "breaks", "wellness", "pauses", "shortcuts", "insights", "about",
                 ],
             "settings opens General, followed by Breaks and Wellness Reminders in the sidebar")
+        let statusSnapshot = model.timerStatus()
         let statusMenu = NSMenu()
         menuNeedsUpdate(statusMenu)
         check(
@@ -1042,7 +1125,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             "Pause matches the timed and indefinite choices in General")
         let breakOptions = statusMenu.items.first { $0.title == "Break Options" }?.submenu
         check(
-            statusMenu.items.first?.title == "Eye break in \(timeString(model.engine.remainingSeconds))"
+            statusMenu.items.first?.title == statusSnapshot.summary
+                && statusSnapshot.title == "Eye break"
                 && statusMenu.items.contains { $0.action == #selector(takeBreak) && $0.title == "Take an Eye Break" }
                 && breakOptions?.items.contains { $0.action == #selector(takeCustomBreak) && $0.isEnabled } == true
                 && !statusMenu.items.contains {
@@ -1056,26 +1140,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             "turning off the countdown keeps the menu bar icon available")
         model.settings.showCountdownInMenuBar = true
         if let button = statusItem?.button {
-            updateStatusItem(model.timerStatus())
+            @MainActor final class KVOCounter { var count = 0 }
+            let initialStatus = model.timerStatus()
+            updateStatusItem(initialStatus)
             let title = button.title
             let toolTip = button.toolTip
-            var titleUpdates = 0
-            var toolTipUpdates = 0
-            let titleObservation = button.observe(\.title) { _, _ in titleUpdates += 1 }
-            let toolTipObservation = button.observe(\.toolTip) { _, _ in toolTipUpdates += 1 }
+            let titleUpdates = KVOCounter()
+            let toolTipUpdates = KVOCounter()
+            let titleObservation = button.observe(\.title) { _, _ in
+                MainActor.assumeIsolated { titleUpdates.count += 1 }
+            }
+            let toolTipObservation = button.observe(\.toolTip) { _, _ in
+                MainActor.assumeIsolated { toolTipUpdates.count += 1 }
+            }
             defer {
                 titleObservation.invalidate()
                 toolTipObservation.invalidate()
             }
-            updateStatusItem(model.timerStatus())
-            check(titleUpdates == 0 && toolTipUpdates == 0, "unchanged status text avoids native updates")
+            updateStatusItem(initialStatus)
+            check(titleUpdates.count == 0 && toolTipUpdates.count == 0, "unchanged status text avoids native updates")
             button.title = ""
             button.toolTip = nil
-            titleUpdates = 0
-            toolTipUpdates = 0
-            updateStatusItem(model.timerStatus())
+            titleUpdates.count = 0
+            toolTipUpdates.count = 0
+            updateStatusItem(initialStatus)
             check(
-                titleUpdates == 1 && toolTipUpdates == 1 && button.title == title && button.toolTip == toolTip,
+                titleUpdates.count == 1 && toolTipUpdates.count == 1 && button.title == title
+                    && button.toolTip == toolTip,
                 "changed status text still updates")
         } else {
             failures.append("status button available")
@@ -1190,9 +1281,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             model.engine.phase == .resting && !breakWindows.isEmpty
                 && breakWindows.map(\.frame) == NSScreen.screens.map(\.frame),
             "real break covers every display")
+        let activeBreakStatus = model.timerStatus()
         menuNeedsUpdate(statusMenu)
         check(
-            statusMenu.items.first?.title == "Break ends in \(timeString(model.engine.remainingSeconds))"
+            statusMenu.items.first?.title == activeBreakStatus.summary
+                && activeBreakStatus.title == "Break ends"
                 && statusMenu.items.contains { $0.action == #selector(skip) }
                 && !statusMenu.items.contains { $0.action == #selector(takeBreak) || $0.title == "Break Options" },
             "status menu offers the current break action instead of new break options")

@@ -41,6 +41,10 @@ enum SupportedBrowser: String, CaseIterable, Identifiable {
     }
 }
 
+enum BrowserRegistrationStatus: Equatable {
+    case notConnected, connected, needsReconnect
+}
+
 enum BrowserConnection {
     private struct Manifest: Encodable {
         let name = "org.openaway.browser"
@@ -72,15 +76,49 @@ enum BrowserConnection {
         }
     }
 
-    static func isRegistered(
-        _ browser: SupportedBrowser, applicationSupport: URL = BrowserBridgeFiles.applicationSupport
-    )
-        -> Bool
-    {
+    static func registrationStatus(
+        _ browser: SupportedBrowser, applicationSupport: URL = BrowserBridgeFiles.applicationSupport,
+        executable: URL? = Bundle.main.executableURL
+    ) -> BrowserRegistrationStatus {
         let manifest = browser.manifestURL(in: applicationSupport)
         let wrapper = BrowserBridgeFiles(applicationSupport: applicationSupport).wrapper(for: browser)
-        return BrowserBridgeFiles.read(InstalledManifest.self, at: manifest)?.path == wrapper.path
-            && FileManager.default.isExecutableFile(atPath: wrapper.path)
+        guard BrowserBridgeFiles.read(InstalledManifest.self, at: manifest)?.path == wrapper.path else {
+            return .notConnected
+        }
+        guard FileManager.default.isExecutableFile(atPath: wrapper.path),
+            let target = wrapperExecutable(at: wrapper, browser: browser),
+            FileManager.default.isExecutableFile(atPath: target)
+        else {
+            return .needsReconnect
+        }
+        if let executable {
+            let current = executable.resolvingSymlinksInPath().standardizedFileURL.path
+            let registered = URL(fileURLWithPath: target).resolvingSymlinksInPath().standardizedFileURL.path
+            guard registered == current else { return .needsReconnect }
+        }
+        return .connected
+    }
+
+    static func isRegistered(
+        _ browser: SupportedBrowser, applicationSupport: URL = BrowserBridgeFiles.applicationSupport,
+        executable: URL? = Bundle.main.executableURL
+    ) -> Bool {
+        registrationStatus(browser, applicationSupport: applicationSupport, executable: executable) == .connected
+    }
+
+    private static func wrapperExecutable(at wrapper: URL, browser: SupportedBrowser) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: wrapper) else { return nil }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: 4_097), data.count <= 4_096,
+            let text = String(data: data, encoding: .utf8)
+        else { return nil }
+        let suffix = " --browser-bridge \(browser.rawValue)"
+        let lines = text.split(whereSeparator: \.isNewline)
+        guard lines.count == 2, lines[0] == "#!/bin/sh",
+            lines[1].hasPrefix("exec '"), lines[1].hasSuffix("'\(suffix)")
+        else { return nil }
+        let body = lines[1].dropFirst("exec '".count).dropLast("'\(suffix)".count)
+        return String(body).replacingOccurrences(of: "'\\''", with: "'")
     }
 
     static func register(

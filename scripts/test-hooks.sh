@@ -63,6 +63,31 @@ printf '{"indentation":{"spaces":2},"lineLength":120}\n' > .swift-format
 git add -- .swift-format
 check 'configuration-only change lints unchanged indexed Swift' 1
 
+printf '{"indentation":{"spaces":2},"lineLength":120}\n' > .swift-format
+printf 'struct Example {\n  let value = 2\n}\n' > Main.swift
+git add -- .swift-format Main.swift
+printf 'struct Example{let value=2}\n' > Main.swift
+check 'changed configuration with formatted staged Swift and unformatted working tree' 0
+
+printf '{"indentation":{"spaces":2},"lineLength":120}\n' > .swift-format
+printf 'struct Example {\n    let value = 2\n}\n' > Main.swift
+git add -- .swift-format Main.swift
+printf 'struct Example {\n  let value = 2\n}\n' > Main.swift
+check 'changed configuration with unformatted staged Swift and formatted working tree' 1
+
+git rm -q -- .swift-format
+check 'deleted configuration falls back to default lint on indexed Swift' 1
+
+git rm -q -- .swift-format
+printf 'struct Example {\n  let value = 2\n}\n' > Main.swift
+git add -- Main.swift
+check 'deleted configuration accepts default-formatted indexed Swift' 0
+
+mkdir -p Sources/Sub
+printf 'struct Nested {\n    let value = 1\n}\n' > Sources/Sub/Nested.swift
+git add -- Sources/Sub/Nested.swift
+check 'nested Swift path' 0
+
 printf 'invalid staged configuration\n' > .swift-format
 git add -- .swift-format
 check 'invalid staged configuration' 1

@@ -8,8 +8,10 @@ export function normalizeHostname(value) {
   if (typeof value !== "string") return null;
   const host = value.trim().toLowerCase().replace(/\.$/, "");
   if (!host || host.length > 253) return null;
+  const labels = host.split(".");
+  if (labels.length < 2) return null;
   const dnsLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
-  return host.split(".").every(label => dnsLabel.test(label)) ? host : null;
+  return labels.every(label => dnsLabel.test(label)) ? host : null;
 }
 
 export function websiteHostname(url) {
@@ -102,10 +104,15 @@ export function startBridge(api, clock = globalThis, now = Date.now) {
     }
     let domain = null;
     try {
-      const window = await api.windows.getLastFocused();
+      let window = focusedWindowID !== undefined && typeof api.windows.get === "function"
+        ? await api.windows.get(focusedWindowID).catch(() => null)
+        : null;
+      if (!window?.focused) {
+        window = await api.windows.getLastFocused();
+      }
       if (revision !== domainRevision || !liveState()?.tracking || !hasConsent) return;
       if (window?.focused && window.type === "normal" && !window.incognito && window.state !== "minimized"
-        && Number.isInteger(window.id) && (focusedWindowID === undefined || focusedWindowID === window.id)) {
+        && Number.isInteger(window.id)) {
         const [tab] = await api.tabs.query({ active: true, windowId: window.id });
         if (revision !== domainRevision || !liveState()?.tracking || !hasConsent) return;
         if (tab && !tab.incognito) domain = websiteHostname(tab.url);
@@ -149,6 +156,7 @@ export function startBridge(api, clock = globalThis, now = Date.now) {
     if (lastReported) publishDomain(null);
     state = null;
     clock.clearTimeout(leaseTimer);
+    void Promise.resolve(api.alarms.clear?.(leaseAlarm)).catch(() => {});
     syncBlockingRule();
     updateTitle();
   }
@@ -166,6 +174,11 @@ export function startBridge(api, clock = globalThis, now = Date.now) {
 
   function receive(message) {
     if (message?.type !== "state") return;
+    if (message.connected === false) {
+      advertisedLease = null;
+      clearState();
+      return;
+    }
     const receivedAt = now();
     if (!Number.isFinite(message.expiresAt) || message.expiresAt <= receivedAt) {
       clearState();
@@ -232,6 +245,7 @@ export function startBridge(api, clock = globalThis, now = Date.now) {
   function connect() {
     clock.clearTimeout(reconnectTimer);
     reconnectTimer = undefined;
+    void Promise.resolve(api.alarms.clear?.(reconnectAlarm)).catch(() => {});
     if (port) return;
     try {
       const connection = api.runtime.connectNative(nativeHost);
@@ -266,13 +280,15 @@ export function startBridge(api, clock = globalThis, now = Date.now) {
     }
   });
   api.tabs.onActivated.addListener(reportActiveTab);
+  api.tabs.onAttached?.addListener(reportActiveTab);
   api.tabs.onRemoved.addListener(reportActiveTab);
   api.tabs.onReplaced?.addListener(reportActiveTab);
   api.tabs.onUpdated.addListener((_id, changes, tab) => {
-    if (liveState()?.tracking && hasConsent && tab.active && "url" in changes) void reportActiveTab();
+    if (liveState()?.tracking && hasConsent && tab?.active && "url" in changes) void reportActiveTab();
   });
   api.permissions.onAdded.addListener(refreshConsent);
   api.permissions.onRemoved.addListener(() => {
+    ++domainRevision;
     hasConsent = false;
     if (liveState()?.tracking) publishDomain(null);
     void refreshConsent();

@@ -27,7 +27,6 @@ struct DashboardView: View {
         .id(model.selectedPage)
         .formStyle(.grouped)
         .toggleStyle(.switch)
-        .frame(maxWidth: 820)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

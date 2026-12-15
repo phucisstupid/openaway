@@ -4,9 +4,12 @@ OpenAway has two Swift Package Manager targets and no external dependencies.
 
 ## Timer engine
 
-`OpenAwayCore` depends only on Foundation. `AppSettings` owns the version-tolerant
-Codable preferences and validates ranges. `BreakEngine` is a value-type state
-machine with four phases: focusing, preparing, resting, and paused.
+`OpenAwayCore` depends only on Foundation. `AppSettings`, `BreakSchedule`, and
+`ScreenTimeLog` own version-tolerant Codable decoding (using per-field
+`decodeIfPresent` defaults plus `LossyArray`/`LossyDictionary`/`LossyPairDictionary`
+helpers so a single corrupt entry does not drop valid sibling data) and validate ranges.
+`BreakEngine` is a value-type state machine with four phases: focusing, preparing,
+resting, and paused.
 
 The engine accepts an explicit date for every transition. Active timers use a
 deadline, rather than subtracting one second for each callback. A late callback
@@ -19,9 +22,9 @@ late callback. `tick` and `resume` accept an `allowAutomaticBreak` input from th
 host. At zero, preparing remains active until that input allows a break; only then
 does the full rest duration begin. Explicit manual breaks bypass this gate.
 
-Transitions return events for heads-up, break start, and break end. Incomplete
-breaks are recorded separately from completed breaks. Only completed short breaks
-advance the longer-break cadence. New profiles and Reset to Defaults use
+Transitions return events for heads-up, break start, and break end. Incomplete breaks are recorded separately from completed breaks. Only completed short breaks
+advance the longer-break cadence. Editing the eye-break interval in settings preserves
+any active focus snooze extension above the prior interval. New profiles and Reset to Defaults use
 20-second eye breaks every 20 minutes. Automatic long breaks are opt-in.
 Saved long-break choices are preserved, including the original enabled default
 for preferences that predate the switch. Custom and planned breaks record their source
@@ -30,10 +33,10 @@ of windows, system idle time, sound, or persistence.
 
 ## Application model
 
-`AppModel` runs on the main actor. A half-second pulse advances active timers and
-publishes engine state only when the countdown second or phase changes, avoiding
-redundant updates across every observed view. The timer has 50 milliseconds of
-tolerance for wakeup coalescing. While paused, it checks for resume conditions and
+`AppModel` runs on the main actor. A half-second timer scheduled on the main run
+loop's `.common` mode advances active timers and publishes engine state only when
+the countdown second or phase changes, avoiding redundant updates across every
+observed view. The timer has 50 milliseconds of tolerance for wakeup coalescing. While paused, it checks for resume conditions and
 reminder expiry without publishing unchanged engine state. Day or calendar changes
 still refresh Activity while paused. It converts system conditions into pause reasons,
 with system/display sleep, screen lock, an explicit stop, a manual pause, and
@@ -65,7 +68,14 @@ occurrence. A plan takes priority when it falls before the regular focus
 deadline or up to five minutes after it. Only the selected break gets a warning.
 The scheduler checks from the previous active pulse, allowing up to five seconds
 for a late callback. It starts at the current time after launch or resume, so
-missed breaks never queue. The last handled day for each plan is stored locally
+missed breaks never queue, while boundary transitions (such as work hours opening
+or a timed manual pause expiring across a minute edge) briefly carry forward the
+prior pulse timestamp within two seconds so an exact-minute plan still triggers.
+`BreakPlanner` schedules at most one local-time occurrence per day and plan,
+taking the first pass on a fall-back hour and shifting same-day nonexistent
+spring-forward times forward to the next valid hour (for example `02:30` to
+`03:30` or `00:30` to `01:30`), skipping only if the transition crosses onto
+another calendar day. The last handled day for each plan is stored locally
 to avoid repeating the occurrence after relaunch.
 
 Take an Eye Break always starts a short eye break. Break Options includes a separate
@@ -93,7 +103,7 @@ OpenAway receives local Apple events through Cocoa Scripting. Its AppleScript
 dictionary declares `turn reminders on`, `turn reminders off`, `restart routine`,
 `take next break`, `take long break`, `take custom break duration 60 message "Walk"`,
 `pause reminders` (optionally `duration 900`), `resume reminders`,
-`delay next break duration 300`, and `show settings`. Durations are in seconds.
+`delay next break duration 300`, `skip upcoming break`, and `show settings`. Durations are in seconds.
 The commands use the same application model and allowance rules as the menu.
 
 ### Automatic pauses
@@ -110,15 +120,19 @@ Calendar pause is opt-in. EventKit needs macOS Calendar access to read event
 times, availability, attendance, and calendar identifiers. The app does not
 change events or save event data. Full-day, free, canceled, and declined events
 are ignored. Users can limit the pause to accepted events or selected calendars.
-Calendar queries run off the main actor, and the app checks the cached time
-ranges against the current clock between refreshes.
+Calendar queries run off the main actor, `EKEventStoreChanged` notifications
+invalidate the cached busy ranges, and the app checks the cached time
+ranges against the current clock between refreshes. When limiting pauses to accepted
+events, events without a resolved organizer or participant status are treated
+conservatively rather than dropped.
 
 The OpenAway Breaks Focus filter pauses breaks for an individual macOS Focus.
 Automation can also require a Focus that explicitly enables breaks before running
-the timer.
+the timer. `AppModel` reloads Focus filter state on launch, activation, wake or
+unlock, periodic refreshes, and live `FocusPauseIntent.onChange` callbacks.
 Full Xcode builds embed App Intents metadata in the app bundle. A Command Line
-Tools build can use the timer without that metadata and omits the Focus setup
-text in settings. The optional delay after an activity-based pause applies when
+Tools build can use the timer without that metadata and hides the Focus section
+in Automation settings. The optional delay after an activity-based pause applies when
 an automatic break is already pending. Wellness Reminders can separately
 allow blink and posture reminders during activity-based pauses. Idle settings
 can require a longer period away before resetting the focus timer. The current
@@ -130,8 +144,9 @@ Recording Mode is available in Automation. Enable it before
 recording or sharing to suspend the current timer, hide break windows and
 reminder panels, and stop reminder sounds. Other pause reasons remain in effect
 when Recording Mode ends. The display mirroring option uses the public Quartz
-display configuration and refreshes when macOS reports a configuration change.
-It pauses reminders while a display is a member of a hardware or software
+display configuration (`CGGetOnlineDisplayList` and `CGDisplayIsInMirrorSet`) and
+refreshes when `DisplayConfigurationObserver` receives a macOS display
+reconfiguration callback. It pauses reminders while a display is a member of a hardware or software
 mirroring set. [Quartz display mirroring](https://developer.apple.com/documentation/coregraphics/cgdisplayisinmirrorset(_:)).
 
 Recorders and other local automations can send a name and active state through
@@ -193,8 +208,9 @@ active display. Overlay windows join Spaces and support native full-screen apps.
 Two distinct Escape presses within two seconds skip a regular break from a focused break
 window. In-window buttons also provide Skip and Snooze when available.
 If a break is held after its countdown, End Break confirms the completed rest
-and starts the next focus interval. The prior application is restored when
-appropriate, and changes to display configuration rebuild break windows.
+and starts the next focus interval. On macOS 14+, the overlay cooperatively yields
+activation before restoring the prior application when appropriate, and changes
+to display configuration rebuild break windows.
 New break windows, including previews, fade in together over 0.55 seconds with an
 ease-in/ease-out curve. A main-run-loop timer sets window opacity from elapsed time.
 Reduce Motion uses a brief 0.12-second opacity fade.
@@ -233,12 +249,13 @@ preferred hour format. It updates every minute, independently of the break
 countdown, including in previews. Available actions and
 the Escape hint sit at the bottom. The app requests VoiceOver announcements for
 reminders, break transitions, and the prompt to press Escape again. An active
-`NSVisualEffectView` with `behindWindow` blending shows
-the blurred desktop through the clear window. In Image mode the imported picture
+`NSVisualEffectView` with `behindWindow` blending and a pinned `.darkAqua`
+appearance shows the blurred desktop through the clear window so foreground text
+stays legible even under Light mode. In Image mode the imported picture
 fills the window.
 The reminder panel leaves keyboard focus with the foreground application.
 Blink and posture reminders are opt-in. Their panels pair a short prompt with
-a static SF Symbol. They let clicks pass through and follow
+a static SF Symbol (`figure.seated.side` on macOS 14+, falling back to `figure.stand` on macOS 13). They let clicks pass through and follow
 the pointer by default. A visible wellness card stays beside the pointer, flips
 at screen edges, and stays within the pointer display's visible area. Tracking
 stays active through the opacity fade and stops when the panel hides. Blink and
@@ -255,8 +272,8 @@ share one Wellness Reminders volume setting.
 The advance break popup stays at the top center during the warning and wait.
 Reminder symbols and instructions use the system foreground color for contrast
 over the desktop. The three snooze choices share a native control group beside
-Start Now. Reminder panels use system glass on macOS 26+, regular material on
-older versions, and a solid background with Reduce Transparency. They never
+Start Now, which uses the prominent `BreakButtonStyle`. Reminder panels use system glass on macOS 26+, regular material on
+older versions, and a solid background with a hairline border under Reduce Transparency. They never
 take keyboard focus. A borderless panel derives its corners from the padded
 symbol or action row. On macOS 26+ the glass follows this container with
 SwiftUI concentric corners. Full-screen break actions share a glass container and
@@ -340,9 +357,9 @@ duration and status. The final group contains Clear History…, which requires
 destructive confirmation and is disabled when history is empty.
 The window opens at 740 points wide, with a default
 height of up to 780 points, bounded by the screen's available area. Restored windows
-use their saved size and position. Native
-resizing remains available, with a 740-point minimum window width and a 522-point
-minimum detail width.
+use their saved size and position, and reopening a miniaturized dashboard restores it cleanly. Native
+resizing remains available, with a 740-point minimum window width, a 500-point
+minimum height, and a 522-point minimum detail width.
 The selected sidebar
 row identifies the current section without a repeated header in the detail pane.
 The sidebar, settings pages, and Activity remain scrollable; compact About centers
@@ -350,8 +367,9 @@ its content in the full detail pane. General and Activity use the system scroll
 indicator. Reset to Defaults is the final option in General and preserves break history.
 Liquid Glass uses the system glassEffect/button APIs on macOS 26+, with native
 material/control fallbacks. SwiftUI views observe `AppModel`. Surface styles and background renderers
-live in `Theme.swift`. Custom message editing uses a draft committed on submission
-or focus loss, so validation does not interfere with typing spaces.
+live in `Theme.swift`. Custom message editing uses a draft committed on submission,
+focus loss, or disappearance, and syncs on external setting changes or resets so
+validation does not interfere with typing spaces.
 Closing the dashboard commits field editing and releases its SwiftUI controllers
 and content. Reopening rebuilds the views in the same native window, preserving
 its position and selected page.
@@ -365,12 +383,16 @@ Mac desktop where macOS supports desktop widgets. After installing and opening
 the app, add OpenAway Timer from the system's Edit Widgets gallery. Clicking it
 opens General. [Apple documents WidgetKit placement on Mac](https://developer.apple.com/documentation/widgetkit/widgetfamily/systemsmall).
 
-OpenAway writes the widget's state and absolute countdown deadline to one local
+OpenAway writes the widget's state and absolute countdown deadline (clearing the
+deadline for statuses where `showsCountdown` is false) to one local
 JSON file when those values change. The widget and menu use the planned time
-when a planned break takes priority over the focus timer. WidgetKit draws the countdown dynamically
+when a planned break takes priority over the focus timer. `BreakWidgetPublisher`
+bypasses transient write retry backoff on phase transitions and resets backoff
+when stopping at termination. WidgetKit draws the countdown dynamically
 and refreshes on its timeline schedule. An elapsed timeline entry asks the user
-to open the timer until fresh state arrives. The extension is sandboxed and can
-read only the shared snapshot outside its container. The build script compiles
+to open the timer until fresh state arrives. The extension is sandboxed, can read only the shared snapshot outside its
+container (bounded to 64 KB), and falls back to unavailable on unreadable or
+oversized files. The build script compiles
 and signs the extension for each architecture in the containing app. Widget
 gallery discovery depends on macOS registering the installed bundle.
 
@@ -383,7 +405,10 @@ metadata processor bundle discoverable Spotlight, Shortcuts, and Focus metadata.
 Command Line Tools builds retain the native app and omit this generated metadata.
 
 An optional local shortcut can run when a real break starts or ends. OpenAway
-passes its name as an argument to macOS's Shortcuts command. A test run is available
+passes its name as an argument to macOS's Shortcuts command with a 30-second
+timeout so a stalled shortcut terminates and never locks subsequent runs;
+`AppModel.stop()` cancels any in-flight shortcut processes via
+`BreakShortcutRunner.cancelAll()` on shutdown. A test run is available
 under Apple Shortcuts in Automation. Previews never run those automations. A held break runs
 its end automation when the user ends it.
 
@@ -392,6 +417,9 @@ its end automation when the user ends it.
 The Browser settings in Automation register OpenAway's native messaging connection
 for Chrome, Chromium, Brave, Edge, or Firefox. Keep OpenAway at its installed
 path. Connect registers the chosen browser and reveals the bundled files.
+`BrowserConnection` checks both the native-messaging manifest and whether the
+generated shell wrapper still executes `Bundle.main.executableURL`; if OpenAway
+has moved, `BrowserRegistrationStatus` prompts to reconnect.
 In Chromium-based browsers, open the extensions manager, enable developer mode,
 and use Load unpacked. Firefox supports a temporary load through `about:debugging`
 using the bundled `manifest.json`; the temporary extension needs to be loaded again
@@ -399,7 +427,10 @@ after a browser restart. If OpenAway moves, remove and register the connection a
 
 Website tracking is opt-in in OpenAway and requires the optional browser permission
 granted through the extension toolbar button. The extension sends only the hostname
-of the active tab in a focused regular browser window. OpenAway matches the report
+of the active tab in a focused regular browser window (falling back to
+`windows.getLastFocused()` if a cached window ID is missing or unfocused) along
+with a `changedAt` timestamp so multiple profiles resolve to the latest focused
+change. OpenAway matches the report
 to the current foreground browser and aggregates eligible focused time per domain.
 It stores no URLs, paths, page titles, or page content. Website totals follow the
 same retention and confirmed history deletion as other Activity data.
@@ -409,21 +440,37 @@ rules to new top-level navigations for the configured domains and their subdomai
 during an active real break. It leaves already-open pages alone. Preview, pause,
 skip, and end transitions clear blocking. The rules are session-scoped, and a
 missing or expired OpenAway heartbeat clears them. Browser connections run over
-local native message pipes without a network service.
+local native message pipes without a network service, with bounded framing
+(`BrowserNativeMessage` limits inbound reads to 4 KB and outbound frames to
+1 MB); `BrowserBridge` skips periodic bridge file writes when no browser is
+registered.
 
 ## Verification
 
-The XCTest suite exercises the pure core with synthetic dates. `test-core.sh`
-executes those same test bodies with a Foundation assertion adapter when the
-installed Command Line Tools do not include XCTest. It fails on any assertion
-or undiscoverable test class; it is not a general-purpose XCTest replacement.
+The XCTest suite exercises the pure core with synthetic dates. When Command Line
+Tools do not include XCTest, `test-core.sh` compiles `OpenAwayCore` with
+`-enable-testing` alongside a Foundation `XCTest` shim module (`setUp`/`tearDown`,
+`setUpWithError`/`tearDownWithError`, and standard assertions) and compiles
+`Tests/OpenAwayCoreTests/` as separate source files in a compiled
+`OpenAwayCoreTests` test module (matching SwiftPM file-private isolation) with
+real `#filePath`/`#line` diagnostics. It is a scoped runner for those test files
+rather than a full XCTest replacement.
 
-The bundled executable's `--smoke-test` checks the app model with transient
-settings and history, then exits before the AppKit event loop starts.
-`--smoke-test --show-windows` also checks real dashboard, reminder, and overlay
-lifecycles, including initial keyboard focus and preview expiry. It
-checks break entrance fades and dismissal during the transition, and simulates
-sleep, lock, and foreground exclusion transitions. ActivityMonitor uses
+The bundled executable's `--smoke-test` runs `AppModel.smokeTestFailures()`
+with transient settings and history before starting `NSApplication`, exercising
+timer, schedule, midnight-rollover, lockout, natural-break, pause, wellness, and
+reset checks alongside break image import, `BrowserBridge.smokeCheck()`,
+`BreakSoundPlayer.smokeCheck()`, `ActivityMonitor.smokeCheck()`,
+`BreakWidgetPublisher.smokeCheck()`, `CalendarPauseMonitor.smokeCheck()`,
+bundled `OpenAwayScriptCommand.smokeCheck()`, `ScreenTimeTracker` persistence
+and pruning, and `BreakWidgetSnapshot` state. `--smoke-test --show-windows` additionally
+exercises live dashboard window sizing, full-height sidebar layout, controller
+release, status menu updates and no-op KVO suppression, global hot keys,
+AppleScript commands, pixel-rendered break images and CIImage blur contrast,
+pointer-following and fixed-position wellness cards, five-second warning and
+three-second idle wait, preview and real break transitions (display selection,
+entrance fades, double-Escape confirmation, pause/sleep/lock hiding and restore,
+foreground app exclusion), and strict lockout presentation. ActivityMonitor uses
 passive CoreAudio/AVFoundation metadata; video classification
 is an audio-based heuristic: muted video can be missed, while browser audio can
 pause reminders. The floating
@@ -431,28 +478,46 @@ reminder panel fades/slides without activation and honors Reduce Motion.
 Interactive smoke previews (`--smoke-test --interactive`) keep the half-second pulse and fade animations running
 so reminders expire as they do in normal use.
 
+GitHub Actions (`checks.yml`) verifies `swift-format lint --strict`, the
+staged-content checks in `scripts/test-hooks.sh`, and Swift 6 concurrency
+(both SwiftPM targets including tests and `OpenAwayWidget`) on `macos-26`,
+alongside `scripts/test-release.rb`, Node browser extension checks
+(`node --check` and `bridge.test.mjs`), `swift test`, `scripts/test-core.sh`,
+`scripts/build-app.sh`, and background `--smoke-test` across `macos-14` and
+`macos-26`.
+
 Actual multi-monitor hardware behavior and
 login-item approval still need manual validation on supported macOS versions.
 
 ## Releases
 
-The shared build script renders `scripts/make-icon.swift` into a temporary iconset
+The shared build script passes `-platform_version` explicitly so SwiftPM
+stamps the active macOS SDK version into `LC_BUILD_VERSION` (required for
+macOS 26+ Liquid Glass adoption) and verifies that SDK version on every slice.
+It renders `scripts/make-icon.swift` into a temporary iconset
 and ICNS file, then bundles the ICNS before signing. Local and GitHub release
 builds generate the same icon from source; generated icon files stay out of Git.
 Release archive verification requires a nonempty bundled icon.
 
-`release.yml` checks out the explicit tag ref, verifies its version, and tests the app on `macos-26`. It uses
-`./scripts/build-app.sh` for a native arm64 build, verifies its architecture and
-signature, and names the archive `OpenAway-macos-arm64.zip`. It then runs the
-same script with `--universal` to produce `OpenAway-macos-universal.zip` and
+`release.yml` checks out the explicit tag ref, verifies its version, and runs
+`swift test` and the browser extension checks on `macos-26`. It uses
+`./scripts/build-app.sh` for a native arm64 build, verifies `AppIcon.icns`,
+`Metadata.appintents/extract.actionsdata`, `OpenAwayWidget.appex` (version,
+build, architecture, and codesign), linked `LC_BUILD_VERSION` SDK, strict
+bundle signature, architecture, and
+background `--smoke-test` on the extracted app, and names the archive
+`OpenAway-macos-arm64.zip`. It then runs the
+same script with `--universal`, verifies both arm64 and x86_64 slices and linked
+SDK versions across the app and widget alongside `--smoke-test`, and
 publishes both ZIPs with their SHA256 files.
 A separate `create-dmg` job downloads and verifies the universal ZIP, then uses
 the latest published `create-dmg/create-dmg` release, resolved at packaging time,
 to package the same ad-hoc signed app in
 `OpenAway-macos-universal.dmg`. The shell tool receives a staging folder containing
-only the app; it sets a Finder layout with the app and an Applications shortcut.
+only the app (omitting `--hide-extension` so Finder metadata never breaks the
+ad-hoc signature); it sets a Finder layout with the app and an Applications shortcut.
 It verifies the mounted signature,
-arm64/x86_64 architectures, and Applications link before uploading the DMG and
+arm64/x86_64 architectures, `diff -qr` equality against the staged app, and Applications link before uploading the DMG and
 its SHA256 without overwriting existing assets. A `dmg_only` manual dispatch adds
 these assets to an existing release without rebuilding or replacing the ZIP.
 Recovery accepts the legacy `OpenAway-macos.zip` name and refuses to overwrite

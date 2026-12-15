@@ -47,6 +47,11 @@ jobs:
           [[ "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" == "$(git rev-parse HEAD)" ]] || exit 1
       - name: Test timer behavior
         run: swift test
+      - name: Test browser extension
+        run: |
+          set -euo pipefail
+          node --check BrowserExtension/background.js
+          node --test Tests/BrowserExtensionTests/bridge.test.mjs
       - name: Build arm64 app and icon
         run: |
           set -euo pipefail
@@ -59,11 +64,24 @@ jobs:
           VERIFY_DIR=$(mktemp -d)
           trap 'rm -rf "$VERIFY_DIR"' EXIT
           ditto -x -k dist/OpenAway-macos-arm64.zip "$VERIFY_DIR"
-          APP_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$VERIFY_DIR/OpenAway.app/Contents/Info.plist")
+          APP_BUNDLE="$VERIFY_DIR/OpenAway.app"
+          WIDGET_BUNDLE="$APP_BUNDLE/Contents/PlugIns/OpenAwayWidget.appex"
+          APP_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_BUNDLE/Contents/Info.plist")
+          APP_BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_BUNDLE/Contents/Info.plist")
           [[ "$RELEASE_TAG" == "v$APP_VERSION" ]] || exit 1
-          test -s "$VERIFY_DIR/OpenAway.app/Contents/Resources/AppIcon.icns"
-          codesign --verify --deep --strict "$VERIFY_DIR/OpenAway.app"
-          [[ "$(lipo -archs "$VERIFY_DIR/OpenAway.app/Contents/MacOS/OpenAway")" == arm64 ]] || exit 1
+          test -s "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+          test -s "$APP_BUNDLE/Contents/Resources/Metadata.appintents/extract.actionsdata"
+          test -d "$WIDGET_BUNDLE"
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$WIDGET_BUNDLE/Contents/Info.plist")" == "$APP_VERSION" ]] || exit 1
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$WIDGET_BUNDLE/Contents/Info.plist")" == "$APP_BUILD" ]] || exit 1
+          [[ "$(lipo -archs "$WIDGET_BUNDLE/Contents/MacOS/OpenAwayWidget")" == arm64 ]] || exit 1
+          codesign --verify --strict "$WIDGET_BUNDLE"
+          codesign --verify --deep --strict "$APP_BUNDLE"
+          [[ "$(lipo -archs "$APP_BUNDLE/Contents/MacOS/OpenAway")" == arm64 ]] || exit 1
+          EXPECTED_SDK="$(xcrun --sdk macosx --show-sdk-version)"
+          [[ "$EXPECTED_SDK" == *.* ]] || EXPECTED_SDK="$EXPECTED_SDK.0"
+          [[ "$(otool -arch arm64 -l "$APP_BUNDLE/Contents/MacOS/OpenAway" | awk '/cmd LC_BUILD_VERSION/{f=1} f && $1=="sdk"{print $2; exit}')" == "$EXPECTED_SDK" ]] || exit 1
+          "$APP_BUNDLE/Contents/MacOS/OpenAway" --smoke-test
           cd dist
           shasum -a 256 OpenAway-macos-arm64.zip > OpenAway-macos-arm64.zip.sha256
           shasum -a 256 -c OpenAway-macos-arm64.zip.sha256
@@ -75,10 +93,28 @@ jobs:
           VERIFY_DIR=$(mktemp -d)
           trap 'rm -rf "$VERIFY_DIR"' EXIT
           ditto -x -k dist/OpenAway-macos-universal.zip "$VERIFY_DIR"
-          test -s "$VERIFY_DIR/OpenAway.app/Contents/Resources/AppIcon.icns"
-          codesign --verify --deep --strict "$VERIFY_DIR/OpenAway.app"
-          lipo "$VERIFY_DIR/OpenAway.app/Contents/MacOS/OpenAway" -verify_arch arm64
-          lipo "$VERIFY_DIR/OpenAway.app/Contents/MacOS/OpenAway" -verify_arch x86_64
+          APP_BUNDLE="$VERIFY_DIR/OpenAway.app"
+          WIDGET_BUNDLE="$APP_BUNDLE/Contents/PlugIns/OpenAwayWidget.appex"
+          APP_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_BUNDLE/Contents/Info.plist")
+          APP_BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_BUNDLE/Contents/Info.plist")
+          [[ "$RELEASE_TAG" == "v$APP_VERSION" ]] || exit 1
+          test -s "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+          test -s "$APP_BUNDLE/Contents/Resources/Metadata.appintents/extract.actionsdata"
+          test -d "$WIDGET_BUNDLE"
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$WIDGET_BUNDLE/Contents/Info.plist")" == "$APP_VERSION" ]] || exit 1
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$WIDGET_BUNDLE/Contents/Info.plist")" == "$APP_BUILD" ]] || exit 1
+          lipo "$WIDGET_BUNDLE/Contents/MacOS/OpenAwayWidget" -verify_arch arm64
+          lipo "$WIDGET_BUNDLE/Contents/MacOS/OpenAwayWidget" -verify_arch x86_64
+          codesign --verify --strict "$WIDGET_BUNDLE"
+          codesign --verify --deep --strict "$APP_BUNDLE"
+          lipo "$APP_BUNDLE/Contents/MacOS/OpenAway" -verify_arch arm64
+          lipo "$APP_BUNDLE/Contents/MacOS/OpenAway" -verify_arch x86_64
+          EXPECTED_SDK="$(xcrun --sdk macosx --show-sdk-version)"
+          [[ "$EXPECTED_SDK" == *.* ]] || EXPECTED_SDK="$EXPECTED_SDK.0"
+          for ARCH in arm64 x86_64; do
+            [[ "$(otool -arch "$ARCH" -l "$APP_BUNDLE/Contents/MacOS/OpenAway" | awk '/cmd LC_BUILD_VERSION/{f=1} f && $1=="sdk"{print $2; exit}')" == "$EXPECTED_SDK" ]] || exit 1
+          done
+          "$APP_BUNDLE/Contents/MacOS/OpenAway" --smoke-test
           cd dist
           shasum -a 256 OpenAway-macos-universal.zip > OpenAway-macos-universal.zip.sha256
           shasum -a 256 -c OpenAway-macos-universal.zip.sha256
@@ -87,6 +123,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
           RELEASE_NOTES=$(git for-each-ref --format='%(contents)' "refs/tags/$RELEASE_TAG")
           gh release create "$RELEASE_TAG" \
             dist/OpenAway-macos-arm64.zip dist/OpenAway-macos-arm64.zip.sha256 \

@@ -47,16 +47,16 @@ public struct BreakPresentationSettings: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         self.init()
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        if let rawTimer = try values.decodeIfPresent(String.self, forKey: .timer) {
+        if let rawTimer = try? values.decodeIfPresent(String.self, forKey: .timer) {
             timer = Timer(rawValue: rawTimer) ?? timer
         }
-        showsClock = try values.decodeIfPresent(Bool.self, forKey: .showsClock) ?? showsClock
-        showsTitle = try values.decodeIfPresent(Bool.self, forKey: .showsTitle) ?? showsTitle
-        longBreakMessage = try values.decodeIfPresent(String.self, forKey: .longBreakMessage) ?? longBreakMessage
-        display = try values.decodeIfPresent(String.self, forKey: .display) ?? display
-        holdUntilEnded = try values.decodeIfPresent(Bool.self, forKey: .holdUntilEnded) ?? holdUntilEnded
+        showsClock = (try? values.decodeIfPresent(Bool.self, forKey: .showsClock)) ?? showsClock
+        showsTitle = (try? values.decodeIfPresent(Bool.self, forKey: .showsTitle)) ?? showsTitle
+        longBreakMessage = (try? values.decodeIfPresent(String.self, forKey: .longBreakMessage)) ?? longBreakMessage
+        display = (try? values.decodeIfPresent(String.self, forKey: .display)) ?? display
+        holdUntilEnded = (try? values.decodeIfPresent(Bool.self, forKey: .holdUntilEnded)) ?? holdUntilEnded
         strictLockoutEnabled =
-            try values.decodeIfPresent(Bool.self, forKey: .strictLockoutEnabled) ?? strictLockoutEnabled
+            (try? values.decodeIfPresent(Bool.self, forKey: .strictLockoutEnabled)) ?? strictLockoutEnabled
         normalize()
         if longBreakMessage == Self.defaultLongBreakMessage || longBreakMessage == "Time to stretch.",
             let legacy = try? decoder.container(keyedBy: LegacyTitleKey.self),
@@ -92,14 +92,14 @@ public struct BreakSoundSettings: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         self.init()
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        if let rawPair = try values.decodeIfPresent(String.self, forKey: .pair) {
+        if let rawPair = try? values.decodeIfPresent(String.self, forKey: .pair) {
             pair = Pair(rawValue: rawPair) ?? pair
         }
-        playsStart = try values.decodeIfPresent(Bool.self, forKey: .playsStart) ?? playsStart
-        playsEnd = try values.decodeIfPresent(Bool.self, forKey: .playsEnd) ?? playsEnd
-        volume = try values.decodeIfPresent(Double.self, forKey: .volume) ?? volume
-        customStartName = try values.decodeIfPresent(String.self, forKey: .customStartName)
-        customEndName = try values.decodeIfPresent(String.self, forKey: .customEndName)
+        playsStart = (try? values.decodeIfPresent(Bool.self, forKey: .playsStart)) ?? playsStart
+        playsEnd = (try? values.decodeIfPresent(Bool.self, forKey: .playsEnd)) ?? playsEnd
+        volume = (try? values.decodeIfPresent(Double.self, forKey: .volume)) ?? volume
+        customStartName = try? values.decodeIfPresent(String.self, forKey: .customStartName)
+        customEndName = try? values.decodeIfPresent(String.self, forKey: .customEndName)
         normalize()
     }
 }

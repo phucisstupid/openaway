@@ -1,8 +1,9 @@
 import Foundation
 import OpenAwayCore
 
-struct BrowserBridgeState: Codable {
+struct BrowserBridgeState: Codable, Equatable {
     var type = "state"
+    var connected = true
     let tracking: Bool
     let blocking: Bool
     var blockAll = false
@@ -11,19 +12,20 @@ struct BrowserBridgeState: Codable {
 
     func isCurrent(at date: Date) -> Bool {
         let remaining = expiresAt - date.timeIntervalSince1970 * 1_000
-        return type == "state" && remaining > 0 && remaining <= 8_000
+        return type == "state" && connected && remaining > 0 && remaining <= 8_000
     }
 }
 
 extension BrowserBridgeState {
     private enum CodingKeys: String, CodingKey {
-        case type, tracking, blocking, blockAll, domains, expiresAt
+        case type, connected, tracking, blocking, blockAll, domains, expiresAt
     }
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         self.init(
             type: try values.decode(String.self, forKey: .type),
+            connected: try values.decodeIfPresent(Bool.self, forKey: .connected) ?? true,
             tracking: try values.decode(Bool.self, forKey: .tracking),
             blocking: try values.decode(Bool.self, forKey: .blocking),
             blockAll: try values.decodeIfPresent(Bool.self, forKey: .blockAll) ?? false,
@@ -32,9 +34,25 @@ extension BrowserBridgeState {
     }
 }
 
+struct BrowserHostHeartbeat: Codable, Equatable {
+    let expiresAt: Double
+
+    func isCurrent(at date: Date) -> Bool {
+        let remaining = expiresAt - date.timeIntervalSince1970 * 1_000
+        return remaining > 0 && remaining <= 8_000
+    }
+}
+
 struct BrowserDomainReport: Codable {
     let date: Date
     let hostname: String
+    let changedAt: Date?
+
+    init(date: Date, hostname: String, changedAt: Date? = nil) {
+        self.date = date
+        self.hostname = hostname
+        self.changedAt = changedAt
+    }
 }
 
 struct BrowserBridgeFiles {
@@ -42,6 +60,7 @@ struct BrowserBridgeFiles {
 
     let directory: URL
     var state: URL { directory.appendingPathComponent("state.json") }
+    var host: URL { directory.appendingPathComponent("host.json") }
 
     init(applicationSupport: URL = Self.applicationSupport) {
         self.init(dataDirectory: applicationSupport.appendingPathComponent("org.openaway.OpenAway", isDirectory: true))
@@ -58,6 +77,13 @@ struct BrowserBridgeFiles {
 
     func wrapper(for browser: SupportedBrowser) -> URL {
         directory.appendingPathComponent("openaway-\(browser.rawValue)")
+    }
+
+    var hasRegisteredBrowser: Bool {
+        guard FileManager.default.fileExists(atPath: directory.path) else { return false }
+        return SupportedBrowser.allCases.contains {
+            FileManager.default.isExecutableFile(atPath: wrapper(for: $0).path)
+        }
     }
 
     func report(for browser: SupportedBrowser, connection: UUID) -> URL {
@@ -95,6 +121,7 @@ final class BrowserBridge {
     private let files: BrowserBridgeFiles?
     private var lastState: BrowserBridgeState?
     private var lastWrite = Date.distantPast
+    private var lastHostWrite = Date.distantPast
     private var lastCleanup = Date.distantPast
     private var checkedInactiveState = false
 
@@ -107,17 +134,43 @@ final class BrowserBridge {
         strict: Bool = false, strictDeadline: Date? = nil, now: Date = Date()
     ) {
         guard let files else { return }
-        let tracking = preferences.tracksDomains && tracksScreenTime
-        let domains = preferences.blocksDomains ? preferences.blockedDomains : []
-        let blockAll = resting && strict && (strictDeadline.map { $0 > now } ?? true)
-        guard tracking || !domains.isEmpty || blockAll else {
-            if !checkedInactiveState || lastState != nil {
-                stop()
+        guard files.hasRegisteredBrowser else {
+            if lastState != nil || lastHostWrite != .distantPast || !checkedInactiveState {
+                try? FileManager.default.removeItem(at: files.state)
+                try? FileManager.default.removeItem(at: files.host)
+                lastState = nil
+                lastWrite = .distantPast
+                lastHostWrite = .distantPast
                 checkedInactiveState = true
+                clearReports()
             }
             return
         }
-        let blocking = resting && !domains.isEmpty
+        let tracking = preferences.tracksDomains && tracksScreenTime
+        let blocking = resting && preferences.blocksDomains && !preferences.blockedDomains.isEmpty
+        let domains = blocking ? preferences.blockedDomains : []
+        let blockAll = resting && strict && (strictDeadline.map { $0 > now } ?? true)
+        guard tracking || blocking || blockAll else {
+            let hadState = lastState != nil || !checkedInactiveState
+            if hadState || abs(now.timeIntervalSince(lastHostWrite)) >= 2 {
+                let heartbeat = BrowserHostHeartbeat(expiresAt: now.addingTimeInterval(6).timeIntervalSince1970 * 1_000)
+                do {
+                    try files.prepare()
+                    try BrowserBridgeFiles.write(heartbeat, at: files.host)
+                    lastHostWrite = now
+                } catch {
+                    lastHostWrite = .distantPast
+                }
+            }
+            if hadState {
+                let shouldClearReports = lastState?.tracking != false || !checkedInactiveState
+                try? FileManager.default.removeItem(at: files.state)
+                lastState = nil
+                checkedInactiveState = true
+                if shouldClearReports { clearReports() }
+            }
+            return
+        }
         let heartbeatDeadline = now.addingTimeInterval(6)
         let leaseDeadline = blockAll ? min(heartbeatDeadline, strictDeadline ?? heartbeatDeadline) : heartbeatDeadline
         let expiresAt = leaseDeadline.timeIntervalSince1970 * 1_000
@@ -132,10 +185,19 @@ final class BrowserBridge {
             let shouldClearReports = !tracking && lastState?.tracking != false
             try files.prepare()
             try BrowserBridgeFiles.write(state, at: files.state)
+            if lastHostWrite != .distantPast || FileManager.default.fileExists(atPath: files.host.path) {
+                try? FileManager.default.removeItem(at: files.host)
+            }
             lastState = state
+            checkedInactiveState = false
+            lastHostWrite = .distantPast
             if shouldClearReports { clearReports() }
         } catch {
-            if changed { stop() }
+            if changed {
+                try? FileManager.default.removeItem(at: files.state)
+                lastState = nil
+                clearReports()
+            }
         }
         lastWrite = now
     }
@@ -145,7 +207,7 @@ final class BrowserBridge {
         else {
             return nil
         }
-        if now.timeIntervalSince(lastCleanup) >= 60 {
+        if abs(now.timeIntervalSince(lastCleanup)) >= 60 {
             lastCleanup = now
             for browser in SupportedBrowser.allCases {
                 for url in files.reports(for: browser) {
@@ -160,7 +222,8 @@ final class BrowserBridge {
         }
         return files.reports(for: browser).compactMap { BrowserBridgeFiles.read(BrowserDomainReport.self, at: $0) }
             .filter { abs(now.timeIntervalSince($0.date)) <= 3 }
-            .max { $0.date < $1.date }.flatMap { BrowserDomain.normalize($0.hostname) }
+            .max { ($0.changedAt ?? $0.date) < ($1.changedAt ?? $1.date) }
+            .flatMap { BrowserDomain.normalize($0.hostname) }
     }
 
     func clearReports() {
@@ -171,8 +234,14 @@ final class BrowserBridge {
     }
 
     func stop() {
-        if let files { try? FileManager.default.removeItem(at: files.state) }
+        if let files {
+            try? FileManager.default.removeItem(at: files.state)
+            try? FileManager.default.removeItem(at: files.host)
+        }
         lastState = nil
+        lastWrite = .distantPast
+        lastHostWrite = .distantPast
+        checkedInactiveState = false
         clearReports()
     }
 
@@ -182,12 +251,35 @@ final class BrowserBridge {
         let files = BrowserBridgeFiles(applicationSupport: support)
         let bridge = BrowserBridge(dataDirectory: files.directory.deletingLastPathComponent())
         do {
+            // Publishing without any registered browser creates neither directory nor files.
+            let initialNow = Date()
+            var unregisteredPreferences = BrowserPreferences()
+            unregisteredPreferences.tracksDomains = true
+            bridge.publish(
+                preferences: unregisteredPreferences, tracksScreenTime: false, resting: false, now: initialNow)
+            bridge.publish(
+                preferences: unregisteredPreferences, tracksScreenTime: true, resting: true, strict: true,
+                now: initialNow)
+            guard !files.hasRegisteredBrowser, !FileManager.default.fileExists(atPath: files.directory.path),
+                !FileManager.default.fileExists(atPath: files.host.path),
+                !FileManager.default.fileExists(atPath: files.state.path)
+            else { return false }
+
             for browser in [SupportedBrowser.chrome, .firefox] {
                 try BrowserConnection.register(browser, applicationSupport: support)
-                guard BrowserConnection.isRegistered(browser, applicationSupport: support) else { return false }
+                guard BrowserConnection.isRegistered(browser, applicationSupport: support),
+                    BrowserConnection.registrationStatus(browser, applicationSupport: support) == .connected
+                else { return false }
             }
+            let movedExecutable = support.appendingPathComponent("MovedOpenAway")
+            guard
+                BrowserConnection.registrationStatus(
+                    .chrome, applicationSupport: support, executable: movedExecutable) == .needsReconnect,
+                !BrowserConnection.isRegistered(.chrome, applicationSupport: support, executable: movedExecutable)
+            else { return false }
             try BrowserConnection.unregister(.firefox, applicationSupport: support)
             guard !BrowserConnection.isRegistered(.firefox, applicationSupport: support),
+                BrowserConnection.registrationStatus(.firefox, applicationSupport: support) == .notConnected,
                 BrowserConnection.isRegistered(.chrome, applicationSupport: support)
             else { return false }
             let now = Date()
@@ -195,10 +287,15 @@ final class BrowserBridge {
             preferences.tracksDomains = true
             preferences.blocksDomains = true
             preferences.blockedDomains = ["example.com"]
+            // Focus tracking never serializes blocked domains while blocking is off.
+            bridge.publish(preferences: preferences, tracksScreenTime: true, resting: false, now: now)
+            guard let focusingTracking = BrowserBridgeFiles.read(BrowserBridgeState.self, at: files.state),
+                focusingTracking.tracking, !focusingTracking.blocking, focusingTracking.domains.isEmpty
+            else { return false }
             bridge.publish(preferences: preferences, tracksScreenTime: true, resting: true, now: now)
             guard let onBreak = BrowserBridgeFiles.read(BrowserBridgeState.self, at: files.state),
-                onBreak.tracking && onBreak.blocking && onBreak.domains == ["example.com"], onBreak.isCurrent(at: now),
-                !onBreak.isCurrent(at: now.addingTimeInterval(7))
+                onBreak.connected && onBreak.tracking && onBreak.blocking && onBreak.domains == ["example.com"],
+                onBreak.isCurrent(at: now), !onBreak.isCurrent(at: now.addingTimeInterval(7))
             else { return false }
             let pipe = Pipe()
             try pipe.fileHandleForWriting.write(contentsOf: BrowserNativeMessage.frame(onBreak))
@@ -206,17 +303,30 @@ final class BrowserBridge {
             guard let message = try BrowserNativeMessage.read(from: pipe.fileHandleForReading),
                 try JSONDecoder().decode(BrowserBridgeState.self, from: message).blocking
             else { return false }
-            let report = files.report(for: .chrome, connection: UUID())
-            try BrowserBridgeFiles.write(BrowserDomainReport(date: now, hostname: "example.com"), at: report)
+            let oldProfile = files.report(for: .chrome, connection: UUID())
+            let activeProfile = files.report(for: .chrome, connection: UUID())
+            try BrowserBridgeFiles.write(
+                BrowserDomainReport(
+                    date: now, hostname: "stale.example", changedAt: now.addingTimeInterval(-10)),
+                at: oldProfile)
+            try BrowserBridgeFiles.write(
+                BrowserDomainReport(
+                    date: now.addingTimeInterval(-0.5), hostname: "example.com",
+                    changedAt: now.addingTimeInterval(-1)),
+                at: activeProfile)
             guard bridge.activeDomain(bundleID: SupportedBrowser.chrome.bundleIdentifier, now: now) == "example.com",
                 bridge.activeDomain(bundleID: SupportedBrowser.firefox.bundleIdentifier, now: now) == nil
             else { return false }
             bridge.publish(preferences: preferences, tracksScreenTime: false, resting: false, now: now)
-            guard let focusing = BrowserBridgeFiles.read(BrowserBridgeState.self, at: files.state), !focusing.tracking,
-                !focusing.blocking, !FileManager.default.fileExists(atPath: report.path)
+            guard !FileManager.default.fileExists(atPath: files.state.path),
+                let heartbeat = BrowserBridgeFiles.read(BrowserHostHeartbeat.self, at: files.host),
+                heartbeat.isCurrent(at: now),
+                !FileManager.default.fileExists(atPath: oldProfile.path),
+                !FileManager.default.fileExists(atPath: activeProfile.path)
             else { return false }
             let legacy = Data(#"{"type":"state","tracking":false,"blocking":true,"domains":[],"expiresAt":4000}"#.utf8)
-            guard try !JSONDecoder().decode(BrowserBridgeState.self, from: legacy).blockAll else { return false }
+            let decodedLegacy = try JSONDecoder().decode(BrowserBridgeState.self, from: legacy)
+            guard decodedLegacy.connected && !decodedLegacy.blockAll else { return false }
             preferences = BrowserPreferences()
             let strictDeadline = now.addingTimeInterval(1)
             bridge.publish(preferences: preferences, tracksScreenTime: false, resting: true, strict: true, now: now)
@@ -232,7 +342,23 @@ final class BrowserBridge {
                 strict: true, strictDeadline: strictDeadline, now: strictDeadline)
             guard !FileManager.default.fileExists(atPath: files.state.path) else { return false }
             bridge.publish(preferences: preferences, tracksScreenTime: false, resting: false, strict: true, now: now)
+            guard !FileManager.default.fileExists(atPath: files.state.path),
+                FileManager.default.fileExists(atPath: files.host.path)
+            else { return false }
+            // Writing active state removes stale host heartbeat so expiry stays tight.
+            bridge.publish(preferences: preferences, tracksScreenTime: false, resting: true, strict: true, now: now)
+            guard FileManager.default.fileExists(atPath: files.state.path),
+                !FileManager.default.fileExists(atPath: files.host.path)
+            else { return false }
+            // Unregistering the last browser cleans up active files and stops writing.
+            try BrowserConnection.unregister(.chrome, applicationSupport: support)
+            bridge.publish(preferences: preferences, tracksScreenTime: false, resting: false, now: now)
+            guard !files.hasRegisteredBrowser, !FileManager.default.fileExists(atPath: files.state.path),
+                !FileManager.default.fileExists(atPath: files.host.path)
+            else { return false }
+            bridge.stop()
             return !FileManager.default.fileExists(atPath: files.state.path)
+                && !FileManager.default.fileExists(atPath: files.host.path)
         } catch {
             return false
         }

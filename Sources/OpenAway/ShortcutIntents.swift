@@ -35,16 +35,34 @@ public struct ControlOpenAwayIntent: AppIntent {
         switch action {
         case .start: model.setRemindersEnabled(true)
         case .stop: model.setRemindersEnabled(false)
-        case .pause: model.pause(seconds: seconds)
+        case .pause:
+            if let seconds, !(1...86_400).contains(seconds) {
+                throw OpenAwayIntentError("Use a pause duration of 1 to 86400 seconds.")
+            }
+            guard !model.isStopped || model.engine.hasActiveBreak else {
+                throw OpenAwayIntentError("Reminders are turned off.")
+            }
+            model.pause(seconds: seconds)
         case .resume: model.resume()
         case .snooze:
-            guard model.canSnooze else { throw OpenAwayIntentError("No break can be delayed right now.") }
+            if let seconds, !(1...10_800).contains(seconds) {
+                throw OpenAwayIntentError("Use a delay of 1 to 10800 seconds.")
+            }
+            guard !model.isStopped, !model.isPreviewing, model.engine.phase != .paused || model.isManuallyPaused,
+                model.canSnooze
+            else {
+                throw OpenAwayIntentError("No break can be delayed right now.")
+            }
             model.snooze(seconds: seconds ?? 300)
         case .skip:
-            guard model.canSkipUpcomingBreak else { throw OpenAwayIntentError("No upcoming break can be skipped.") }
+            guard !model.isStopped, model.canSkipUpcomingBreak else {
+                throw OpenAwayIntentError("No upcoming break can be skipped.")
+            }
             model.skipUpcomingBreak()
         case .restart:
-            guard model.canRestartCycle else { throw OpenAwayIntentError("The timer can’t be restarted right now.") }
+            guard model.canRestartCycle, !model.isPreviewing else {
+                throw OpenAwayIntentError("The timer can’t be restarted right now.")
+            }
             model.restartCycle()
         }
         return .result()
@@ -79,6 +97,7 @@ public struct TakeOpenAwayBreakIntent: AppIntent {
 
     @MainActor
     public func perform() async throws -> some IntentResult {
+        guard !model.engine.isStrictBreak else { throw OpenAwayIntentError("A strict break is in progress.") }
         if model.isQuietForRecording {
             throw OpenAwayIntentError("Breaks are paused for recording or display mirroring.")
         }
@@ -89,6 +108,9 @@ public struct TakeOpenAwayBreakIntent: AppIntent {
         case .long: model.startBreak(kind: .long)
         case .custom:
             guard let seconds else { throw OpenAwayIntentError("Choose a duration for the custom break.") }
+            guard (5...7200).contains(seconds) else {
+                throw OpenAwayIntentError("Use a break duration of 5 to 7200 seconds.")
+            }
             model.startCustomBreak(durationSeconds: seconds, message: message)
         }
         return .result()
@@ -109,6 +131,18 @@ public struct SetOpenAwayBreaksIntent: AppIntent {
 
     @MainActor
     public func perform() async throws -> some IntentResult {
+        if let focusMinutes, !(1...180).contains(focusMinutes) {
+            throw OpenAwayIntentError("Use a focus interval of 1 to 180 minutes.")
+        }
+        if let breakSeconds, !(5...600).contains(breakSeconds) {
+            throw OpenAwayIntentError("Use an eye break duration of 5 to 600 seconds.")
+        }
+        if let longMinutes, !(1...60).contains(longMinutes) {
+            throw OpenAwayIntentError("Use a long break duration of 1 to 60 minutes.")
+        }
+        if let cadence, !(1...12).contains(cadence) {
+            throw OpenAwayIntentError("Use a long-break cadence of 1 to 12 eye breaks.")
+        }
         var settings = model.settings
         if let focusMinutes { settings.breakIntervalMinutes = focusMinutes }
         if let breakSeconds { settings.breakDurationSeconds = breakSeconds }

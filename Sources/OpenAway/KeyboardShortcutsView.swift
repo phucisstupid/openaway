@@ -52,6 +52,7 @@ struct KeyboardShortcutsView: View {
                                 Image(systemName: "xmark.circle")
                             }
                             .buttonStyle(.borderless)
+                            .help("Remove shortcut")
                             .accessibilityLabel("Remove shortcut for \(action.title)")
                         } else {
                             Image(systemName: "xmark.circle").hidden()
@@ -59,9 +60,11 @@ struct KeyboardShortcutsView: View {
                     }
                     if let message, message.action == action {
                         Text(message.text).font(.caption).foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
                     } else if model.unavailableShortcuts.contains(action) {
                         Text("This shortcut is unavailable. Try a different combination.")
                             .font(.caption).foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             } header: {
@@ -100,7 +103,7 @@ private struct ShortcutRecorder: NSViewRepresentable {
     func updateNSView(_ view: ShortcutRecorderButton, context: Context) {
         view.idleTitle = title
         view.setAccessibilityLabel("Record shortcut for \(actionName)")
-        view.setAccessibilityValue(title)
+        if !view.isRecording { view.setAccessibilityValue(title) }
         view.onRecording = onRecording
         view.onKey = onKey
     }
@@ -111,6 +114,7 @@ private final class ShortcutRecorderButton: NSButton {
     var onKey: ((ShortcutBinding) -> Void)?
     var idleTitle = "" { didSet { if !recording { title = idleTitle } } }
     private var recording = false
+    var isRecording: Bool { recording }
 
     init() {
         super.init(frame: .zero)
@@ -129,6 +133,13 @@ private final class ShortcutRecorderButton: NSButton {
         } else if window?.makeFirstResponder(self) == true {
             recording = true
             title = "Press shortcut…"
+            let prompt = "Press shortcut, or Escape to cancel"
+            setAccessibilityValue(prompt)
+            if NSWorkspace.shared.isVoiceOverEnabled {
+                NSAccessibility.post(
+                    element: self, notification: .announcementRequested,
+                    userInfo: [.announcement: prompt])
+            }
             onRecording?(true)
         }
     }
@@ -152,6 +163,11 @@ private final class ShortcutRecorderButton: NSButton {
         guard !event.isARepeat else { return }
         if Int(event.keyCode) == kVK_Escape {
             finish()
+            if NSWorkspace.shared.isVoiceOverEnabled {
+                NSAccessibility.post(
+                    element: self, notification: .announcementRequested,
+                    userInfo: [.announcement: "Shortcut recording cancelled"])
+            }
             return
         }
         let flags = event.modifierFlags
@@ -164,7 +180,9 @@ private final class ShortcutRecorderButton: NSButton {
             modifiers |= mask
         }
         let fixedNames = [
-            kVK_Space: "Space", kVK_Return: "↩", kVK_Tab: "⇥", kVK_Delete: "⌫", kVK_ForwardDelete: "⌦",
+            kVK_Space: "Space", kVK_Return: "↩", kVK_ANSI_KeypadEnter: "⌤", kVK_Tab: "⇥",
+            kVK_Delete: "⌫", kVK_ForwardDelete: "⌦", kVK_ANSI_KeypadClear: "Clear",
+            kVK_Home: "Home", kVK_End: "End", kVK_PageUp: "Page Up", kVK_PageDown: "Page Down", kVK_Help: "Help",
             kVK_LeftArrow: "←", kVK_RightArrow: "→", kVK_UpArrow: "↑", kVK_DownArrow: "↓",
             kVK_F1: "F1", kVK_F2: "F2", kVK_F3: "F3", kVK_F4: "F4", kVK_F5: "F5", kVK_F6: "F6",
             kVK_F7: "F7", kVK_F8: "F8", kVK_F9: "F9", kVK_F10: "F10", kVK_F11: "F11", kVK_F12: "F12",
@@ -180,6 +198,7 @@ private final class ShortcutRecorderButton: NSButton {
         guard recording else { return }
         recording = false
         title = idleTitle
+        setAccessibilityValue(idleTitle)
         onRecording?(false)
     }
 }

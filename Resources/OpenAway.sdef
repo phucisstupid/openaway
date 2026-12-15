@@ -53,6 +53,9 @@
                 <cocoa key="duration"/>
             </parameter>
         </command>
+        <command name="skip upcoming break" code="OpAwSkip" description="Skip the next scheduled break if advance skipping is allowed.">
+            <cocoa class="OpenAwayScriptCommand"/>
+        </command>
         <command name="show settings" code="OpAwSets" description="Open the OpenAway settings window.">
             <cocoa class="OpenAwayScriptCommand"/>
         </command>

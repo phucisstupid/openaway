@@ -312,4 +312,180 @@ final class AppSettingsTests: XCTestCase {
         engine.updateSettings(settings, now: Date())
         XCTAssertEqual(engine.settings.breakIntervalMinutes, 180)
     }
+
+    func testLossyCollectionDecodingPreservesValidSettingsAndHistory() throws {
+        let validPlanID = UUID()
+        let validShortcut = ShortcutBinding(keyCode: 0, modifiers: ShortcutBinding.control, keyName: "A")
+        let encodedShortcut = String(decoding: try JSONEncoder().encode(validShortcut), as: UTF8.self)
+        let settingsData = Data(
+            #"""
+            {
+              "breakIntervalMinutes": 35,
+              "breakMessage": "Look across the room",
+              "workSchedule": "corrupt",
+              "plannedBreaks": [
+                {"id": "\#(validPlanID.uuidString)", "title": "Lunch", "startMinute": 720, "durationMinutes": 20, "days": [2]},
+                "bad-plan"
+              ],
+              "customWellnessReminders": [
+                {"message": "Hydrate"},
+                123
+              ],
+              "globalShortcuts": {
+                "takeBreak": \#(encodedShortcut),
+                "snooze": {"keyCode": "bad"}
+              },
+              "excludedBundleIDs": ["com.apple.Keynote", 42]
+            }
+            """#.utf8)
+        let settings = try JSONDecoder().decode(AppSettings.self, from: settingsData)
+        XCTAssertEqual(settings.breakIntervalMinutes, 35)
+        XCTAssertEqual(settings.breakMessage, "Look across the room")
+        XCTAssertEqual(settings.plannedBreaks.count, 1)
+        XCTAssertEqual(settings.plannedBreaks.first?.id, validPlanID)
+        XCTAssertEqual(settings.customWellnessReminders.count, 1)
+        XCTAssertEqual(settings.customWellnessReminders.first?.message, "Hydrate")
+        XCTAssertEqual(settings.globalShortcuts, [ShortcutAction.takeBreak.rawValue: validShortcut])
+        XCTAssertEqual(settings.excludedBundleIDs, ["com.apple.Keynote"])
+
+        let historyData = Data(
+            #"[{"date":10,"durationSeconds":20,"kind":"short","completed":true},{"bad":true}]"#.utf8)
+        let history = try JSONDecoder().decode(LossyArray<BreakRecord>.self, from: historyData).elements
+        XCTAssertEqual(history.count, 1)
+        XCTAssertEqual(history.first?.durationSeconds, 20)
+        XCTAssertTrue(history.first?.completed == true)
+    }
+
+    func testCorruptAndNullJSONRecoveryAcrossSettingsPresentationAndHistory() throws {
+        let validPlanID = UUID()
+        let validReminderID = UUID()
+        let validShortcut = ShortcutBinding(
+            keyCode: 1, modifiers: ShortcutBinding.command | ShortcutBinding.shift, keyName: "S")
+        let encodedShortcut = String(decoding: try JSONEncoder().encode(validShortcut), as: UTF8.self)
+        let settingsData = Data(
+            #"""
+            {
+              "breakIntervalMinutes": null,
+              "workSchedule": null,
+              "plannedBreaks": [
+                null,
+                {"id": "\#(validPlanID.uuidString)", "title": "Stretch", "startMinute": 600, "durationMinutes": 10, "days": [2, null, 4]},
+                "corrupt"
+              ],
+              "customWellnessReminders": [
+                null,
+                {"id": "\#(validReminderID.uuidString)", "message": "Posture", "intervalMinutes": 20},
+                "corrupt"
+              ],
+              "adaptivePause": {
+                "requiresFocusToRun": true,
+                "selectedCalendarIDs": null,
+                "fullscreenOnlyBundleIDs": null,
+                "resumeDelaySeconds": "bad"
+              },
+              "globalShortcuts": {
+                "takeBreak": \#(encodedShortcut),
+                "snooze": null,
+                "skipUpcoming": "corrupt"
+              },
+              "excludedBundleIDs": [null, "  com.example.App  ", "", 99],
+              "breakImagePath": null,
+              "breakImageBlurRadius": null,
+              "breakPresentation": {
+                "timer": "unknown",
+                "showsClock": "not-bool",
+                "longBreakMessage": null,
+                "strictLockoutEnabled": true
+              },
+              "breakSounds": {
+                "pair": "soft",
+                "playsStart": null,
+                "volume": "loud"
+              },
+              "wellnessPresentation": {
+                "followsPointer": "bad",
+                "blink": null,
+                "postureTone": "ping",
+                "volume": null
+              }
+            }
+            """#.utf8)
+        let settings = try JSONDecoder().decode(AppSettings.self, from: settingsData)
+        XCTAssertEqual(settings.breakIntervalMinutes, 20)
+        XCTAssertEqual(settings.plannedBreaks.count, 1)
+        XCTAssertEqual(settings.plannedBreaks.first?.id, validPlanID)
+        XCTAssertEqual(settings.plannedBreaks.first?.days, [.monday, .wednesday])
+        XCTAssertEqual(settings.customWellnessReminders.count, 1)
+        XCTAssertEqual(settings.customWellnessReminders.first?.id, validReminderID)
+        XCTAssertTrue(settings.adaptivePause.requiresFocusToRun)
+        XCTAssertNil(settings.adaptivePause.selectedCalendarIDs)
+        XCTAssertEqual(settings.adaptivePause.resumeDelaySeconds, 0)
+        XCTAssertEqual(settings.globalShortcuts, [ShortcutAction.takeBreak.rawValue: validShortcut])
+        XCTAssertEqual(settings.excludedBundleIDs, ["com.example.App"])
+        XCTAssertNil(settings.breakImagePath)
+        XCTAssertEqual(settings.breakImageBlurRadius, 0)
+        XCTAssertEqual(settings.breakPresentation.timer, .countdown)
+        XCTAssertTrue(settings.breakPresentation.showsClock)
+        XCTAssertTrue(settings.breakPresentation.strictLockoutEnabled)
+        XCTAssertEqual(settings.breakSounds.pair, .soft)
+        XCTAssertEqual(settings.breakSounds.volume, 0.5)
+        XCTAssertTrue(settings.wellnessPresentation.followsPointer)
+        XCTAssertEqual(settings.wellnessPresentation.postureTone, .ping)
+        XCTAssertEqual(settings.wellnessPresentation.volume, 1.0)
+
+        let historyData = Data(
+            #"[null,{"date":25,"durationSeconds":30,"kind":"short","completed":true},{"date":"bad"},{"completed":true}]"#
+                .utf8)
+        let history = try JSONDecoder().decode(LossyArray<BreakRecord>.self, from: historyData).elements
+        XCTAssertEqual(history.count, 1)
+        XCTAssertEqual(history.first?.durationSeconds, 30)
+    }
+
+    func testCorruptShortcutKeyCodeIsDroppedInsteadOfCoercedToZero() throws {
+        let corruptBinding = Data(#"{"keyCode":"corrupt","modifiers":1,"keyName":"S"}"#.utf8)
+        XCTAssertThrowsError(try JSONDecoder().decode(ShortcutBinding.self, from: corruptBinding))
+
+        let validShortcut = ShortcutBinding(
+            keyCode: 1, modifiers: ShortcutBinding.command | ShortcutBinding.shift, keyName: "S")
+        let encodedShortcut = String(decoding: try JSONEncoder().encode(validShortcut), as: UTF8.self)
+        let settingsData = Data(
+            #"""
+            {
+              "globalShortcuts": {
+                "takeBreak": \#(encodedShortcut),
+                "snooze": {"keyCode": "corrupt", "modifiers": 1, "keyName": "S"}
+              }
+            }
+            """#.utf8)
+        let settings = try JSONDecoder().decode(AppSettings.self, from: settingsData)
+        XCTAssertEqual(settings.globalShortcuts, [ShortcutAction.takeBreak.rawValue: validShortcut])
+    }
+
+    func testAdaptivePauseSetFieldsDecodeLossilyAndPreserveNilVsEmptyCalendars() throws {
+        let mixedData = Data(
+            #"""
+            {
+              "excludedBundleIDs": ["com.apple.Keynote", "com.apple.Pages"],
+              "adaptivePause": {
+                "selectedCalendarIDs": ["cal-a", null, 123, "cal-b"],
+                "fullscreenOnlyBundleIDs": ["com.apple.Keynote", null, 42]
+              }
+            }
+            """#.utf8)
+        let mixed = try JSONDecoder().decode(AppSettings.self, from: mixedData)
+        XCTAssertEqual(mixed.adaptivePause.selectedCalendarIDs, Set(["cal-a", "cal-b"]))
+        XCTAssertEqual(mixed.adaptivePause.fullscreenOnlyBundleIDs, Set(["com.apple.Keynote"]))
+
+        let emptyCalendars = try JSONDecoder().decode(
+            AdaptivePausePreferences.self, from: Data(#"{"selectedCalendarIDs":[]}"#.utf8))
+        XCTAssertEqual(emptyCalendars.selectedCalendarIDs, Set<String>())
+
+        let nilCalendars = try JSONDecoder().decode(
+            AdaptivePausePreferences.self, from: Data(#"{"selectedCalendarIDs":null}"#.utf8))
+        XCTAssertNil(nilCalendars.selectedCalendarIDs)
+
+        let corruptCalendars = try JSONDecoder().decode(
+            AdaptivePausePreferences.self, from: Data(#"{"selectedCalendarIDs":"corrupt"}"#.utf8))
+        XCTAssertNil(corruptCalendars.selectedCalendarIDs)
+    }
 }
