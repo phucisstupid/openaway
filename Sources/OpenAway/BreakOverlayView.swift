@@ -215,23 +215,21 @@ struct BreakScreenMiniature: View {
 
 struct WellnessReminderView: View {
     @ObservedObject var model: AppModel
-    @Environment(\.colorSchemeContrast) private var contrast
     @ViewState private var cornerRadius = ViewSpacing.standardDistance(along: .horizontal)
 
     var body: some View {
         let isWarning = model.isShowingHeadsUp && !model.isReminderPreview
-        let isBuiltInWellness = !isWarning && (model.reminderKind == .blink || model.reminderKind == .posture)
         Group {
             if isWarning {
                 headsUp
-                    .padding()
             } else {
                 wellnessReminder
             }
         }
+        .padding()
         .coordinateSpace(name: "reminder")
-        .modifier(ReminderSurface(cornerRadius: cornerRadius, isCapsule: isBuiltInWellness))
-        .padding(isWarning ? 16 : 10)
+        .modifier(ReminderSurface(cornerRadius: cornerRadius))
+        .padding()
         // Keep controls legible in the nonactivating panel.
         .environment(\.controlActiveState, .key)
     }
@@ -272,7 +270,7 @@ struct WellnessReminderView: View {
     }
 
     // A borderless panel has no parent corners. Align its curve with the
-    // padded leading badge or the end of the native large control group.
+    // padded leading symbol or the end of the native large control group.
     @Sendable private nonisolated static func leadingCorner(_ proxy: GeometryProxy) -> CGFloat {
         let frame = proxy.frame(in: .named("reminder"))
         return frame.minX + frame.height / 2
@@ -281,54 +279,35 @@ struct WellnessReminderView: View {
     private var wellnessReminder: some View {
         let kind = model.reminderKind
         let scale = model.wellnessAppearance(for: kind).size.scale
-        let symbol: String
-        let accent: Color
         let custom: Bool
-        switch kind {
-        case .custom(let reminder):
-            symbol = reminder.resolvedIcon
-            accent = .accentColor
+        if case .custom = kind {
             custom = true
-        case .posture:
-            symbol = WellnessSymbols.posture
-            accent = .indigo
-            custom = false
-        case .blink, .headsUp:
-            symbol = WellnessSymbols.blink
-            accent = .teal
+        } else {
             custom = false
         }
-        let edgePad = (custom ? 8 : 7) * scale
-        let trailingPad = (custom ? 15 : 16) * scale
-        return HStack(spacing: 10 * scale) {
-            WellnessIconBadge(symbol: symbol, accent: accent, diameter: 34 * scale)
+        return HStack {
+            wellnessIcon(for: kind, scale: scale)
                 .onGeometryChange(for: CGFloat.self, of: Self.leadingCorner) { cornerRadius = $0 }
-            if custom {
-                Text(kind.message)
-                    .font(.system(size: 13.5 * scale, weight: .medium))
-                    .foregroundStyle(.primary)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else {
-                VStack(alignment: .leading, spacing: 1.5 * scale) {
-                    Text(kind.message)
-                        .font(.system(size: 13.5 * scale, weight: .semibold))
-                        .foregroundStyle(.primary)
-                    if let subtitle = kind.subtitle {
-                        Text(subtitle)
-                            .font(.system(size: 11.5 * scale, weight: .regular))
-                            .foregroundStyle(
-                                contrast == .increased ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
-                    }
-                }
-                .lineLimit(1)
-                .fixedSize()
-            }
+            Text(kind.message)
+                .font(.system(size: 14 * scale, weight: .medium))
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.leading, edgePad)
-        .padding(.trailing, trailingPad)
-        .padding(.vertical, edgePad)
-        .frame(maxWidth: custom ? 320 * scale : nil, alignment: .leading)
+        .frame(maxWidth: custom ? 320 * scale : nil)
         .fixedSize(horizontal: !custom, vertical: true)
         .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder
+    private func wellnessIcon(for kind: ReminderKind, scale: CGFloat) -> some View {
+        switch kind {
+        case .custom(let reminder):
+            Image(systemName: reminder.resolvedIcon)
+                .font(.system(size: 20 * scale))
+                .accessibilityHidden(true)
+        case .posture:
+            WellnessIcon(kind: .posture, size: 22 * scale)
+        case .blink, .headsUp:
+            WellnessIcon(kind: .blink, size: 22 * scale)
+        }
     }
 }

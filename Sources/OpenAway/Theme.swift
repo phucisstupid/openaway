@@ -12,88 +12,113 @@ extension ViewSpacing {
     }
 }
 
-enum WellnessSymbols {
-    static let blink = "eye.fill"
-
-    static var posture: String {
-        if #available(macOS 14, *) { return "figure.seated.side" }
-        return "figure.stand"
-    }
+enum BuiltInWellnessIcon {
+    case blink
+    case posture
 }
 
-struct WellnessIconBadge: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var contrast
-    let symbol: String
-    let accent: Color
-    var diameter: CGFloat = 34
+struct WellnessIcon: View {
+    let kind: BuiltInWellnessIcon
+    let size: CGFloat
 
     var body: some View {
-        let fillOpacity = contrast == .increased ? 0.24 : (colorScheme == .dark ? 0.24 : 0.14)
-        let strokeOpacity = contrast == .increased ? 0.5 : (colorScheme == .dark ? 0.36 : 0.22)
-        ZStack {
-            Circle()
-                .fill(accent.opacity(fillOpacity))
-                .overlay(Circle().strokeBorder(accent.opacity(strokeOpacity), lineWidth: 0.75))
-            Image(systemName: symbol)
-                .font(.system(size: diameter * 0.47, weight: .semibold))
-                .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(contrast == .increased ? Color.primary : accent)
+        Canvas { context, canvasSize in
+            let scale = min(canvasSize.width, canvasSize.height) / 24
+            context.translateBy(
+                x: (canvasSize.width - 24 * scale) / 2,
+                y: (canvasSize.height - 24 * scale) / 2)
+            context.scaleBy(x: scale, y: scale)
+            switch kind {
+            case .blink: Self.drawBlink(in: &context)
+            case .posture: Self.drawPosture(in: &context)
+            }
         }
-        .frame(width: diameter, height: diameter)
+        .frame(width: size, height: size)
         .accessibilityHidden(true)
+    }
+
+    private static func drawBlink(in context: inout GraphicsContext) {
+        var dome = Path()
+        dome.move(to: CGPoint(x: 2.4, y: 10.6))
+        dome.addCurve(
+            to: CGPoint(x: 21.6, y: 10.6),
+            control1: CGPoint(x: 6.4, y: 4.8),
+            control2: CGPoint(x: 17.6, y: 4.8))
+        dome.addQuadCurve(to: CGPoint(x: 2.4, y: 10.6), control: CGPoint(x: 12.0, y: 16.8))
+        dome.closeSubpath()
+        context.drawLayer { layer in
+            layer.opacity = 0.22
+            layer.fill(dome, with: .foreground)
+        }
+
+        var lid = Path()
+        lid.move(to: CGPoint(x: 2.4, y: 10.5))
+        lid.addQuadCurve(to: CGPoint(x: 21.6, y: 10.5), control: CGPoint(x: 12.0, y: 17.0))
+        context.stroke(lid, with: .foreground, style: StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round))
+
+        var lashes = Path()
+        lashes.move(to: CGPoint(x: 12.0, y: 14.3))
+        lashes.addLine(to: CGPoint(x: 12.0, y: 17.5))
+        lashes.move(to: CGPoint(x: 7.4, y: 13.3))
+        lashes.addLine(to: CGPoint(x: 5.9, y: 16.1))
+        lashes.move(to: CGPoint(x: 16.6, y: 13.3))
+        lashes.addLine(to: CGPoint(x: 18.1, y: 16.1))
+        context.stroke(lashes, with: .foreground, style: StrokeStyle(lineWidth: 1.7, lineCap: .round))
+    }
+
+    private static func drawPosture(in context: inout GraphicsContext) {
+        var chair = Path()
+        chair.move(to: CGPoint(x: 6.4, y: 8.4))
+        chair.addLine(to: CGPoint(x: 6.4, y: 16.4))
+        chair.addQuadCurve(to: CGPoint(x: 7.8, y: 17.8), control: CGPoint(x: 6.4, y: 17.8))
+        chair.addLine(to: CGPoint(x: 14.0, y: 17.8))
+        context.drawLayer { layer in
+            layer.opacity = 0.36
+            layer.stroke(
+                chair, with: .foreground, style: StrokeStyle(lineWidth: 1.75, lineCap: .round, lineJoin: .round))
+        }
+
+        let head = Path(ellipseIn: CGRect(x: 9.0, y: 2.3, width: 4.4, height: 4.4))
+        context.fill(head, with: .foreground)
+
+        let torso = Path(roundedRect: CGRect(x: 9.1, y: 8.0, width: 4.1, height: 7.7), cornerRadius: 2.05)
+        context.fill(torso, with: .foreground)
+
+        var leg = Path()
+        leg.move(to: CGPoint(x: 11.3, y: 14.5))
+        leg.addLine(to: CGPoint(x: 17.0, y: 14.5))
+        leg.addLine(to: CGPoint(x: 17.0, y: 20.5))
+        context.stroke(leg, with: .foreground, style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
+
+        var arm = Path()
+        arm.move(to: CGPoint(x: 11.8, y: 9.7))
+        arm.addLine(to: CGPoint(x: 13.8, y: 12.0))
+        arm.addLine(to: CGPoint(x: 17.4, y: 12.0))
+        context.stroke(arm, with: .foreground, style: StrokeStyle(lineWidth: 1.85, lineCap: .round, lineJoin: .round))
     }
 }
 
 struct ReminderSurface: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorScheme) private var colorScheme
     let cornerRadius: CGFloat
-    var isCapsule = false
 
     func body(content: Content) -> some View {
-        if isCapsule {
-            if reduceTransparency {
-                content
-                    .background(Color(nsColor: .windowBackgroundColor), in: Capsule())
-                    .overlay(Capsule().strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1))
-            } else {
-                #if compiler(>=6.2)
-                    if #available(macOS 26.0, *) {
-                        content.glassEffect(.regular, in: .capsule)
-                    } else {
-                        content
-                            .background(.regularMaterial, in: Capsule())
-                            .overlay(
-                                Capsule().strokeBorder(
-                                    Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.10), lineWidth: 0.75))
-                    }
-                #else
-                    content
-                        .background(.regularMaterial, in: Capsule())
-                        .overlay(
-                            Capsule().strokeBorder(
-                                Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.10), lineWidth: 0.75))
-                #endif
-            }
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        if reduceTransparency {
+            content
+                .background(Color(nsColor: .windowBackgroundColor), in: shape)
+                .overlay(shape.strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1))
         } else {
-            let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-            if reduceTransparency {
-                content
-                    .background(Color(nsColor: .windowBackgroundColor), in: shape)
-                    .overlay(shape.strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1))
-            } else {
-                #if compiler(>=6.2)
-                    if #available(macOS 26.0, *) {
-                        content.glassEffect(.regular, in: .rect(corners: .concentric))
-                            .containerShape(shape)
-                    } else {
-                        content.background(.regularMaterial, in: shape)
-                    }
-                #else
+            #if compiler(>=6.2)
+                if #available(macOS 26.0, *) {
+                    content.glassEffect(.regular, in: .rect(corners: .concentric))
+                        .containerShape(shape)
+                } else {
                     content.background(.regularMaterial, in: shape)
-                #endif
-            }
+                }
+            #else
+                content.background(.regularMaterial, in: shape)
+            #endif
         }
     }
 }
