@@ -82,7 +82,7 @@ public struct BreakEngine: Sendable {
     private var deadline: Date
     private var observedTime: Date
     private var timerDuration: TimeInterval
-    private var strictMinimumElapsed: TimeInterval = 0
+    private var strictElapsedSeconds: TimeInterval = 0
     private var focusSnoozeSeconds: TimeInterval = 0
     private var shortBreaksSinceLong = 0
     private var suspendedPhase: SessionPhase?
@@ -114,10 +114,10 @@ public struct BreakEngine: Sendable {
     }
 
     private var remainingInterval: TimeInterval {
-        let remaining = suspendedRemaining ?? deadline.timeIntervalSince(observedTime)
         if isStrictBreak {
-            return min(timerDuration, max(0, min(remaining, timerDuration - strictMinimumElapsed)))
+            return max(0, timerDuration - strictElapsedSeconds)
         }
+        let remaining = suspendedRemaining ?? deadline.timeIntervalSince(observedTime)
         return min(timerDuration, max(0, remaining))
     }
 
@@ -181,8 +181,8 @@ public struct BreakEngine: Sendable {
         }
     }
 
-    public mutating func updateSettings(_ settings: AppSettings, now: Date) {
-        observe(now: now)
+    public mutating func updateSettings(_ settings: AppSettings, now: Date, strictElapsed: TimeInterval? = nil) {
+        observe(now: now, strictElapsed: strictElapsed)
         var normalized = settings
         normalized.normalize()
         let oldSettings = self.settings
@@ -379,7 +379,7 @@ public struct BreakEngine: Sendable {
         clearPause()
         phase = .resting
         isStrictBreak = settings.breakPresentation.strictLockoutEnabled
-        strictMinimumElapsed = 0
+        strictElapsedSeconds = 0
         currentBreakKind = kind
         currentBreakSource = source
         currentBreakMessage = message.map { String($0.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160)) }
@@ -399,7 +399,7 @@ public struct BreakEngine: Sendable {
         clearPause()
         phase = .focusing
         isStrictBreak = false
-        strictMinimumElapsed = 0
+        strictElapsedSeconds = 0
         currentBreakKind = nextBreakKind
         currentBreakSource = nil
         currentBreakMessage = nil
@@ -429,21 +429,18 @@ public struct BreakEngine: Sendable {
     }
 
     private mutating func observe(now: Date, strictElapsed: TimeInterval? = nil) {
-        guard phase == .resting && isStrictBreak else {
-            observedTime = now
-            return
-        }
-        // Capture elapsed progress before observing a rolled-back wall clock,
-        // and only rebase the deadline for >= 1s drift to avoid sub-second churn.
-        let wallElapsed = timerDuration - remainingInterval
         observedTime = now
-        strictMinimumElapsed = max(strictMinimumElapsed, wallElapsed, timerDuration - remainingInterval)
-        if let strictElapsed, strictElapsed.isFinite {
-            strictMinimumElapsed = max(strictMinimumElapsed, max(0, strictElapsed))
+        guard phase == .resting && isStrictBreak else { return }
+        let wallRemaining = deadline.timeIntervalSince(now)
+        if let strictElapsed, strictElapsed.isFinite, strictElapsed >= 0 {
+            // Authoritative monotonic elapsed time overrides any inferred wall-clock estimate.
+            strictElapsedSeconds = strictElapsed
+        } else {
+            strictElapsedSeconds = max(strictElapsedSeconds, timerDuration - wallRemaining)
         }
-        let continuousRemaining = max(0, timerDuration - strictMinimumElapsed)
-        if deadline.timeIntervalSince(now) - continuousRemaining >= 1 {
-            deadline = now.addingTimeInterval(continuousRemaining)
+        let remaining = max(0, timerDuration - strictElapsedSeconds)
+        if abs(wallRemaining - remaining) >= 1 || (remaining > 0 && wallRemaining <= 0) {
+            deadline = now.addingTimeInterval(remaining)
         }
     }
 

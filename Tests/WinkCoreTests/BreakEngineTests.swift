@@ -1060,4 +1060,76 @@ final class BreakEngineTests: XCTestCase {
         XCTAssertEqual(regular.countdownDeadline, time(20))
         XCTAssertEqual(regular.progress, 0)
     }
+
+    func testStrictBreakForwardWallJumpUsesContinuousElapsed() throws {
+        var engine = makeEngine()
+        var settings = engine.settings
+        settings.breakPresentation.strictLockoutEnabled = true
+        engine.updateSettings(settings, now: origin)
+        _ = engine.startBreak(now: origin)
+
+        // A +3601s wall-clock jump after 1s elapsed must not end the strict break early.
+        let jumped = time(3_601)
+        let expectedEnd = jumped.addingTimeInterval(19)
+        XCTAssertEqual(engine.tick(now: jumped, strictElapsed: 1), [])
+        XCTAssertTrue(engine.isStrictBreak)
+        XCTAssertEqual(engine.phase, .resting)
+        XCTAssertEqual(engine.remainingSeconds, 19)
+        XCTAssertEqual(engine.progress, 0.05, accuracy: 0.00001)
+        XCTAssertEqual(engine.countdownDeadline, expectedEnd)
+
+        // Settings edits with continuous elapsed preserve remaining time even across another jump.
+        settings.breakDurationSeconds = 5
+        settings.breakPresentation.strictLockoutEnabled = false
+        let editedAt = jumped.addingTimeInterval(600)
+        engine.updateSettings(settings, now: editedAt, strictElapsed: 1)
+        let editedEnd = editedAt.addingTimeInterval(19)
+        XCTAssertTrue(engine.isStrictBreak)
+        XCTAssertEqual(engine.remainingSeconds, 19)
+        XCTAssertEqual(engine.progress, 0.05, accuracy: 0.00001)
+        XCTAssertEqual(engine.countdownDeadline, editedEnd)
+
+        // Sub-second forward drift past the displayed deadline cannot end early or leave an expired deadline.
+        let slightDrift = editedEnd.addingTimeInterval(0.125)
+        XCTAssertEqual(engine.tick(now: slightDrift, strictElapsed: 19.75), [])
+        XCTAssertTrue(engine.isStrictBreak)
+        XCTAssertEqual(engine.remainingSeconds, 1)
+        XCTAssertEqual(engine.countdownDeadline, slightDrift.addingTimeInterval(0.25))
+
+        // Reaching 20s elapsed completes the strict break once at the observed wall date.
+        let finishAt = slightDrift.addingTimeInterval(0.25)
+        let finished = try finishedRecord(engine.tick(now: finishAt, strictElapsed: 20))
+        XCTAssertTrue(finished.completed)
+        XCTAssertEqual(finished.durationSeconds, 20)
+        XCTAssertEqual(finished.date, finishAt)
+        XCTAssertFalse(engine.isStrictBreak)
+        XCTAssertEqual(engine.phase, .focusing)
+        XCTAssertEqual(engine.countdownDeadline, finishAt.addingTimeInterval(60))
+        XCTAssertEqual(engine.tick(now: finishAt.addingTimeInterval(1)), [])
+        XCTAssertEqual(engine.completedBreaks, 1)
+    }
+
+    func testStrictBreakSettingsFallbackCannotPoisonAuthoritativeElapsed() throws {
+        var engine = makeEngine()
+        var settings = engine.settings
+        settings.breakPresentation.strictLockoutEnabled = true
+        engine.updateSettings(settings, now: origin)
+        _ = engine.startBreak(now: origin)
+
+        // A settings edit without strictElapsed after a forward wall jump must not poison elapsed time.
+        let jumped = time(3_601)
+        settings.breakDurationSeconds = 5
+        engine.updateSettings(settings, now: jumped)
+        XCTAssertEqual(engine.tick(now: jumped, strictElapsed: 1), [])
+        XCTAssertTrue(engine.isStrictBreak)
+        XCTAssertEqual(engine.phase, .resting)
+        XCTAssertEqual(engine.remainingSeconds, 19)
+        XCTAssertEqual(engine.progress, 0.05, accuracy: 0.00001)
+        XCTAssertEqual(engine.countdownDeadline, jumped.addingTimeInterval(19))
+
+        let finished = try finishedRecord(engine.tick(now: jumped.addingTimeInterval(19), strictElapsed: 20))
+        XCTAssertTrue(finished.completed)
+        XCTAssertEqual(finished.durationSeconds, 20)
+        XCTAssertEqual(finished.date, jumped.addingTimeInterval(19))
+    }
 }

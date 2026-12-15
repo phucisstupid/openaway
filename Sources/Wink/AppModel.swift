@@ -353,8 +353,8 @@ final class AppModel: ObservableObject {
         let upcoming =
             engine.phase == .focusing || engine.phase == .paused
             ? nextPlannedBreak(now: now, calendar: calendar) : nil
-        if engine.phase == .paused, engine.plannedBreak == nil, upcoming != nil {
-            // Time spent paused before snoozing must not expire the newly targeted plan on resume.
+        if engine.phase == .paused, upcoming != nil {
+            // Time spent paused before snoozing must not expire the targeted plan on resume.
             focusPausedAt = now
         }
         let used = snoozesForCurrentBreak
@@ -1234,9 +1234,35 @@ final class AppModel: ObservableObject {
         else { return false }
         pausedSnooze.pulse(now: delayedStart.addingTimeInterval(900), inputIdleSeconds: 3)
         pausedSnooze.pulse(now: delayedStart.addingTimeInterval(905), inputIdleSeconds: 3)
-        return pausedSnooze.engine.phase == .focusing && pausedSnooze.engine.plannedBreak == nil
-            && pausedSnooze.records.count == 1 && pausedSnooze.records[0].completed
-            && pausedSnooze.schedulingUsage.daily?.snoozes == 1
+        guard pausedSnooze.engine.phase == .focusing, pausedSnooze.engine.plannedBreak == nil,
+            pausedSnooze.records.count == 1, pausedSnooze.records[0].completed,
+            pausedSnooze.schedulingUsage.daily?.snoozes == 1
+        else { return false }
+
+        // Snoozing a paused, already-prepared plan retains it on resume and charges once.
+        let preparedSnooze = noon.addingTimeInterval(600)
+        let preparedDeadline = preparedSnooze.addingTimeInterval(304)
+        let prepared = workflowModel(start: noon.addingTimeInterval(-600), plans: [plan])
+        prepared.pulse(now: noon.addingTimeInterval(-5), inputIdleSeconds: 0)
+        prepared.pause(minutes: nil, now: noon.addingTimeInterval(-4))
+        prepared.snooze(seconds: 300, now: preparedSnooze)
+        guard prepared.engine.phase == .paused, prepared.engine.plannedBreak?.date == noon,
+            prepared.engine.remainingSeconds == 304, prepared.schedulingUsage.daily?.snoozes == 1
+        else { return false }
+        prepared.resume(now: preparedSnooze)
+        guard prepared.engine.phase == .focusing, prepared.engine.plannedBreak?.date == noon,
+            prepared.engine.countdownDeadline == preparedDeadline, prepared.schedulingUsage.handledPlans.isEmpty
+        else { return false }
+        prepared.pulse(now: preparedDeadline.addingTimeInterval(-5), inputIdleSeconds: 0)
+        prepared.pulse(now: preparedDeadline, inputIdleSeconds: 3)
+        guard prepared.engine.phase == .resting, prepared.engine.currentBreakSource == .planned,
+            prepared.schedulingUsage.handledPlans[plan.id] == noon, prepared.schedulingUsage.daily?.snoozes == 1
+        else { return false }
+        prepared.pulse(now: preparedDeadline.addingTimeInterval(900), inputIdleSeconds: 3)
+        prepared.pulse(now: preparedDeadline.addingTimeInterval(905), inputIdleSeconds: 3)
+        return prepared.engine.phase == .focusing && prepared.engine.plannedBreak == nil
+            && prepared.records.count == 1 && prepared.records[0].completed
+            && prepared.schedulingUsage.daily?.snoozes == 1
     }
 
     private static func advanceSkipSmokeCheck() -> Bool {
@@ -1593,7 +1619,45 @@ final class AppModel: ObservableObject {
             reloaded.log.day(containing: retained, calendar: calendar).total == 10,
             reloaded.log.day(containing: pruned, calendar: calendar).total == 0
         else { return false }
-        reloaded.clear()
+
+        // Valid snapshots larger than 16 MiB must reload and keep saving normally.
+        let file = directory.appendingPathComponent("screen-time.json")
+        do {
+            var padded = try Data(contentsOf: file)
+            padded.append(Data(repeating: 0x20, count: 16 * 1024 * 1024))
+            try padded.write(to: file, options: .atomic)
+        } catch {
+            return false
+        }
+        let large = ScreenTimeTracker(directory: directory)
+        guard large.log.day(containing: noon, calendar: calendar).total == 10,
+            large.log.day(containing: retained, calendar: calendar).total == 10
+        else { return false }
+        large.sample(now: noon, elapsed: 5, tracking: true, perApp: false, browser: nil, calendar: calendar)
+        large.save(now: noon)
+        let afterLargeSave = ScreenTimeTracker(directory: directory)
+        guard afterLargeSave.log.day(containing: noon, calendar: calendar).total == 15,
+            afterLargeSave.log.day(containing: retained, calendar: calendar).total == 10
+        else { return false }
+
+        // Corrupt files stay untouched by ordinary saves until clear() explicitly replaces them.
+        let corrupt = Data("{corrupt".utf8)
+        guard (try? corrupt.write(to: file, options: .atomic)) != nil else { return false }
+        let failed = ScreenTimeTracker(directory: directory)
+        guard failed.log.isEmpty else { return false }
+        failed.sample(now: noon, elapsed: 20, tracking: true, perApp: false, browser: nil, calendar: calendar)
+        failed.save(now: noon)
+        guard (try? Data(contentsOf: file)) == corrupt else { return false }
+        failed.clear()
+        guard (try? Data(contentsOf: file)) != corrupt, ScreenTimeTracker(directory: directory).log.isEmpty else {
+            return false
+        }
+        failed.sample(now: noon, elapsed: 7, tracking: true, perApp: false, browser: nil, calendar: calendar)
+        failed.save(now: noon)
+        guard ScreenTimeTracker(directory: directory).log.day(containing: noon, calendar: calendar).total == 7 else {
+            return false
+        }
+        failed.clear()
         return ScreenTimeTracker(directory: directory).log.isEmpty
     }
 
@@ -1867,7 +1931,9 @@ final class AppModel: ObservableObject {
     }
 
     static func strictLockoutSmokeCheck() -> Bool {
-        let model = AppModel(persists: false, inputIdleSecondsProvider: { 0 })
+        var modelClock = ContinuousClock().now
+        let model = AppModel(
+            persists: false, inputIdleSecondsProvider: { 0 }, continuousNowProvider: { modelClock })
         model.settings.pauseForMeetings = false
         model.settings.pauseForVideo = false
         model.settings.soundEnabled = false
@@ -1896,6 +1962,7 @@ final class AppModel: ObservableObject {
         guard model.engine.isStrictBreak, model.engine.phase == .resting, model.engine.countdownDeadline == deadline,
             !model.escapeArmed, !model.canSnooze, !model.isStopped, model.hidesStrictBreakWindows, model.records.isEmpty
         else { return false }
+        modelClock = modelClock.advanced(by: .seconds(duration))
         model.pulse(now: deadline, inputIdleSeconds: 0)
         guard !model.engine.isStrictBreak, model.engine.phase == .paused, model.records.count == 1,
             model.records[0].completed, model.records[0].durationSeconds == duration
@@ -1934,7 +2001,13 @@ final class AppModel: ObservableObject {
         clockNow = clockNow.advanced(by: .milliseconds(505))
         rollback.pulse(now: origin.addingTimeInterval(0.5), inputIdleSeconds: 0)
         guard rollback.engine.countdownDeadline == origin.addingTimeInterval(20) else { return false }
-        clockNow = clockNow.advanced(by: .milliseconds(9_495))
+        clockNow = clockNow.advanced(by: .milliseconds(495))
+        let jumpedForward = origin.addingTimeInterval(3_601)
+        rollback.pulse(now: jumpedForward, inputIdleSeconds: 0)
+        guard rollback.engine.isStrictBreak, rollback.engine.remainingSeconds == 19,
+            rollback.engine.countdownDeadline == jumpedForward.addingTimeInterval(19), rollback.records.isEmpty
+        else { return false }
+        clockNow = clockNow.advanced(by: .seconds(9))
         let rolledBack = origin.addingTimeInterval(10 - 3_600)
         rollback.pulse(now: rolledBack, inputIdleSeconds: 0)
         let expectedEnd = rolledBack.addingTimeInterval(10)
@@ -2394,7 +2467,7 @@ final class AppModel: ObservableObject {
         {
             clearBreakShortcutResult()
         }
-        engine.updateSettings(settings, now: now)
+        engine.updateSettings(settings, now: now, strictElapsed: strictBreakElapsedSeconds)
         if let planned = engine.plannedBreak, !engine.hasActiveBreak, !settings.plannedBreaks.contains(planned.plan) {
             consume(engine.skipBreak(now: now), now: now)
             snoozesForCurrentBreak = 0

@@ -8,20 +8,20 @@ final class ScreenTimeTracker {
     private var retentionDay: Date?
     private var lastSavedAt = Date()
     private var dirty = false
-
-    private static let maxLogBytes = 16 * 1024 * 1024
+    private var preservesExistingFile = false
 
     init(directory: URL?) {
         file = directory?.appendingPathComponent("screen-time.json")
-        if let file, let handle = try? FileHandle(forReadingFrom: file) {
-            defer { try? handle.close() }
-            if let data = try? handle.read(upToCount: Self.maxLogBytes + 1),
-                data.count <= Self.maxLogBytes,
-                let saved = try? JSONDecoder().decode(ScreenTimeLog.self, from: data)
-            {
-                log = saved
-            } else {
+        if let file {
+            do {
+                let data = try Data(contentsOf: file, options: .mappedIfSafe)
+                log = try JSONDecoder().decode(ScreenTimeLog.self, from: data)
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
                 log = ScreenTimeLog()
+            } catch {
+                log = ScreenTimeLog()
+                preservesExistingFile = true
+                NSLog("Could not load Wink screen time: %@", error.localizedDescription)
             }
         } else {
             log = ScreenTimeLog()
@@ -58,13 +58,14 @@ final class ScreenTimeTracker {
 
     func clear() {
         log = ScreenTimeLog()
+        preservesExistingFile = false
         dirty = true
         save()
     }
 
     func save(now: Date = Date()) {
         lastSavedAt = now
-        guard dirty, let file else { return }
+        guard dirty, !preservesExistingFile, let file else { return }
         do {
             let directory = file.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

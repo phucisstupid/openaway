@@ -90,7 +90,9 @@ duration fields accept minutes and seconds, with a combined range of 5 seconds
 to 2 hours. General also offers a timer restart.
 
 Snoozing extends the displayed countdown, including a plan whose warning has
-yet to appear. A manual focus pause also allows snoozing the next planned break.
+yet to appear. A manual focus pause also allows snoozing the next planned break,
+whether before or during its warning, without letting earlier pause time expire it
+on resume.
 Snoozing during a break records the time already spent as
 incomplete and retries the original type, full duration, and message after
 a fresh warning. A pause keeps a future retry and discards one whose deadline
@@ -193,8 +195,10 @@ focus and the advance warning while recent input activity is present, and pauses
 during previews, breaks, automatic or manual pauses, and when reminders are off.
 App names and durations are collected only when explicitly enabled. The tracker
 groups screen time by the local calendar date when it was recorded. Totals stay
-on that date when the time zone changes. It writes an atomic snapshot about once
-a minute and retains 90 days. Older unmarked buckets without time-zone metadata
+on that date when the time zone changes. It reads saved snapshots in full, writes
+an atomic snapshot about once a minute, and retains 90 days. If loading an
+existing snapshot fails, ordinary saves leave the file untouched until the user
+explicitly clears history. Older unmarked buckets without time-zone metadata
 map to the nearest UTC midnight with collisions merged, and older hourly records
 combine into day totals. App and website totals carry forward. Reset to Defaults
 preserves screen time and break records. The confirmed Clear History action deletes both sets of records.
@@ -238,8 +242,9 @@ closes or the app terminates.
 Wink's Skip, Pause, Snooze, and replacement-break commands are unavailable
 during a strict break. Sleep and screen lock hide the overlay while the deadline
 continues. `AppModel` uses `ContinuousClock` to measure elapsed time across sleep.
-Moving the system clock back cannot extend a strict break. Wink adjusts the
-displayed deadline when the clocks diverge by at least one second. Recording
+Moving the system clock back or forward cannot extend or cut short a strict break.
+Wink adjusts the displayed deadline when the clocks diverge by at least one second
+or when wall time passes it while strict rest remains. Recording
 reports received during strict breaks can pause the next focus session. Connected
 browser extensions block new HTTP and HTTPS navigations through the same
 short-lived local rules and release them at the deadline.
