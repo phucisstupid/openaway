@@ -147,25 +147,53 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
-          EXISTING_DMG=$(gh release view "$RELEASE_TAG" --json assets --jq 'any(.assets[]; .name == "Wink-macos-universal.dmg" or .name == "Wink-macos-universal.dmg.sha256" or .name == "Wink-macos.dmg" or .name == "Wink-macos.dmg.sha256")')
-          if [[ "$EXISTING_DMG" == true ]]; then
+          ASSETS=$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')
+          if grep -Eq '^(Wink|OpenAway)-macos(-universal)?[.]dmg([.]sha256)?$' <<< "$ASSETS"; then
             echo "::error::DMG assets already exist; refusing to overwrite published files."
             exit 1
           fi
+          # Recovery supports current and legacy universal ZIP names for Wink and historical OpenAway releases.
+          UNIVERSAL_ZIP=""
+          APP_NAME=""
+          for candidate in \
+            Wink-macos-universal.zip \
+            Wink-macos.zip \
+            OpenAway-macos-universal.zip \
+            OpenAway-macos.zip
+          do
+            if grep -Fxq -- "$candidate" <<< "$ASSETS"; then
+              UNIVERSAL_ZIP="$candidate"
+              case "$candidate" in
+                Wink-*) APP_NAME="Wink" ;;
+                OpenAway-*) APP_NAME="OpenAway" ;;
+              esac
+              break
+            fi
+          done
+          if [[ -z "$UNIVERSAL_ZIP" || -z "$APP_NAME" ]]; then
+            echo "::error::No supported universal ZIP asset found for $RELEASE_TAG."
+            exit 1
+          fi
+          APP_BUNDLE="${APP_NAME}.app"
+          DMG_NAME="${APP_NAME}-macos-universal.dmg"
           WORK_DIR=$(mktemp -d)
-          echo "DMG_WORK_DIR=$WORK_DIR" >> "$GITHUB_ENV"
+          {
+            echo "DMG_WORK_DIR=$WORK_DIR"
+            echo "DMG_APP_NAME=$APP_NAME"
+            echo "DMG_APP_BUNDLE=$APP_BUNDLE"
+            echo "DMG_NAME=$DMG_NAME"
+          } >> "$GITHUB_ENV"
           cd "$WORK_DIR"
-          # Recovery also supports releases published before universal assets were named explicitly.
-          UNIVERSAL_ZIP=$(gh release view "$RELEASE_TAG" --json assets --jq 'if any(.assets[]; .name == "Wink-macos-universal.zip") then "Wink-macos-universal.zip" else "Wink-macos.zip" end')
           gh release download "$RELEASE_TAG" --pattern "$UNIVERSAL_ZIP" --pattern "$UNIVERSAL_ZIP.sha256"
           [[ "$(wc -l < "$UNIVERSAL_ZIP.sha256")" -eq 1 ]] || exit 1
           read -r CHECKSUM ASSET_NAME < "$UNIVERSAL_ZIP.sha256"
           [[ "$CHECKSUM" =~ ^[a-f0-9]{64}$ && "$ASSET_NAME" == "$UNIVERSAL_ZIP" ]] || exit 1
           shasum -a 256 -c "$UNIVERSAL_ZIP.sha256"
           ditto -x -k "$UNIVERSAL_ZIP" "$WORK_DIR"
-          APP_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Wink.app/Contents/Info.plist)
+          test -d "$APP_BUNDLE"
+          APP_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_BUNDLE/Contents/Info.plist")
           [[ "$RELEASE_TAG" == "v$APP_VERSION" ]] || exit 1
-          codesign --verify --deep --strict Wink.app
+          codesign --verify --deep --strict "$APP_BUNDLE"
       - name: Resolve latest create-dmg release
         id: create-dmg-version
         env:
@@ -184,45 +212,44 @@ jobs:
       - name: Package and verify DMG
         run: |
           set -euo pipefail
-          WORK_DIR="$DMG_WORK_DIR"
           MOUNTED=false
           cleanup_mount() {
             if [[ "$MOUNTED" == true ]]; then
-              hdiutil detach "$WORK_DIR/mount"
+              hdiutil detach "$DMG_WORK_DIR/mount"
             fi
           }
           trap cleanup_mount EXIT
-          cd "$WORK_DIR"
+          cd "$DMG_WORK_DIR"
           mkdir source
-          mv Wink.app source/
+          mv "$DMG_APP_BUNDLE" source/
           "$GITHUB_WORKSPACE/create-dmg/create-dmg" \
-            --volname Wink \
+            --volname "$DMG_APP_NAME" \
             --window-pos 200 120 --window-size 600 400 \
-            --icon-size 100 --icon Wink.app 160 180 \
+            --icon-size 100 --icon "$DMG_APP_BUNDLE" 160 180 \
             --app-drop-link 440 180 \
-            "$WORK_DIR/Wink-macos-universal.dmg" "$WORK_DIR/source"
-          hdiutil verify Wink-macos-universal.dmg
-          mkdir "$WORK_DIR/mount"
-          hdiutil attach Wink-macos-universal.dmg -readonly -nobrowse -mountpoint "$WORK_DIR/mount"
+            "$DMG_WORK_DIR/$DMG_NAME" "$DMG_WORK_DIR/source"
+          hdiutil verify "$DMG_NAME"
+          mkdir "$DMG_WORK_DIR/mount"
+          hdiutil attach "$DMG_NAME" -readonly -nobrowse -mountpoint "$DMG_WORK_DIR/mount"
           MOUNTED=true
-          codesign --verify --deep --strict "$WORK_DIR/mount/Wink.app"
-          lipo "$WORK_DIR/mount/Wink.app/Contents/MacOS/Wink" -verify_arch arm64
-          lipo "$WORK_DIR/mount/Wink.app/Contents/MacOS/Wink" -verify_arch x86_64
-          diff -qr source/Wink.app "$WORK_DIR/mount/Wink.app"
-          [[ -L "$WORK_DIR/mount/Applications" && "$(readlink "$WORK_DIR/mount/Applications")" == /Applications ]] || exit 1
-          hdiutil detach "$WORK_DIR/mount"
+          codesign --verify --deep --strict "$DMG_WORK_DIR/mount/$DMG_APP_BUNDLE"
+          lipo "$DMG_WORK_DIR/mount/$DMG_APP_BUNDLE/Contents/MacOS/$DMG_APP_NAME" -verify_arch arm64
+          lipo "$DMG_WORK_DIR/mount/$DMG_APP_BUNDLE/Contents/MacOS/$DMG_APP_NAME" -verify_arch x86_64
+          diff -qr "source/$DMG_APP_BUNDLE" "$DMG_WORK_DIR/mount/$DMG_APP_BUNDLE"
+          [[ -L "$DMG_WORK_DIR/mount/Applications" && "$(readlink "$DMG_WORK_DIR/mount/Applications")" == /Applications ]] || exit 1
+          hdiutil detach "$DMG_WORK_DIR/mount"
           MOUNTED=false
-          shasum -a 256 Wink-macos-universal.dmg > Wink-macos-universal.dmg.sha256
-          shasum -a 256 -c Wink-macos-universal.dmg.sha256
+          shasum -a 256 "$DMG_NAME" > "$DMG_NAME.sha256"
+          shasum -a 256 -c "$DMG_NAME.sha256"
       - name: Publish DMG assets
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$RELEASE_TAG" "$DMG_WORK_DIR/Wink-macos-universal.dmg" "$DMG_WORK_DIR/Wink-macos-universal.dmg.sha256"
+        run: gh release upload "$RELEASE_TAG" "$DMG_WORK_DIR/$DMG_NAME" "$DMG_WORK_DIR/$DMG_NAME.sha256"
       - name: Clean packaging files
         if: always()
         run: |
           if [[ -n "${DMG_WORK_DIR:-}" ]]; then
-            if [[ -d "$DMG_WORK_DIR/mount/Wink.app" ]]; then
+            if [[ -n "${DMG_APP_BUNDLE:-}" && -d "$DMG_WORK_DIR/mount/$DMG_APP_BUNDLE" ]]; then
               hdiutil detach "$DMG_WORK_DIR/mount"
             fi
             rm -rf "$DMG_WORK_DIR"

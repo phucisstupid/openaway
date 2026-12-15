@@ -877,4 +877,187 @@ final class BreakEngineTests: XCTestCase {
         XCTAssertEqual(engine.phase, .paused)
         XCTAssertEqual(engine.pauseReason, "Recording or sharing screen")
     }
+
+    func testShorteningIntervalMidWarningPreservesRemainingHeadsUp() {
+        var settings = makeEngine().settings
+        settings.breakIntervalMinutes = 2
+        var active = BreakEngine(settings: settings, now: origin)
+        XCTAssertEqual(active.tick(now: time(115)), [.headsUp])
+        XCTAssertEqual(active.phase, .preparing)
+        var paused = active
+        _ = paused.pause(now: time(116))
+
+        settings.breakIntervalMinutes = 1
+        active.updateSettings(settings, now: time(116))
+        XCTAssertEqual(active.phase, .preparing)
+        XCTAssertEqual(active.remainingSeconds, 4)
+
+        // Extending after shortening mid-warning preserves elapsed focus (117s) and re-arms the warning.
+        var extended = active
+        var extendedSettings = settings
+        extendedSettings.breakIntervalMinutes = 3
+        extended.updateSettings(extendedSettings, now: time(117))
+        XCTAssertEqual(extended.phase, .focusing)
+        XCTAssertEqual(extended.remainingSeconds, 63)
+        XCTAssertEqual(extended.tick(now: time(175)), [.headsUp])
+        XCTAssertEqual(extended.tick(now: time(180)), [.breakStarted(.short)])
+
+        XCTAssertEqual(active.tick(now: time(119)), [])
+        XCTAssertEqual(active.remainingSeconds, 1)
+        XCTAssertEqual(active.tick(now: time(120)), [.breakStarted(.short)])
+
+        paused.updateSettings(settings, now: time(130))
+        XCTAssertEqual(paused.phase, .paused)
+        XCTAssertEqual(paused.remainingSeconds, 4)
+        XCTAssertEqual(paused.resume(now: time(200)), [])
+        XCTAssertEqual(paused.phase, .preparing)
+        XCTAssertEqual(paused.remainingSeconds, 4)
+        XCTAssertEqual(paused.tick(now: time(203)), [])
+        XCTAssertEqual(paused.remainingSeconds, 1)
+        XCTAssertEqual(paused.tick(now: time(204)), [.breakStarted(.short)])
+    }
+
+    func testShorteningRestPreservesElapsedTimeAcrossPauseRestoreAndSkip() throws {
+        var base = makeEngine().settings
+        base.longBreakDurationMinutes = 2
+        let scenarios: [(kind: BreakKind, elapsed: Int, original: Int)] = [(.short, 15, 20), (.long, 90, 120)]
+
+        for scenario in scenarios {
+            var shortened = base
+            if scenario.kind == .short {
+                shortened.breakDurationSeconds = 5
+            } else {
+                shortened.longBreakDurationMinutes = 1
+            }
+
+            var started = BreakEngine(settings: base, now: origin)
+            _ = started.startBreak(now: origin, kind: scenario.kind)
+            let elapsedTime = time(Double(scenario.elapsed))
+
+            var active = started
+            active.updateSettings(shortened, now: elapsedTime)
+            XCTAssertEqual(active.remainingSeconds, 0)
+
+            var activeCompleted = active
+            let completed = try finishedRecord(activeCompleted.tick(now: elapsedTime))
+            XCTAssertTrue(completed.completed)
+            XCTAssertEqual(completed.kind, scenario.kind)
+            XCTAssertEqual(completed.durationSeconds, scenario.elapsed)
+
+            var activeSkipped = active
+            let skipped = try finishedRecord(activeSkipped.skipBreak(now: elapsedTime))
+            XCTAssertFalse(skipped.completed)
+            XCTAssertEqual(skipped.kind, scenario.kind)
+            XCTAssertEqual(skipped.durationSeconds, scenario.elapsed)
+
+            var activeRestored = active
+            activeRestored.updateSettings(base, now: elapsedTime)
+            XCTAssertEqual(activeRestored.remainingSeconds, scenario.original - scenario.elapsed)
+            let activeRestoredRecord = try finishedRecord(activeRestored.tick(now: time(Double(scenario.original))))
+            XCTAssertTrue(activeRestoredRecord.completed)
+            XCTAssertEqual(activeRestoredRecord.durationSeconds, scenario.original)
+
+            var paused = started
+            _ = paused.pause(now: elapsedTime)
+            paused.updateSettings(shortened, now: time(Double(scenario.elapsed + 5)))
+            XCTAssertEqual(paused.phase, .paused)
+            XCTAssertEqual(paused.remainingSeconds, 0)
+
+            var pausedResumed = paused
+            let resumedRecord = try finishedRecord(pausedResumed.resume(now: time(Double(scenario.elapsed + 15))))
+            XCTAssertTrue(resumedRecord.completed)
+            XCTAssertEqual(resumedRecord.kind, scenario.kind)
+            XCTAssertEqual(resumedRecord.durationSeconds, scenario.elapsed)
+
+            var pausedRestored = paused
+            pausedRestored.updateSettings(base, now: time(Double(scenario.elapsed + 10)))
+            XCTAssertEqual(pausedRestored.remainingSeconds, scenario.original - scenario.elapsed)
+            XCTAssertEqual(pausedRestored.resume(now: time(Double(scenario.elapsed + 15))), [])
+            XCTAssertEqual(pausedRestored.phase, .resting)
+            XCTAssertEqual(pausedRestored.remainingSeconds, scenario.original - scenario.elapsed)
+            let restoredRecord = try finishedRecord(pausedRestored.tick(now: time(Double(scenario.original + 15))))
+            XCTAssertTrue(restoredRecord.completed)
+            XCTAssertEqual(restoredRecord.kind, scenario.kind)
+            XCTAssertEqual(restoredRecord.durationSeconds, scenario.original)
+        }
+    }
+
+    func testStrictBreakRollbackUsesElapsedTimeWithoutExtendingOrUndoingCorrection() throws {
+        var engine = makeEngine()
+        var settings = engine.settings
+        settings.breakPresentation.strictLockoutEnabled = true
+        engine.updateSettings(settings, now: origin)
+        _ = engine.startBreak(now: origin)
+        XCTAssertEqual(engine.countdownDeadline, time(20))
+
+        // Routine sub-second drift does not churn the published deadline.
+        XCTAssertEqual(engine.tick(now: time(1), strictElapsed: 1.005), [])
+        XCTAssertEqual(engine.countdownDeadline, time(20))
+        XCTAssertEqual(engine.remainingSeconds, 19)
+
+        XCTAssertEqual(engine.tick(now: time(10), strictElapsed: 10), [])
+        XCTAssertEqual(engine.remainingSeconds, 10)
+        XCTAssertEqual(engine.progress, 0.5, accuracy: 0.00001)
+
+        // A -3600s wall-clock rollback rebases the deadline and keeps elapsed progress.
+        let rolledBack = time(10 - 3_600)
+        let expectedEnd = rolledBack.addingTimeInterval(10)
+        XCTAssertEqual(engine.tick(now: rolledBack, strictElapsed: 10), [])
+        XCTAssertTrue(engine.isStrictBreak)
+        XCTAssertEqual(engine.remainingSeconds, 10)
+        XCTAssertEqual(engine.progress, 0.5, accuracy: 0.00001)
+        XCTAssertEqual(engine.countdownDeadline, expectedEnd)
+
+        // Settings edits during a rolled-back strict break preserve elapsed progress.
+        settings.breakDurationSeconds = 5
+        settings.breakPresentation.strictLockoutEnabled = false
+        engine.updateSettings(settings, now: rolledBack)
+        XCTAssertTrue(engine.isStrictBreak)
+        XCTAssertEqual(engine.remainingSeconds, 10)
+        XCTAssertEqual(engine.progress, 0.5, accuracy: 0.00001)
+        XCTAssertEqual(engine.countdownDeadline, expectedEnd)
+
+        // A subsequent regular tick without strictElapsed cannot undo the correction.
+        XCTAssertEqual(engine.tick(now: rolledBack.addingTimeInterval(1)), [])
+        XCTAssertEqual(engine.remainingSeconds, 9)
+        XCTAssertEqual(engine.countdownDeadline, expectedEnd)
+
+        // Reaching full elapsed time finishes once at the corrected wall date and starts focus there.
+        let finishAt = rolledBack.addingTimeInterval(-60)
+        let finished = try finishedRecord(engine.tick(now: finishAt, strictElapsed: 20))
+        XCTAssertTrue(finished.completed)
+        XCTAssertEqual(finished.durationSeconds, 20)
+        XCTAssertEqual(finished.date, finishAt)
+        XCTAssertFalse(engine.isStrictBreak)
+        XCTAssertEqual(engine.phase, .focusing)
+        XCTAssertEqual(engine.remainingSeconds, 60)
+        XCTAssertEqual(engine.countdownDeadline, finishAt.addingTimeInterval(60))
+        XCTAssertEqual(engine.tick(now: finishAt.addingTimeInterval(1)), [])
+        XCTAssertEqual(engine.completedBreaks, 1)
+        XCTAssertEqual(engine.remainingSeconds, 59)
+    }
+
+    func testStrictBreakRollbackWithoutStrictElapsedCapsRemainingAndLeavesNonStrictUnchanged() throws {
+        var strict = makeEngine()
+        var settings = strict.settings
+        settings.breakPresentation.strictLockoutEnabled = true
+        strict.updateSettings(settings, now: origin)
+        _ = strict.startBreak(now: origin)
+        XCTAssertEqual(strict.tick(now: time(10)), [])
+        XCTAssertEqual(strict.tick(now: time(-3_590)), [])
+        XCTAssertEqual(strict.remainingSeconds, 10)
+        XCTAssertEqual(strict.countdownDeadline, time(-3_580))
+        let finished = try finishedRecord(strict.tick(now: time(-3_580)))
+        XCTAssertTrue(finished.completed)
+        XCTAssertEqual(finished.durationSeconds, 20)
+        XCTAssertEqual(finished.date, time(-3_580))
+
+        var regular = makeEngine()
+        _ = regular.startBreak(now: origin)
+        XCTAssertEqual(regular.tick(now: time(10)), [])
+        XCTAssertEqual(regular.tick(now: time(-100)), [])
+        XCTAssertEqual(regular.remainingSeconds, 20)
+        XCTAssertEqual(regular.countdownDeadline, time(20))
+        XCTAssertEqual(regular.progress, 0)
+    }
 }

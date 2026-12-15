@@ -78,7 +78,7 @@ final class ScreenTimeTracker {
 
     private func prune(now: Date, calendar: Calendar) {
         if let cutoff = calendar.date(byAdding: .day, value: -89, to: calendar.startOfDay(for: now)) {
-            if log.prune(before: cutoff) { dirty = true }
+            if log.prune(before: cutoff, calendar: calendar) { dirty = true }
         }
     }
 }

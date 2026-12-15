@@ -4,11 +4,23 @@ import XCTest
 @testable import WinkCore
 
 final class ScreenTimeLogTests: XCTestCase {
-    private var calendar: Calendar {
+    private func makeCalendar(offsetHours: Int) -> Calendar {
+        makeCalendar(timeZone: TimeZone(secondsFromGMT: offsetHours * 3600)!)
+    }
+
+    private func makeCalendar(timeZone: TimeZone) -> Calendar {
         var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        calendar.timeZone = timeZone
         return calendar
     }
+
+    private func dayDate(
+        _ year: Int, _ month: Int, _ day: Int, hour: Int = 12, minute: Int = 0, in calendar: Calendar
+    ) -> Date {
+        calendar.date(from: DateComponents(year: year, month: month, day: day, hour: hour, minute: minute))!
+    }
+
+    private var calendar: Calendar { makeCalendar(offsetHours: 0) }
 
     func testSamplesSplitAcrossMidnightAndPreserveDailyTotals() throws {
         let midnight = Date(timeIntervalSince1970: 86_400)
@@ -22,7 +34,7 @@ final class ScreenTimeLogTests: XCTestCase {
         XCTAssertEqual(before.total, 2)
         XCTAssertEqual(after.total, 3)
         XCTAssertEqual(after.applications["org.example.Notes"]?.seconds, 3)
-        XCTAssertTrue(log.prune(before: midnight))
+        XCTAssertTrue(log.prune(before: midnight, calendar: calendar))
         XCTAssertEqual(log.day(containing: midnight.addingTimeInterval(-1), calendar: calendar).total, 0)
     }
 
@@ -105,8 +117,8 @@ final class ScreenTimeLogTests: XCTestCase {
         XCTAssertEqual(log.day(containing: day3, calendar: calendar).total, 300, accuracy: 0.001)
         XCTAssertEqual(log.day(containing: day2, calendar: calendar).websites["example.com"], 86_400)
 
-        XCTAssertTrue(log.prune(before: day2))
-        XCTAssertFalse(log.prune(before: day2))
+        XCTAssertTrue(log.prune(before: day2, calendar: calendar))
+        XCTAssertFalse(log.prune(before: day2, calendar: calendar))
         XCTAssertEqual(log.day(containing: day1, calendar: calendar).total, 0)
         XCTAssertEqual(log.day(containing: day2, calendar: calendar).total, 86_400, accuracy: 0.001)
         XCTAssertEqual(log.day(containing: day3, calendar: calendar).total, 300, accuracy: 0.001)
@@ -149,5 +161,101 @@ final class ScreenTimeLogTests: XCTestCase {
         XCTAssertEqual(first.websites, ["ok.example": 30])
         XCTAssertEqual(decoded.day(containing: day0.addingTimeInterval(86_400), calendar: calendar).total, 0)
         XCTAssertEqual(decoded.day(containing: day3, calendar: calendar).total, 120)
+    }
+
+    func testCivilDaysSurviveTimeZoneChangesAndExtremeOffsets() throws {
+        let zones = [
+            makeCalendar(offsetHours: -8), makeCalendar(offsetHours: 9), calendar,
+            makeCalendar(offsetHours: 14), makeCalendar(offsetHours: -12),
+        ]
+        var log = ScreenTimeLog()
+        let laMidnight = dayDate(2026, 6, 16, hour: 0, in: zones[0])
+        log.record(
+            from: laMidnight.addingTimeInterval(-1_800), to: laMidnight.addingTimeInterval(1_800),
+            application: ("org.example.Notes", "Notes"), website: "example.com", calendar: zones[0])
+        let extremeSamples = [(zones[3], 18, 600.0), (zones[4], 20, 450.0)]
+        for (zone, day, seconds) in extremeSamples {
+            let start = dayDate(2026, 6, day, hour: 0, minute: 30, in: zone)
+            log.record(from: start, to: start.addingTimeInterval(seconds), application: nil, calendar: zone)
+        }
+        let decoded = try JSONDecoder().decode(ScreenTimeLog.self, from: JSONEncoder().encode(log))
+        let expected: [(Int, TimeInterval)] = [(15, 1_800), (16, 1_800), (17, 0), (18, 600), (20, 450), (21, 0)]
+        for lookup in zones {
+            for (day, total) in expected {
+                XCTAssertEqual(
+                    decoded.day(containing: dayDate(2026, 6, day, in: lookup), calendar: lookup).total, total)
+            }
+            let june16 = decoded.day(containing: dayDate(2026, 6, 16, in: lookup), calendar: lookup)
+            XCTAssertEqual(june16.applications["org.example.Notes"]?.seconds, 1_800)
+            XCTAssertEqual(june16.websites["example.com"], 1_800)
+        }
+    }
+
+    func testDaylightSavingSplitsAndNinetyDayRetentionAcrossTimeZones() throws {
+        let ny = makeCalendar(timeZone: TimeZone(identifier: "America/New_York")!)
+        let tokyo = makeCalendar(timeZone: TimeZone(identifier: "Asia/Tokyo")!)
+        var dstLog = ScreenTimeLog()
+        dstLog.record(
+            from: dayDate(2026, 3, 8, hour: 0, in: ny),
+            to: dayDate(2026, 3, 9, hour: 0, in: ny).addingTimeInterval(120), application: nil, calendar: ny)
+        dstLog.record(
+            from: dayDate(2026, 11, 1, hour: 0, in: ny), to: dayDate(2026, 11, 2, hour: 0, in: ny),
+            application: nil, calendar: ny)
+        let decodedDST = try JSONDecoder().decode(ScreenTimeLog.self, from: JSONEncoder().encode(dstLog))
+        XCTAssertEqual(decodedDST.day(containing: dayDate(2026, 3, 8, in: tokyo), calendar: tokyo).total, 82_800)
+        XCTAssertEqual(decodedDST.day(containing: dayDate(2026, 3, 9, in: tokyo), calendar: tokyo).total, 120)
+        XCTAssertEqual(decodedDST.day(containing: dayDate(2026, 11, 1, in: calendar), calendar: calendar).total, 90_000)
+
+        for tz in [makeCalendar(offsetHours: -12), ny, calendar, tokyo, makeCalendar(offsetHours: 14)] {
+            let today = dayDate(2026, 6, 15, in: tz)
+            let retained = tz.date(byAdding: .day, value: -89, to: today)!
+            let expired = tz.date(byAdding: .day, value: -90, to: today)!
+            var log = ScreenTimeLog()
+            for (date, seconds) in [(expired, 100.0), (retained, 200.0), (today, 300.0)] {
+                log.record(from: date, to: date.addingTimeInterval(seconds), application: nil, calendar: tz)
+            }
+            let cutoff = tz.date(byAdding: .day, value: -89, to: tz.startOfDay(for: today))!
+            XCTAssertTrue(log.prune(before: cutoff, calendar: tz))
+            XCTAssertFalse(log.prune(before: cutoff, calendar: tz))
+            XCTAssertEqual(log.day(containing: expired, calendar: tz).total, 0)
+            XCTAssertEqual(log.day(containing: retained, calendar: tz).total, 200)
+            XCTAssertEqual(log.day(containing: today, calendar: tz).total, 300)
+        }
+    }
+
+    func testLegacyOffsetMidnightsMigrateAndMergeCollisionsWithoutDataLoss() throws {
+        let tokyo = makeCalendar(offsetHours: 9)
+        let ny = makeCalendar(offsetHours: -5)
+        let june14UTC = Int(dayDate(2026, 6, 14, hour: 0, in: calendar).timeIntervalSinceReferenceDate)
+        let june15Tokyo = Int(dayDate(2026, 6, 15, hour: 0, in: tokyo).timeIntervalSinceReferenceDate)
+        let june15NY = Int(dayDate(2026, 6, 15, hour: 0, in: ny).timeIntervalSinceReferenceDate)
+        let data = Data(
+            #"""
+            {"days":[
+              \#(june14UTC), {"total":100,"applications":{}},
+              \#(june15Tokyo), {
+                "total":200,"websiteSeconds":{"one.example":60},"applications":{
+                  "a":{"id":"a","name":"App A","seconds":120},"b":{"id":"b","name":"App B","seconds":80}}
+              },
+              \#(june15NY), {
+                "total":300,"websiteSeconds":{"one.example":40,"two.example":50},"applications":{
+                  "a":{"id":"a","name":"App A New","seconds":180},"c":{"id":"c","name":"App C","seconds":120}}
+              }
+            ]}
+            """#.utf8)
+        let decoded = try JSONDecoder().decode(ScreenTimeLog.self, from: data)
+        let roundTripped = try JSONDecoder().decode(ScreenTimeLog.self, from: JSONEncoder().encode(decoded))
+        for log in [decoded, roundTripped] {
+            for lookup in [tokyo, ny, calendar] {
+                XCTAssertEqual(log.day(containing: dayDate(2026, 6, 14, in: lookup), calendar: lookup).total, 100)
+                let june15 = log.day(containing: dayDate(2026, 6, 15, in: lookup), calendar: lookup)
+                XCTAssertEqual(june15.total, 500)
+                XCTAssertEqual(june15.applications["a"]?.seconds, 300)
+                XCTAssertEqual(june15.applications["a"]?.name, "App A New")
+                XCTAssertEqual(june15.applications["b"]?.seconds, 80)
+                XCTAssertEqual(june15.applications["c"]?.seconds, 120)
+                XCTAssertEqual(june15.websites, ["one.example": 100, "two.example": 50])
+            }
+        }
     }
 }

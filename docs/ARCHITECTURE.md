@@ -24,7 +24,9 @@ does the full rest duration begin. Explicit manual breaks bypass this gate.
 
 Transitions return events for heads-up, break start, and break end. Incomplete breaks are recorded separately from completed breaks. Only completed short breaks
 advance the longer-break cadence. Editing the eye-break interval in settings preserves
-any active focus snooze extension above the prior interval. New profiles and Reset to Defaults use
+any active focus snooze extension above the prior interval, and shortening an interval
+during a warning retains the remaining warning countdown. Shortening an active or paused
+rest retains the elapsed rest time already spent. New profiles and Reset to Defaults use
 20-second eye breaks every 20 minutes. Automatic long breaks are opt-in.
 Saved long-break choices are preserved, including the original enabled default
 for preferences that predate the switch. Custom and planned breaks record their source
@@ -65,7 +67,9 @@ or an extended pause also clears overdue wellness reminders.
 Planned breaks use recurring local start times and durations from one minute to
 two hours. The timer, menu, widget and snooze action use the same upcoming
 occurrence. A plan takes priority when it falls before the regular focus
-deadline or up to five minutes after it. Only the selected break gets a warning.
+deadline or up to five minutes after it, and that five-minute window stays anchored
+to the original regular deadline through the post-warning idle wait. Only the selected
+break gets a warning.
 The scheduler checks from the previous active pulse, allowing up to five seconds
 for a late callback. It starts at the current time after launch or resume, so
 missed breaks never queue, while boundary transitions (such as work hours opening
@@ -86,7 +90,8 @@ duration fields accept minutes and seconds, with a combined range of 5 seconds
 to 2 hours. General also offers a timer restart.
 
 Snoozing extends the displayed countdown, including a plan whose warning has
-yet to appear. Snoozing during a break records the time already spent as
+yet to appear. A manual focus pause also allows snoozing the next planned break.
+Snoozing during a break records the time already spent as
 incomplete and retries the original type, full duration, and message after
 a fresh warning. A pause keeps a future retry and discards one whose deadline
 passed during the pause. The optional per-break allowance resets
@@ -166,8 +171,9 @@ Mode are held only for the current app session. Third-party screen capture
 outside a Quartz mirroring set requires an explicit Recording Mode or automation
 signal. [ScreenCaptureKit](https://developer.apple.com/documentation/screencapturekit).
 
-The automatic-break gate uses public CoreGraphics input-idle timing and mouse-button
-state. It requires three seconds without activity and does not install an event tap
+The automatic-break gate uses public CoreGraphics input-idle timing and
+`NSEvent.pressedMouseButtons` so any held mouse button, including side buttons, counts as
+activity. It requires three seconds without activity and does not install an event tap
 or read keys. The advance popup stays in the preparing phase through activity.
 When a preview covers a warning, closing it gives the user five visible seconds
 again. A pending warning also gets its full duration after a short pause.
@@ -186,10 +192,12 @@ Focused screen time is opt-in and uses the same idle timing metadata as the time
 focus and the advance warning while recent input activity is present, and pauses
 during previews, breaks, automatic or manual pauses, and when reminders are off.
 App names and durations are collected only when explicitly enabled. The tracker
-aggregates locally by calendar day, writes an atomic snapshot about once a minute,
-and retains 90 days. Older hourly records are combined into day totals. App and
-website totals carry forward. Reset to Defaults preserves screen time and break
-records. The confirmed Clear History action deletes both sets of records.
+groups screen time by the local calendar date when it was recorded. Totals stay
+on that date when the time zone changes. It writes an atomic snapshot about once
+a minute and retains 90 days. Older unmarked buckets without time-zone metadata
+map to the nearest UTC midnight with collisions merged, and older hourly records
+combine into day totals. App and website totals carry forward. Reset to Defaults
+preserves screen time and break records. The confirmed Clear History action deletes both sets of records.
 
 ## Native presentation
 
@@ -229,9 +237,12 @@ closes or the app terminates.
 
 Wink's Skip, Pause, Snooze, and replacement-break commands are unavailable
 during a strict break. Sleep and screen lock hide the overlay while the deadline
-continues. Recording reports received during strict breaks can pause the next
-focus session. Connected browser extensions block new HTTP and HTTPS navigations
-through the same short-lived local rules and release them at the deadline.
+continues. `AppModel` uses `ContinuousClock` to measure elapsed time across sleep.
+Moving the system clock back cannot extend a strict break. Wink adjusts the
+displayed deadline when the clocks diverge by at least one second. Recording
+reports received during strict breaks can pause the next focus session. Connected
+browser extensions block new HTTP and HTTPS navigations through the same
+short-lived local rules and release them at the deadline.
 
 ### Menu bar and reminders
 
@@ -521,8 +532,11 @@ It verifies the mounted signature,
 arm64/x86_64 architectures, `diff -qr` equality against the staged app, and Applications link before uploading the DMG and
 its SHA256 without overwriting existing assets. A `dmg_only` manual dispatch adds
 these assets to an existing release without rebuilding or replacing the ZIP.
-Recovery accepts the legacy `Wink-macos.zip` name and refuses to overwrite
-either legacy or explicitly named universal DMG assets.
+Recovery accepts `Wink-macos-universal.zip`, `Wink-macos.zip`,
+`OpenAway-macos-universal.zip`, and `OpenAway-macos.zip`, verifies and packages
+the matching app bundle and executable into the corresponding universal DMG
+(`Wink-macos-universal.dmg` or `OpenAway-macos-universal.dmg`), and refuses to
+overwrite existing legacy or universal DMG assets for either name.
 Local builds continue to produce only the app and ZIP.
 
 The cask and its updater live in `phucisstupid/homebrew-tap`.

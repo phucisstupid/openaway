@@ -82,6 +82,7 @@ public struct BreakEngine: Sendable {
     private var deadline: Date
     private var observedTime: Date
     private var timerDuration: TimeInterval
+    private var strictMinimumElapsed: TimeInterval = 0
     private var focusSnoozeSeconds: TimeInterval = 0
     private var shortBreaksSinceLong = 0
     private var suspendedPhase: SessionPhase?
@@ -91,6 +92,9 @@ public struct BreakEngine: Sendable {
     public var remainingSeconds: Int { Int(ceil(remainingInterval)) }
     public var countdownDeadline: Date? {
         phase != .paused && remainingInterval > 0 ? deadline : nil
+    }
+    public var focusDeadline: Date? {
+        phase == .focusing || phase == .preparing ? deadline : nil
     }
     public var hasPendingAutomaticBreak: Bool { effectivePhase == .preparing }
     public var hasActiveBreak: Bool { effectivePhase == .resting }
@@ -111,6 +115,9 @@ public struct BreakEngine: Sendable {
 
     private var remainingInterval: TimeInterval {
         let remaining = suspendedRemaining ?? deadline.timeIntervalSince(observedTime)
+        if isStrictBreak {
+            return min(timerDuration, max(0, min(remaining, timerDuration - strictMinimumElapsed)))
+        }
         return min(timerDuration, max(0, remaining))
     }
 
@@ -126,9 +133,10 @@ public struct BreakEngine: Sendable {
     }
 
     public mutating func tick(
-        now: Date, allowAutomaticBreak: Bool = true, deferRegularBreak: Bool = false
+        now: Date, allowAutomaticBreak: Bool = true, deferRegularBreak: Bool = false,
+        strictElapsed: TimeInterval? = nil
     ) -> [EngineEvent] {
-        observedTime = now
+        observe(now: now, strictElapsed: strictElapsed)
         if phase == .paused {
             guard let resumeAt, now >= resumeAt else { return [] }
             // Resume at the promised deadline even if this callback arrives late.
@@ -174,7 +182,7 @@ public struct BreakEngine: Sendable {
     }
 
     public mutating func updateSettings(_ settings: AppSettings, now: Date) {
-        observedTime = now
+        observe(now: now)
         var normalized = settings
         normalized.normalize()
         let oldSettings = self.settings
@@ -199,8 +207,10 @@ public struct BreakEngine: Sendable {
             }
         }
         if let newDuration {
-            timerDuration = newDuration
-            let remaining = max(0, newDuration - elapsed)
+            // Preserve a live warning countdown and elapsed rest time when shortening a timer.
+            let minimumDuration = effectivePhase == .preparing ? timerDuration : elapsed
+            timerDuration = max(newDuration, minimumDuration)
+            let remaining = max(0, timerDuration - elapsed)
             if phase == .paused { suspendedRemaining = remaining } else { deadline = now.addingTimeInterval(remaining) }
         }
         if effectivePhase == .preparing, remainingInterval > TimeInterval(Self.headsUpSeconds) {
@@ -369,6 +379,7 @@ public struct BreakEngine: Sendable {
         clearPause()
         phase = .resting
         isStrictBreak = settings.breakPresentation.strictLockoutEnabled
+        strictMinimumElapsed = 0
         currentBreakKind = kind
         currentBreakSource = source
         currentBreakMessage = message.map { String($0.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160)) }
@@ -388,6 +399,7 @@ public struct BreakEngine: Sendable {
         clearPause()
         phase = .focusing
         isStrictBreak = false
+        strictMinimumElapsed = 0
         currentBreakKind = nextBreakKind
         currentBreakSource = nil
         currentBreakMessage = nil
@@ -414,6 +426,25 @@ public struct BreakEngine: Sendable {
         deadline = now.addingTimeInterval(suspendedRemaining ?? timerDuration)
         clearPause()
         observedTime = now
+    }
+
+    private mutating func observe(now: Date, strictElapsed: TimeInterval? = nil) {
+        guard phase == .resting && isStrictBreak else {
+            observedTime = now
+            return
+        }
+        // Capture elapsed progress before observing a rolled-back wall clock,
+        // and only rebase the deadline for >= 1s drift to avoid sub-second churn.
+        let wallElapsed = timerDuration - remainingInterval
+        observedTime = now
+        strictMinimumElapsed = max(strictMinimumElapsed, wallElapsed, timerDuration - remainingInterval)
+        if let strictElapsed, strictElapsed.isFinite {
+            strictMinimumElapsed = max(strictMinimumElapsed, max(0, strictElapsed))
+        }
+        let continuousRemaining = max(0, timerDuration - strictMinimumElapsed)
+        if deadline.timeIntervalSince(now) - continuousRemaining >= 1 {
+            deadline = now.addingTimeInterval(continuousRemaining)
+        }
     }
 
     private mutating func clearPause() {

@@ -67,30 +67,59 @@ public struct ScreenTimeLog: Codable, Sendable {
             if websiteSeconds == nil { websiteSeconds = [:] }
             websiteSeconds?[website, default: 0] += seconds
         }
+
+        fileprivate mutating func merge(_ other: Day) {
+            total += other.total
+            applications.merge(other.applications) { current, incoming in
+                Application(
+                    id: current.id, name: incoming.name.isEmpty ? current.name : incoming.name,
+                    seconds: current.seconds + incoming.seconds)
+            }
+            for (site, seconds) in other.websites {
+                recordWebsite(site, seconds: seconds)
+            }
+        }
     }
+
+    private static let civilDayKeyFormat = "utcCalendarDay"
+    private static let utcGregorian: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        return calendar
+    }()
 
     private var days: [Date: Day] = [:]
 
     private enum CodingKeys: String, CodingKey {
-        case days
+        case days, dayKeyFormat
     }
 
     public init() {}
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        days = (try? values.decodeIfPresent(LossyPairDictionary<Date, Day>.self, forKey: .days))?.values ?? [:]
+        let decoded = (try? values.decodeIfPresent(LossyPairDictionary<Date, Day>.self, forKey: .days))?.values ?? [:]
+        let format = try? values.decodeIfPresent(String.self, forKey: .dayKeyFormat)
+        if format == Self.civilDayKeyFormat {
+            days = decoded
+        } else {
+            days = decoded.sorted { $0.key < $1.key }.reduce(into: [:]) { migrated, entry in
+                guard let key = Self.legacyDayKey(for: entry.key) else { return }
+                migrated[key, default: Day()].merge(entry.value)
+            }
+        }
     }
 
     public func encode(to encoder: Encoder) throws {
         var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(Self.civilDayKeyFormat, forKey: .dayKeyFormat)
         try values.encode(days, forKey: .days)
     }
 
     public var isEmpty: Bool { days.isEmpty }
 
     public func day(containing date: Date, calendar: Calendar) -> Day {
-        days[calendar.startOfDay(for: date)] ?? Day()
+        days[Self.dayKey(for: date, calendar: calendar)] ?? Day()
     }
 
     public mutating func record(
@@ -103,24 +132,42 @@ public struct ScreenTimeLog: Codable, Sendable {
             let stop = min(end, day.end)
             let seconds = stop.timeIntervalSince(cursor)
             guard seconds > 0 else { break }
-            days[day.start, default: Day()].total += seconds
+            let key = Self.dayKey(for: day.start, calendar: calendar)
+            days[key, default: Day()].total += seconds
             if let application {
                 var entry =
-                    days[day.start]?.applications[application.id]
+                    days[key]?.applications[application.id]
                     ?? Application(id: application.id, name: application.name, seconds: 0)
                 entry.name = application.name
                 entry.seconds += seconds
-                days[day.start]?.applications[application.id] = entry
+                days[key]?.applications[application.id] = entry
             }
-            if let website { days[day.start]?.recordWebsite(website, seconds: seconds) }
+            if let website { days[key]?.recordWebsite(website, seconds: seconds) }
             cursor = stop
         }
     }
 
     @discardableResult
-    public mutating func prune(before cutoff: Date) -> Bool {
+    public mutating func prune(before cutoff: Date, calendar: Calendar) -> Bool {
+        let cutoffKey = Self.dayKey(for: cutoff, calendar: calendar)
         let previousCount = days.count
-        days = days.filter { $0.key >= cutoff }
+        days = days.filter { $0.key >= cutoffKey }
         return days.count < previousCount
+    }
+
+    private static func dayKey(for date: Date, calendar: Calendar) -> Date {
+        // Shift the instant by its local UTC offset so UTC start-of-day matches its civil calendar date.
+        let shifted = date.addingTimeInterval(TimeInterval(calendar.timeZone.secondsFromGMT(for: date)))
+        return utcGregorian.startOfDay(for: shifted)
+    }
+
+    private static func legacyDayKey(for date: Date) -> Date? {
+        let seconds = date.timeIntervalSinceReferenceDate
+        guard seconds.isFinite else { return nil }
+        // Legacy files stored local-midnight instants without a timezone.
+        // Nearest UTC midnight preserves UTC keys and offsets strictly inside (-12h, +12h).
+        let daySeconds: TimeInterval = 86_400
+        let nearestMidnight = floor((seconds + daySeconds / 2) / daySeconds) * daySeconds
+        return Date(timeIntervalSinceReferenceDate: nearestMidnight)
     }
 }
