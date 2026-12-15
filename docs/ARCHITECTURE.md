@@ -495,7 +495,7 @@ staged-content checks in `scripts/test-hooks.sh`, and Swift 6 concurrency
 (both SwiftPM targets including tests and `WinkWidget`) on `macos-26`,
 alongside `scripts/test-release.rb`, Node browser extension checks
 (`node --check` and `bridge.test.mjs`), `swift test`, `scripts/test-core.sh`,
-`scripts/build-app.sh`, and background `--smoke-test` across `macos-14` and
+`scripts/build-app.sh`, and background `--smoke-test` across `macos-15` and
 `macos-26`.
 
 Actual multi-monitor hardware behavior and
