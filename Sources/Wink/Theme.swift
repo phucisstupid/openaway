@@ -12,6 +12,17 @@ extension ViewSpacing {
     }
 }
 
+enum AppIconImage {
+    @MainActor static let current: NSImage = {
+        if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+            let image = NSImage(contentsOf: url)
+        {
+            return image
+        }
+        return NSApp.applicationIconImage
+    }()
+}
+
 enum BuiltInWellnessIcon {
     case blink
     case posture

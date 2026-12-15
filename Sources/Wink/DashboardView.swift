@@ -38,8 +38,8 @@ struct DashboardSidebarView: View {
     var body: some View {
         VStack(alignment: .leading) {
             HStack {
-                Image(nsImage: NSApp.applicationIconImage)
-                    .resizable().scaledToFit().frame(width: 28, height: 28)
+                Image(nsImage: AppIconImage.current)
+                    .resizable().interpolation(.high).scaledToFit().frame(width: 28, height: 28)
                     .accessibilityHidden(true)
                 Text("Wink").font(.title3.weight(.semibold))
                     .accessibilityAddTraits(.isHeader)

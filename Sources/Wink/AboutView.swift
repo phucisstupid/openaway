@@ -4,8 +4,9 @@ import SwiftUI
 struct AboutView: View {
     var body: some View {
         VStack {
-            Image(nsImage: NSApp.applicationIconImage)
+            Image(nsImage: AppIconImage.current)
                 .resizable()
+                .interpolation(.high)
                 .scaledToFit()
                 .frame(width: 78, height: 78)
                 .accessibilityHidden(true)
