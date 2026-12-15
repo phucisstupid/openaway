@@ -13,23 +13,43 @@ jobs:
   macos:
     strategy:
       matrix:
-        os: [macos-14, macos-26]
+        os: [macos-15, macos-26]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - name: Lint Swift
         if: matrix.os == 'macos-26'
-        run: xcrun swift-format lint --strict --recursive Package.swift Sources Tests scripts/make-icon.swift
+        run: git ls-files -z -- '*.swift' | xargs -0 xcrun swift-format lint --strict
       - name: Test staged Swift hook
         if: matrix.os == 'macos-26'
         run: ./scripts/test-hooks.sh
       - name: Test release automation
         run: ruby scripts/test-release.rb
+      - name: Test browser extension
+        run: |
+          set -euo pipefail
+          node --check BrowserExtension/background.js
+          node --test Tests/BrowserExtensionTests/bridge.test.mjs
       - name: Test timer behavior
         run: swift test
+      - name: Check Swift 6 concurrency
+        if: matrix.os == 'macos-26'
+        run: |
+          set -euo pipefail
+          swift build --build-tests -Xswiftc -swift-version -Xswiftc 6
+          xcrun swiftc -typecheck -swift-version 6 -parse-as-library -application-extension \
+            -module-name WinkWidget \
+            -sdk "$(xcrun --sdk macosx --show-sdk-path)" \
+            -target "$(uname -m)-apple-macos13.0" \
+            Sources/WinkCore/BreakWidgetSnapshot.swift \
+            Sources/WinkWidget/BreakWidget.swift
+      - name: Test core fallback runner
+        run: ./scripts/test-core.sh
       - name: Build native app
         run: ./scripts/build-app.sh
+      - name: Smoke test bundled app
+        run: dist/Wink.app/Contents/MacOS/Wink --smoke-test
       - uses: actions/upload-artifact@v7
         with:
-          name: OpenAway-${{ matrix.os }}
-          path: dist/OpenAway-macos.zip
+          name: Wink-${{ matrix.os }}
+          path: dist/Wink-macos.zip

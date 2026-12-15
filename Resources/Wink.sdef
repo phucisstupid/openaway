@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE dictionary SYSTEM "file://localhost/System/Library/DTDs/sdef.dtd">
+<dictionary title="Wink">
+    <suite name="Wink Suite" code="Wink" description="Control Wink’s break reminders.">
+        <command name="turn reminders on" code="WinkOn__" description="Enable scheduled break reminders.">
+            <cocoa class="WinkScriptCommand"/>
+        </command>
+        <command name="turn reminders off" code="WinkOff_" description="Disable scheduled break reminders until enabled again.">
+            <cocoa class="WinkScriptCommand"/>
+        </command>
+        <command name="restart routine" code="WinkRset" description="Restart the focus countdown and long-break cycle.">
+            <cocoa class="WinkScriptCommand"/>
+        </command>
+        <command name="take next break" code="WinkNext" description="Begin the next applicable break now.">
+            <cocoa class="WinkScriptCommand"/>
+        </command>
+        <command name="take long break" code="WinkLong" description="Begin a long break now.">
+            <cocoa class="WinkScriptCommand"/>
+        </command>
+        <command name="take custom break" code="WinkCust" description="Begin a break with a specific duration and optional message.">
+            <cocoa class="WinkScriptCommand"/>
+            <parameter name="duration" code="Secs" type="integer" description="Duration in seconds, from 5 to 7200.">
+                <cocoa key="duration"/>
+            </parameter>
+            <parameter name="message" code="Mesg" type="text" optional="yes" description="Message shown for this break.">
+                <cocoa key="message"/>
+            </parameter>
+        </command>
+        <command name="pause reminders" code="WinkPaus" description="Pause scheduled reminders and preserve the current countdown.">
+            <cocoa class="WinkScriptCommand"/>
+            <parameter name="duration" code="Secs" type="integer" optional="yes" description="Optional pause length in seconds, up to one day.">
+                <cocoa key="duration"/>
+            </parameter>
+        </command>
+        <command name="resume reminders" code="WinkRsme" description="Resume a manual pause.">
+            <cocoa class="WinkScriptCommand"/>
+        </command>
+        <command name="report recording started" code="WinkRecS" description="Pause Wink for a recording session.">
+            <cocoa class="WinkScriptCommand"/>
+            <parameter name="named" code="Name" type="text" description="A name that identifies this recording session.">
+                <cocoa key="sessionName"/>
+            </parameter>
+        </command>
+        <command name="report recording ended" code="WinkRecE" description="Clear the matching recording session.">
+            <cocoa class="WinkScriptCommand"/>
+            <parameter name="named" code="Name" type="text" description="The name provided when the recording started.">
+                <cocoa key="sessionName"/>
+            </parameter>
+        </command>
+        <command name="delay next break" code="WinkDlay" description="Add time to the next break when a snooze is available.">
+            <cocoa class="WinkScriptCommand"/>
+            <parameter name="duration" code="Secs" type="integer" description="Delay in seconds, from 1 to 10800.">
+                <cocoa key="duration"/>
+            </parameter>
+        </command>
+        <command name="skip upcoming break" code="WinkSkip" description="Skip the next scheduled break if advance skipping is allowed.">
+            <cocoa class="WinkScriptCommand"/>
+        </command>
+        <command name="show settings" code="WinkSets" description="Open the Wink settings window.">
+            <cocoa class="WinkScriptCommand"/>
+        </command>
+    </suite>
+</dictionary>
