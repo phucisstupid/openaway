@@ -153,7 +153,8 @@ struct InsightsView: View {
                         )
                         .accessibilityLabel(Text(day.date, format: .dateTime.weekday(.wide).month().day()))
                         .accessibilityValue(
-                            day.completed == 1 ? "1 completed break" : "\(day.completed) completed breaks")
+                            (day.completed == 1 ? "1 completed break" : "\(day.completed) completed breaks")
+                                + (day.date == selected ? ", selected" : ""))
                     }
                     .chartYScale(domain: 0...limit)
                     .chartXAxis {

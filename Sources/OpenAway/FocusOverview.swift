@@ -2,6 +2,7 @@ import SwiftUI
 
 struct FocusOverview: View {
     @ObservedObject var model: AppModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let status = model.timerStatus()
@@ -22,10 +23,7 @@ struct FocusOverview: View {
                 }
                 Spacer()
                 if let seconds = status.seconds {
-                    Text(timeString(seconds))
-                        .font(.system(.largeTitle, design: .rounded).weight(.medium))
-                        .monospacedDigit()
-                        .fixedSize()
+                    countdownLabel(seconds)
                 }
             }
             .accessibilityElement(children: .ignore)
@@ -56,7 +54,7 @@ struct FocusOverview: View {
                     Button("Take an Eye Break") { model.startBreak() }
                         .buttonStyle(BreakButtonStyle(prominent: true))
                 }
-                if !model.isManuallyPaused && model.engine.phase != .paused {
+                if !model.isManuallyPaused {
                     Menu("Pause") {
                         ForEach(PauseOption.allCases, id: \.self) { option in
                             if option == .untilResumed { Divider() }
@@ -87,5 +85,20 @@ struct FocusOverview: View {
             }
         }
         .controlSize(.large)
+    }
+
+    @ViewBuilder
+    private func countdownLabel(_ seconds: Int) -> some View {
+        let label = Text(timeString(seconds))
+            .font(.system(.largeTitle, design: .rounded).weight(.medium))
+            .monospacedDigit()
+            .fixedSize()
+        if #available(macOS 14.0, *), !reduceMotion {
+            label
+                .contentTransition(.numericText(countsDown: true))
+                .animation(.default, value: seconds)
+        } else {
+            label
+        }
     }
 }

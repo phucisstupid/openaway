@@ -113,8 +113,12 @@ private struct CustomWellnessEditor: View {
                 }
                 Spacer()
                 Button {
-                    NSApp?.keyWindow?.makeFirstResponder(nil)
-                    model.previewReminder(.custom(reminder))
+                    if NSApp?.keyWindow?.makeFirstResponder(nil) == false {
+                        NSApp?.keyWindow?.endEditing(for: nil)
+                    }
+                    var preview = reminder
+                    preview.normalize()
+                    model.previewReminder(.custom(preview))
                 } label: {
                     Label("Preview", systemImage: "play.fill")
                 }
@@ -122,11 +126,15 @@ private struct CustomWellnessEditor: View {
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Button("Save") {
-                    NSApp?.keyWindow?.makeFirstResponder(nil)
-                    if let index = model.settings.customWellnessReminders.firstIndex(where: { $0.id == reminder.id }) {
-                        model.settings.customWellnessReminders[index] = reminder
+                    if NSApp?.keyWindow?.makeFirstResponder(nil) == false {
+                        NSApp?.keyWindow?.endEditing(for: nil)
+                    }
+                    var saved = reminder
+                    saved.normalize()
+                    if let index = model.settings.customWellnessReminders.firstIndex(where: { $0.id == saved.id }) {
+                        model.settings.customWellnessReminders[index] = saved
                     } else {
-                        model.settings.customWellnessReminders.append(reminder)
+                        model.settings.customWellnessReminders.append(saved)
                     }
                     dismiss()
                 }

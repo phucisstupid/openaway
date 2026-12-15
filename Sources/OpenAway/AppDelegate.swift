@@ -9,6 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private var statusItem: NSStatusItem?
     private var statusSymbol: String?
     private var statusMenuIsOpen = false
+    private var openMenuStatusTitle: String?
     private var dashboard: NSWindow?
     private var breakWindows: [NSWindow] = []
     private var reminderPanel: NSPanel?
@@ -131,7 +132,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
             window.titlebarSeparatorStyle = .none
-            window.isMovableByWindowBackground = true
+            window.isMovableByWindowBackground = false
             window.minSize = NSSize(width: width, height: 500)
             window.isReleasedWhenClosed = false
             let frameName = smokeTesting ? "OpenAwayDashboardSmoke-\(UUID().uuidString)" : "OpenAwayDashboardExpanded"
@@ -683,19 +684,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             button.toolTip = toolTip
             button.setAccessibilityValue(status.spokenSummary)
         }
-        if statusMenuIsOpen, let summary = statusItem?.menu?.items.first, summary.title != status.summary {
-            summary.title = status.summary
-            summary.setAccessibilityLabel(status.spokenSummary)
+        if statusMenuIsOpen, let menu = statusItem?.menu {
+            if openMenuStatusTitle != status.title {
+                menuNeedsUpdate(menu)
+            } else if let summary = menu.items.first, summary.title != status.summary {
+                summary.title = status.summary
+                summary.setAccessibilityLabel(status.spokenSummary)
+            }
         }
     }
 
     func menuWillOpen(_ menu: NSMenu) { statusMenuIsOpen = true }
-    func menuDidClose(_ menu: NSMenu) { statusMenuIsOpen = false }
+    func menuDidClose(_ menu: NSMenu) {
+        statusMenuIsOpen = false
+        openMenuStatusTitle = nil
+    }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         menu.autoenablesItems = false
         let status = model.timerStatus()
+        openMenuStatusTitle = status.title
         let summary = NSMenuItem(title: status.summary, action: nil, keyEquivalent: "")
         summary.setAccessibilityLabel(status.spokenSummary)
         summary.isEnabled = false
@@ -788,12 +797,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         main.addItem(application)
         let edit = NSMenuItem()
         edit.submenu = NSMenu(title: "Edit")
-        for (title, selector, key) in [
-            ("Undo", Selector(("undo:")), "z"), ("Cut", #selector(NSText.cut(_:)), "x"),
-            ("Copy", #selector(NSText.copy(_:)), "c"), ("Paste", #selector(NSText.paste(_:)), "v"),
-            ("Select All", #selector(NSText.selectAll(_:)), "a"),
+        for (title, selector, key, modifiers) in [
+            ("Undo", Selector(("undo:")), "z", NSEvent.ModifierFlags.command),
+            ("Redo", Selector(("redo:")), "z", NSEvent.ModifierFlags([.command, .shift])),
+            ("Cut", #selector(NSText.cut(_:)), "x", NSEvent.ModifierFlags.command),
+            ("Copy", #selector(NSText.copy(_:)), "c", NSEvent.ModifierFlags.command),
+            ("Paste", #selector(NSText.paste(_:)), "v", NSEvent.ModifierFlags.command),
+            ("Select All", #selector(NSText.selectAll(_:)), "a", NSEvent.ModifierFlags.command),
         ] {
-            edit.submenu?.addItem(withTitle: title, action: selector, keyEquivalent: key)
+            let item = edit.submenu?.addItem(withTitle: title, action: selector, keyEquivalent: key)
+            item?.keyEquivalentModifierMask = modifiers
         }
         main.addItem(edit)
         let window = NSMenuItem()

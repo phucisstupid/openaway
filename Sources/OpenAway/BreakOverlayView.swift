@@ -3,6 +3,8 @@ import SwiftUI
 
 struct BreakOverlayView: View {
     @ObservedObject var model: AppModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
     var sampleKind: BreakKind?
 
     private var kind: BreakKind {
@@ -66,6 +68,8 @@ struct BreakOverlayView: View {
                         Text(escapeHint)
                             .font(.callout.weight(model.escapeArmed ? .semibold : .regular))
                             .foregroundStyle(.white)
+                            .opacity(model.escapeArmed || contrast == .increased ? 1 : 0.8)
+                            .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: model.escapeArmed)
                     }
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxHeight: .infinity, alignment: .bottom)
@@ -105,7 +109,7 @@ struct BreakOverlayView: View {
     private func timer(compact: Bool) -> some View {
         switch timerStyle {
         case .countdown:
-            Text(timeString(seconds))
+            let countdown = Text(timeString(seconds))
                 .font(.system(size: compact ? 54 : 88, weight: .light, design: .rounded))
                 .monospacedDigit()
                 .lineLimit(1)
@@ -113,6 +117,13 @@ struct BreakOverlayView: View {
                 .layoutPriority(1)
                 .accessibilityLabel("Time remaining")
                 .accessibilityValue(spokenDuration(seconds))
+            if #available(macOS 14.0, *), live, !reduceMotion {
+                countdown
+                    .contentTransition(.numericText(countsDown: true))
+                    .animation(.default, value: seconds)
+            } else {
+                countdown
+            }
         case .progress:
             ProgressView(value: live ? model.engine.progress : 0.5)
                 .progressViewStyle(.linear)

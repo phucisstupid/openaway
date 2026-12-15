@@ -47,6 +47,10 @@ struct GeneralView: View {
                 }
             }
         }
+        .onAppear { model.refreshLaunchAtLoginStatus() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            model.refreshLaunchAtLoginStatus()
+        }
         .alert("Reset settings to defaults?", isPresented: $showingReset) {
             Button("Cancel", role: .cancel) {}
             Button("Reset to Defaults", role: .destructive) {

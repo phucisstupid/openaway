@@ -125,7 +125,9 @@ private struct PlannedBreakEditor: View {
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Button("Save") {
-                    NSApp?.keyWindow?.makeFirstResponder(nil)
+                    if NSApp?.keyWindow?.makeFirstResponder(nil) == false {
+                        NSApp?.keyWindow?.endEditing(for: nil)
+                    }
                     plan.normalize()
                     save(plan)
                     dismiss()
@@ -186,8 +188,9 @@ private struct ScheduleTimePicker: View {
     }
 
     static func date(for minute: Int) -> Date {
-        Calendar.current.date(
-            from: DateComponents(year: 2001, month: 1, day: 15, hour: minute / 60, minute: minute % 60))
+        let clamped = min(max(0, minute), 1439)
+        return Calendar.current.date(
+            from: DateComponents(year: 2001, month: 1, day: 15, hour: clamped / 60, minute: clamped % 60))
             ?? Date(timeIntervalSinceReferenceDate: 0)
     }
 }
@@ -250,13 +253,63 @@ struct ScheduleUsage: Codable {
         var date: Date
         var snoozes = 0
         var advanceSkips = 0
+
+        init(date: Date, snoozes: Int = 0, advanceSkips: Int = 0) {
+            self.date = date
+            self.snoozes = max(0, snoozes)
+            self.advanceSkips = max(0, advanceSkips)
+        }
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            date = try values.decode(Date.self, forKey: .date)
+            snoozes = max(0, (try? values.decode(Int.self, forKey: .snoozes)) ?? 0)
+            advanceSkips = max(0, (try? values.decode(Int.self, forKey: .advanceSkips)) ?? 0)
+        }
     }
 
     var daily: Daily?
     var handledPlans: [UUID: Date] = [:]
 
+    init(daily: Daily? = nil, handledPlans: [UUID: Date] = [:]) {
+        self.daily = daily
+        self.handledPlans = handledPlans
+    }
+
+    init(from decoder: Decoder) {
+        guard let values = try? decoder.container(keyedBy: CodingKeys.self) else { return }
+        daily = try? values.decodeIfPresent(Daily.self, forKey: .daily)
+        if let pairs = try? values.decodeIfPresent(LossyPairDictionary<UUID, Date>.self, forKey: .handledPlans) {
+            handledPlans = pairs.values
+        } else if let keyed = try? values.decodeIfPresent(LossyDictionary<Date>.self, forKey: .handledPlans) {
+            handledPlans = Dictionary(
+                uniqueKeysWithValues: keyed.values.compactMap { key, value in
+                    UUID(uuidString: key).map { ($0, value) }
+                })
+        }
+    }
+
     func today(at date: Date, calendar: Calendar) -> Daily {
         if let daily, calendar.isDate(daily.date, inSameDayAs: date) { return daily }
         return Daily(date: calendar.startOfDay(for: date))
+    }
+
+    static func smokeCheck() -> Bool {
+        let keptID = UUID()
+        let json = """
+            {
+              "daily": { "date": 1000, "snoozes": 2, "advanceSkips": "bad" },
+              "handledPlans": ["\(keptID.uuidString)", 1000, "not-a-uuid", 1000, "\(UUID().uuidString)", "bad-date"]
+            }
+            """
+        guard let decoded = try? JSONDecoder().decode(ScheduleUsage.self, from: Data(json.utf8)),
+            let daily = decoded.daily, daily.snoozes == 2, daily.advanceSkips == 0,
+            decoded.handledPlans.count == 1, decoded.handledPlans[keptID] != nil
+        else { return false }
+        let roundTripData = try? JSONEncoder().encode(decoded)
+        guard let roundTripData, let restored = try? JSONDecoder().decode(ScheduleUsage.self, from: roundTripData),
+            restored.daily?.snoozes == 2, restored.handledPlans[keptID] == decoded.handledPlans[keptID]
+        else { return false }
+        return true
     }
 }

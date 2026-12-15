@@ -13,6 +13,7 @@ struct BrowserSettingsView: View {
         connection
             .onAppear { loadConnection() }
             .onChange(of: browser) { _ in loadConnection() }
+            .onChange(of: model.settingsResetCount) { _ in loadConnection() }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                 registrationStatus = BrowserConnection.registrationStatus(browser)
             }
@@ -129,6 +130,7 @@ struct BrowserSettingsView: View {
         do {
             try BrowserConnection.register(browser)
             loadConnection()
+            model.refreshBrowserBridge()
             NSWorkspace.shared.activateFileViewerSelecting([folder])
         } catch {
             registrationStatus = BrowserConnection.registrationStatus(browser)
@@ -140,6 +142,7 @@ struct BrowserSettingsView: View {
         do {
             try BrowserConnection.unregister(browser)
             loadConnection()
+            model.refreshBrowserBridge()
         } catch {
             registrationStatus = BrowserConnection.registrationStatus(browser)
             registrationError = error.localizedDescription
@@ -184,6 +187,7 @@ private struct BlockedWebsitesEditor: View {
         .scenePadding()
         .frame(width: 430)
         .onAppear { draft = domains.joined(separator: "\n") }
+        .onChange(of: draft) { _ in if error != nil { error = nil } }
     }
 
     private func save() {

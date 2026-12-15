@@ -9,16 +9,27 @@ final class ScreenTimeTracker {
     private var lastSavedAt = Date()
     private var dirty = false
 
+    private static let maxLogBytes = 16 * 1024 * 1024
+
     init(directory: URL?) {
         file = directory?.appendingPathComponent("screen-time.json")
-        if let file, let data = try? Data(contentsOf: file),
-            let saved = try? JSONDecoder().decode(ScreenTimeLog.self, from: data)
-        {
-            log = saved
+        if let file, let handle = try? FileHandle(forReadingFrom: file) {
+            defer { try? handle.close() }
+            if let data = try? handle.read(upToCount: Self.maxLogBytes + 1),
+                data.count <= Self.maxLogBytes,
+                let saved = try? JSONDecoder().decode(ScreenTimeLog.self, from: data)
+            {
+                log = saved
+            } else {
+                log = ScreenTimeLog()
+            }
         } else {
             log = ScreenTimeLog()
         }
-        prune(now: Date(), calendar: .current)
+        let now = Date()
+        let calendar = Calendar.current
+        prune(now: now, calendar: calendar)
+        retentionDay = calendar.startOfDay(for: now)
     }
 
     func sample(

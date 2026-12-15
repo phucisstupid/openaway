@@ -20,7 +20,7 @@ public struct CustomWellnessReminder: Codable, Equatable, Identifiable, Sendable
         self.id = id
     }
 
-    mutating func normalize() {
+    public mutating func normalize() {
         message = String(message.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))
         if message.isEmpty { message = "Take a breath." }
         icon = String(icon.trimmingCharacters(in: .whitespacesAndNewlines).prefix(64))

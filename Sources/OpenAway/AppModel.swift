@@ -1043,6 +1043,7 @@ final class AppModel: ObservableObject {
                     || OpenAwayScriptCommand.smokeCheck()
             ),
             ("Toggle pause and backward clock guards", togglePauseAndClockGuardSmokeCheck()),
+            ("ScheduleUsage corrupt JSON recovery", ScheduleUsage.smokeCheck()),
         ]
         return checks.compactMap { name, passed in passed ? nil : name }
     }
@@ -2194,11 +2195,31 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func refreshPresentation(now: Date = Date()) {
+    func refreshBrowserBridge(now: Date = Date()) {
         browserBridge.publish(
             preferences: settings.browser, tracksScreenTime: settings.recordScreenTime,
             resting: engine.phase == .resting && !isPreviewing, strict: engine.isStrictBreak,
             strictDeadline: engine.isStrictBreak ? engine.countdownDeadline : nil, now: now)
+    }
+
+    func refreshLaunchAtLoginStatus() {
+        guard persists else { return }
+        let status = SMAppService.mainApp.status
+        let expected = status == .enabled || status == .requiresApproval
+        if settings.launchAtLogin != expected {
+            synchronizingSettings = true
+            settings.launchAtLogin = expected
+            synchronizingSettings = false
+        }
+        if status == .requiresApproval {
+            launchAtLoginError = "Allow OpenAway in System Settings → General → Login Items."
+        } else if status == .enabled || !expected {
+            launchAtLoginError = nil
+        }
+    }
+
+    private func refreshPresentation(now: Date = Date()) {
+        refreshBrowserBridge(now: now)
         let status = timerStatus(at: now)
         if publishesWidget {
             breakWidgetPublisher.publish(engine: engine, stopped: isStopped, scheduledDate: status.scheduledDate)
