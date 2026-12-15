@@ -1,5 +1,3 @@
-import Foundation
-
 public struct WellnessReminderAppearance: Codable, Equatable, Sendable {
     public enum Position: String, Codable, CaseIterable, Sendable {
         case center, topLeft, topCenter, topRight

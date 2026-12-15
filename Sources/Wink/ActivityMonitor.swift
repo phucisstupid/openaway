@@ -28,6 +28,7 @@ final class ActivityMonitor {
     private static let videoApps = [
         "com.apple.TV", "com.apple.QuickTimePlayerX", "org.videolan.vlc", "com.colliderli.iina",
     ]
+    private static let videoPlayers = browsers + videoApps
     private static let meetingApps = [
         "us.zoom.xos", "com.microsoft.teams", "com.microsoft.teams2", "com.apple.FaceTime",
         "com.cisco.webexmeetingsapp", "com.webex.meetingmanager", "com.tinyspeck.slackmacgap",
@@ -108,18 +109,18 @@ final class ActivityMonitor {
                     // Safari can route sound through a WebKit helper shared with other apps.
                     let browserHelper =
                         bundleID.hasPrefix("com.apple.WebKit.") && Self.matches(foreground, apps: Self.browsers)
-                    let players = Self.browsers + Self.videoApps
                     let foregroundMatch = videoForeground.map { Self.matches(bundleID, apps: [$0]) } ?? true
                     videoAudio =
-                        videoAudio || browserHelper || (foregroundMatch && Self.matches(bundleID, apps: players))
+                        videoAudio || browserHelper
+                        || (foregroundMatch && Self.matches(bundleID, apps: Self.videoPlayers))
                 }
             } else {
-                // ponytail: older macOS exposes device-level activity, not its owner.
+                // Older macOS exposes device-level activity, not its owner.
                 // This can include duplex-device output; per-process checks need macOS 14.2+.
                 microphone = defaultDeviceRunning(kAudioHardwarePropertyDefaultInputDevice)
                 let output = defaultDeviceRunning(kAudioHardwarePropertyDefaultOutputDevice)
                 meetingAudio = output && Self.matches(foreground, apps: Self.meetingApps)
-                videoAudio = output && Self.matches(foreground, apps: Self.browsers + Self.videoApps)
+                videoAudio = output && Self.matches(foreground, apps: Self.videoPlayers)
             }
 
             if settings.pauseForMeetings {
@@ -130,7 +131,7 @@ final class ActivityMonitor {
                     meetingUntil = now.addingTimeInterval(5)
                 }
             }
-            // ponytail: audio I/O from known browsers/players is a video heuristic.
+            // Audio I/O from known browsers/players is a video heuristic.
             // Muted video may be missed; music or idle audio streams may match. Exact
             // browser playback would require an optional browser extension.
             if settings.pauseForVideo && videoAudio { videoUntil = now.addingTimeInterval(5) }

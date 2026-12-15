@@ -105,7 +105,7 @@ final class BreakEngineTests: XCTestCase {
         var plan = PlannedBreak()
         plan.title = "Lunch"
         let lunch = PlannedBreakOccurrence(plan: plan, date: origin)
-        engine.startPlannedBreak(lunch, now: origin)
+        _ = engine.startPlannedBreak(lunch, now: origin)
         let partial = try finishedRecord(engine.snooze(minutes: 5, now: time(10)))
         XCTAssertEqual(partial.source, .planned)
         XCTAssertFalse(partial.completed)

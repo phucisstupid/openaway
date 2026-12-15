@@ -5,7 +5,6 @@ struct WellnessView: View {
     @ObservedObject var model: AppModel
 
     var body: some View {
-        let volume = model.settings.wellnessPresentation.volume
         let followsPointer = model.settings.wellnessPresentation.followsPointer
         Form {
             Section {
@@ -34,18 +33,10 @@ struct WellnessView: View {
                 Toggle(
                     "Keep reminders on during automatic pauses",
                     isOn: $model.settings.adaptivePause.keepWellnessReminders)
-                LabeledContent("Sound volume") {
-                    HStack {
-                        Slider(value: $model.settings.wellnessPresentation.volume)
-                            .accessibilityLabel("Wellness reminder volume")
-                            .accessibilityValue(volume.formatted(.percent.precision(.fractionLength(0))))
-                        Text(volume.formatted(.percent.precision(.fractionLength(0))))
-                            .font(.callout).foregroundStyle(.secondary).monospacedDigit()
-                            .frame(minWidth: 36, alignment: .trailing)
-                            .accessibilityHidden(true)
-                    }.frame(maxWidth: 220)
-                }
-                .accessibilityElement(children: .contain)
+                VolumePreference(
+                    title: "Sound volume", accessibilityLabel: "Wellness reminder volume",
+                    value: $model.settings.wellnessPresentation.volume
+                )
                 .disabled(!hasWellnessSound)
             }
         }

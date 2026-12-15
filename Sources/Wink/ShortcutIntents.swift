@@ -48,19 +48,17 @@ public struct ControlWinkIntent: AppIntent {
             if let seconds, !(1...10_800).contains(seconds) {
                 throw WinkIntentError("Use a delay of 1 to 10800 seconds.")
             }
-            guard !model.isStopped, !model.isPreviewing, model.engine.phase != .paused || model.isManuallyPaused,
-                model.canSnooze
-            else {
+            guard !model.isPreviewing, model.canSnooze else {
                 throw WinkIntentError("No break can be delayed right now.")
             }
             model.snooze(seconds: seconds ?? 300)
         case .skip:
-            guard !model.isStopped, model.canSkipUpcomingBreak else {
+            guard model.canSkipUpcomingBreak else {
                 throw WinkIntentError("No upcoming break can be skipped.")
             }
             model.skipUpcomingBreak()
         case .restart:
-            guard model.canRestartCycle, !model.isPreviewing else {
+            guard model.canRestartCycle else {
                 throw WinkIntentError("The timer can’t be restarted right now.")
             }
             model.restartCycle()

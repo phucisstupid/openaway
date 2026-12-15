@@ -247,7 +247,6 @@ public struct BreakEngine: Sendable {
             source: .custom, message: message)
     }
 
-    @discardableResult
     public mutating func startPlannedBreak(_ occurrence: PlannedBreakOccurrence, now: Date) -> [EngineEvent] {
         guard !hasActiveBreak else { return [] }
         return beginBreak(

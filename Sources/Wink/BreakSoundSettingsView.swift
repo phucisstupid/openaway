@@ -14,20 +14,9 @@ struct BreakSoundSettingsView: View {
                         Text(pair.title).tag(pair)
                     }
                 }
-                LabeledContent("Volume") {
-                    HStack {
-                        Slider(value: $model.settings.breakSounds.volume)
-                            .accessibilityLabel("Break sounds volume")
-                            .accessibilityValue(
-                                model.settings.breakSounds.volume.formatted(.percent.precision(.fractionLength(0))))
-                        Text(model.settings.breakSounds.volume.formatted(.percent.precision(.fractionLength(0))))
-                            .font(.callout).foregroundStyle(.secondary).monospacedDigit()
-                            .frame(minWidth: 36, alignment: .trailing)
-                            .accessibilityHidden(true)
-                    }
-                    .frame(maxWidth: 220)
-                }
-                .accessibilityElement(children: .contain)
+                VolumePreference(
+                    title: "Volume", accessibilityLabel: "Break sounds volume",
+                    value: $model.settings.breakSounds.volume)
                 ForEach(BreakSoundStage.allCases) { stage in stageControls(stage) }
             }
             .disabled(!model.settings.soundEnabled)

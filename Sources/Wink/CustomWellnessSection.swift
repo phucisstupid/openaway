@@ -113,9 +113,7 @@ private struct CustomWellnessEditor: View {
                 }
                 Spacer()
                 Button {
-                    if NSApp?.keyWindow?.makeFirstResponder(nil) == false {
-                        NSApp?.keyWindow?.endEditing(for: nil)
-                    }
+                    NSApp?.keyWindow?.endFieldEditing()
                     var preview = reminder
                     preview.normalize()
                     model.previewReminder(.custom(preview))
@@ -126,9 +124,7 @@ private struct CustomWellnessEditor: View {
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Button("Save") {
-                    if NSApp?.keyWindow?.makeFirstResponder(nil) == false {
-                        NSApp?.keyWindow?.endEditing(for: nil)
-                    }
+                    NSApp?.keyWindow?.endFieldEditing()
                     var saved = reminder
                     saved.normalize()
                     if let index = model.settings.customWellnessReminders.firstIndex(where: { $0.id == saved.id }) {

@@ -74,8 +74,7 @@ if INTENTS_PROCESSOR="$(xcrun --find appintentsmetadataprocessor 2>/dev/null)" &
     INTENTS_TOOLCHAIN="$(cd "$(dirname "$INTENTS_PROCESSOR")/../.." && pwd)"
     INTENTS_SDK="$(xcrun --sdk macosx --show-sdk-path)"
     INTENTS_ARCH="$(lipo -archs "$INTENTS_BUILD_DIR/Wink")"
-    INTENTS_DEPLOYMENT_TARGET="$(/usr/libexec/PlistBuddy -c 'Print LSMinimumSystemVersion' "$APP_DIR/Contents/Info.plist")"
-    INTENTS_TRIPLE="$INTENTS_ARCH-apple-macos$INTENTS_DEPLOYMENT_TARGET"
+    INTENTS_TRIPLE="$INTENTS_ARCH-apple-macos$DEPLOYMENT_TARGET"
     INTENTS_SOURCES=()
     while IFS= read -r -d '' SOURCE_FILE; do
         INTENTS_SOURCES+=("$SOURCE_FILE")
@@ -98,7 +97,7 @@ if INTENTS_PROCESSOR="$(xcrun --find appintentsmetadataprocessor 2>/dev/null)" &
         -emit-const-values-path "$INTENTS_CONSTANTS" -o "$APP_WORK_DIR/intents.o" "${INTENTS_SOURCES[@]}"
     "$INTENTS_PROCESSOR" --output "$APP_DIR/Contents/Resources" --toolchain-dir "$INTENTS_TOOLCHAIN" \
         --module-name Wink --sdk-root "$INTENTS_SDK" --xcode-version "$INTENTS_VERSION" \
-        --platform-family macOS --deployment-target "$INTENTS_DEPLOYMENT_TARGET" --target-triple "$INTENTS_TRIPLE" \
+        --platform-family macOS --deployment-target "$DEPLOYMENT_TARGET" --target-triple "$INTENTS_TRIPLE" \
         --source-file-list "$APP_WORK_DIR/intents-sources" --swift-const-vals-list "$APP_WORK_DIR/intents-constants" \
         --no-app-shortcuts-localization
     test -s "$APP_DIR/Contents/Resources/Metadata.appintents/extract.actionsdata"

@@ -101,14 +101,13 @@ final class AppModel: ObservableObject {
 
     init(
         defaults: UserDefaults = .standard, persists: Bool = true, breakImageDirectory: URL? = nil,
-        publishesWidget: Bool? = nil,
         inputIdleSecondsProvider: (() -> TimeInterval)? = nil,
         adaptivePauseReasonProvider: (() -> String?)? = nil,
         continuousNowProvider: (() -> ContinuousClock.Instant)? = nil
     ) {
         self.defaults = defaults
         self.persists = persists
-        self.publishesWidget = publishesWidget ?? (persists && breakImageDirectory == nil)
+        self.publishesWidget = persists && breakImageDirectory == nil
         self.inputIdleSecondsProvider = inputIdleSecondsProvider ?? { Self.inputIdleSeconds }
         self.adaptivePauseReasonProvider = adaptivePauseReasonProvider
         self.continuousNowProvider = continuousNowProvider ?? { ContinuousClock().now }
@@ -156,8 +155,8 @@ final class AppModel: ObservableObject {
             }
         }
         displayConfigurationObserver?.invalidate()
-        displayConfigurationObserver = RecordingAwareness.observeDisplayReconfiguration { [weak self] in
-            self?.handleDisplayConfigurationChanged()
+        displayConfigurationObserver = DisplayConfigurationObserver { [weak self] in
+            self?.refreshDisplayMirroring()
         }
         let now = Date()
         lastPulse = now
@@ -207,8 +206,6 @@ final class AppModel: ObservableObject {
     var isQuietForRecording: Bool { recordingAwareness.pauseReason != nil }
     var hidesStrictBreakWindows: Bool { engine.isStrictBreak && (isSleeping || isDisplaySleeping || isLocked) }
     var isManuallyPaused: Bool { manuallyPaused && !pauseAfterBreak }
-    var completedToday: Int { completedCount(on: Date()) }
-    var restedTodaySeconds: Int { restedSeconds(on: Date()) }
     func recentBreaks(on date: Date) -> [BreakRecord] {
         guard let day = Calendar.current.dateInterval(of: .day, for: date) else { return [] }
         if let recentRecords, recentRecords.day == day { return recentRecords.records }
@@ -465,19 +462,12 @@ final class AppModel: ObservableObject {
         settingsResetCount += 1
     }
 
-    func clearBreakShortcutResult() {
-        breakShortcutResult = nil
-    }
-
     func handleFocusFilterChanged() {
         let now = Date()
         synchronizePause(now: now)
         refreshPresentation(now: now)
     }
 
-    func handleDisplayConfigurationChanged() {
-        refreshDisplayMirroring()
-    }
     func clearHistory() {
         screenTime.clear()
         records = []
@@ -548,7 +538,6 @@ final class AppModel: ObservableObject {
         }
         showReminder(kind, now: Date(), preview: true)
     }
-    func showDashboard() { coordinator?.showDashboard() }
 
     func addExcludedApp() {
         let panel = NSOpenPanel()
@@ -647,8 +636,6 @@ final class AppModel: ObservableObject {
         panel.prompt = "Import Sound"
         panel.allowedContentTypes = [.audio]
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        let access = url.startAccessingSecurityScopedResource()
-        defer { if access { url.stopAccessingSecurityScopedResource() } }
         try breakSoundPlayer.importSound(from: url, for: stage)
         settings.breakSounds[keyPath: stage.customName] = url.lastPathComponent
     }
@@ -1815,7 +1802,7 @@ final class AppModel: ObservableObject {
                 durationSeconds: 20, kind: .short, completed: index % 4 != 0)
         }
         model.records = Array(records.reversed())
-        guard model.completedToday == 3, model.restedTodaySeconds == 60,
+        guard model.completedCount(on: today) == 3, model.restedSeconds(on: today) == 60,
             model.completedCount(on: yesterday) == 3, model.skippedCount(on: yesterday) == 1,
             model.recentBreaks(on: today) == Array(records.prefix(4)),
             model.recentBreaks(on: yesterday) == Array(records[4..<8])
@@ -1823,15 +1810,17 @@ final class AppModel: ObservableObject {
         // A different calendar must invalidate already populated day buckets.
         model.historyCalendar = Calendar(identifier: calendar.identifier == .gregorian ? .buddhist : .gregorian)
         model.completedDays = [:]
-        guard model.completedToday == 3 else { return false }
+        guard model.completedCount(on: today) == 3 else { return false }
         let newest = BreakRecord(date: today.addingTimeInterval(60), durationSeconds: 30, kind: .short, completed: true)
         model.records.append(newest)
-        guard model.completedToday == 4, model.restedTodaySeconds == 90, model.recentBreaks(on: today).first == newest
+        guard model.completedCount(on: today) == 4, model.restedSeconds(on: today) == 90,
+            model.recentBreaks(on: today).first == newest
         else {
             return false
         }
         model.clearHistory()
-        return model.completedToday == 0 && model.restedTodaySeconds == 0 && model.recentBreaks(on: today).isEmpty
+        return model.completedCount(on: today) == 0 && model.restedSeconds(on: today) == 0
+            && model.recentBreaks(on: today).isEmpty
     }
 
     static func breakTitleSmokeCheck() -> Bool {
@@ -2279,7 +2268,6 @@ final class AppModel: ObservableObject {
         model.skipBreak()
         let history = model.records
         model.resetSettings()
-        model.clearBreakShortcutResult()
         return model.settings == AppSettings() && model.records == history && !history.isEmpty
             && model.settingsResetCount == 1 && model.breakShortcutResult == nil
     }
@@ -2424,7 +2412,7 @@ final class AppModel: ObservableObject {
         }
         if status == .requiresApproval {
             launchAtLoginError = "Allow Wink in System Settings → General → Login Items."
-        } else if status == .enabled || !expected {
+        } else {
             launchAtLoginError = nil
         }
     }
@@ -2465,7 +2453,7 @@ final class AppModel: ObservableObject {
         if (oldValue.breakStartShortcut != settings.breakStartShortcut && settings.breakStartShortcut.isEmpty)
             || (oldValue.breakEndShortcut != settings.breakEndShortcut && settings.breakEndShortcut.isEmpty)
         {
-            clearBreakShortcutResult()
+            breakShortcutResult = nil
         }
         engine.updateSettings(settings, now: now, strictElapsed: strictBreakElapsedSeconds)
         if let planned = engine.plannedBreak, !engine.hasActiveBreak, !settings.plannedBreaks.contains(planned.plan) {

@@ -1,5 +1,3 @@
-import Foundation
-
 public enum ShortcutAction: String, Codable, CaseIterable, Identifiable, Sendable {
     case takeBreak, takeLongBreak, customBreak, pauseResume, snooze, skipUpcoming, restartCycle, showActivity
 
