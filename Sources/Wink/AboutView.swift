@@ -19,7 +19,7 @@ struct AboutView: View {
             Text("An independent eye break reminder for macOS.")
                 .foregroundStyle(.secondary)
 
-            Link("Wink on GitHub", destination: URL(string: "https://github.com/phucisstupid/openaway")!)
+            Link("Wink on GitHub", destination: URL(string: "https://github.com/phucisstupid/wink")!)
         }
         .multilineTextAlignment(.center)
         .scenePadding()

@@ -1,4 +1,4 @@
-# OpenAway
+# Wink
 
 https://github.com/user-attachments/assets/6c6902e1-1c5e-4e9e-8c2b-2daf3a58ad65
 
@@ -10,16 +10,16 @@ Built with SwiftUI and AppKit. No accounts, analytics, or external dependencies.
 
 Requires **macOS 13 or later**.
 
-Download the latest [**OpenAway-macos-universal.dmg**](https://github.com/phucisstupid/openaway/releases/latest/download/OpenAway-macos-universal.dmg).
+Download the latest [**Wink-macos-universal.dmg**](https://github.com/phucisstupid/wink/releases/latest/download/Wink-macos-universal.dmg).
 Or install with Homebrew:
 
 ```sh
-brew install --cask phucisstupid/tap/openaway
+brew install --cask phucisstupid/tap/wink
 ```
 
 Homebrew installs the Apple Silicon build. The DMG supports Apple Silicon and Intel.
 
-OpenAway is ad-hoc signed and not notarized.
+Wink is ad-hoc signed and not notarized.
 If macOS blocks it, open **System Settings** > **Privacy & Security** and choose **Open Anyway**.
 
 ## Features
@@ -28,7 +28,7 @@ If macOS blocks it, open **System Settings** > **Privacy & Security** and choose
 - Automatic pauses for idle time, meetings, video playback, and selected apps.
 
 Preferences and history stay on your Mac.
-OpenAway does not capture screen, keyboard, camera, or microphone content.
+Wink does not capture screen, keyboard, camera, or microphone content.
 
 ## Development
 
@@ -36,7 +36,7 @@ Use Xcode or Apple's Command Line Tools on macOS:
 
 ```sh
 ./scripts/build-app.sh
-open dist/OpenAway.app
+open dist/Wink.app
 swift test
 ```
 
@@ -48,4 +48,4 @@ Repository guidance lives in [AGENTS.md](AGENTS.md).
 
 ## License
 
-[MIT](LICENSE). OpenAway is an independent project, not affiliated with LookAway.
+[MIT](LICENSE). Wink is an independent project, not affiliated with LookAway.

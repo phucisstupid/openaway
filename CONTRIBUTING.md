@@ -1,20 +1,20 @@
-# Contributing to OpenAway
+# Contributing to Wink
 
-OpenAway is a small, native macOS app built with SwiftUI and AppKit. It has no
+Wink is a small, native macOS app built with SwiftUI and AppKit. It has no
 third-party package dependencies. macOS 13 or later is supported at runtime. Build with Xcode 26 or its
 matching Command Line Tools to include Liquid Glass.
 
 1. Build the app with `./scripts/build-app.sh`.
 2. Run `swift test` for the deterministic timer tests.
-3. Launch `dist/OpenAway.app` and verify the affected flow.
+3. Launch `dist/Wink.app` and verify the affected flow.
 
 With Command Line Tools only, run `./scripts/test-core.sh` instead of `swift test`.
 Use `DEVELOPER_DIR=/Library/Developer/CommandLineTools` before either script if
 you need to override the selected Xcode without changing system settings.
 
-Keep timer behavior in `OpenAwayCore` so it can be tested with explicit dates.
+Keep timer behavior in `WinkCore` so it can be tested with explicit dates.
 Native window lifecycle, system integration, and persistence belong in the
-`OpenAway` executable target. The interface uses shared styles in `Theme.swift`.
+`Wink` executable target. The interface uses shared styles in `Theme.swift`.
 
 For changes to scheduling, test pause/resume, a delayed tick, snoozing, and long
 break cadence. For break-window changes, verify double-Escape dismissal, multiple
