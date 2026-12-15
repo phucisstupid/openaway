@@ -24,7 +24,8 @@ struct BreakOverlayView: View {
             let compact = size.height < 500
             let width = min(960, size.width)
             VStack {
-                Spacer()
+                clock(compact: compact)
+
                 VStack {
                     Text(message)
                         .font(.system(size: min(compact ? 38 : 56, width * 0.075), weight: .medium))
@@ -53,7 +54,7 @@ struct BreakOverlayView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxHeight: .infinity, alignment: .bottom)
                 } else {
-                    Spacer()
+                    Spacer().frame(maxHeight: .infinity)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -63,6 +64,25 @@ struct BreakOverlayView: View {
             BreakBackgroundView(model: model, isSample: sampleKind != nil)
                 .ignoresSafeArea()
         }
+    }
+
+    private func clock(compact: Bool) -> some View {
+        TimelineView(.everyMinute) { context in
+            let time = Text(context.date, format: .dateTime.hour().minute())
+            Label {
+                time.monospacedDigit()
+            } icon: {
+                Image(systemName: "clock")
+            }
+            .font(compact ? .title2 : .title)
+            .fontWeight(.medium)
+            .foregroundStyle(.white)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Current time")
+            .accessibilityValue(time)
+        }
+        .padding(.top)
+        .frame(maxHeight: .infinity, alignment: .top)
     }
 
     @ViewBuilder private func breakActions(compact: Bool) -> some View {
@@ -121,7 +141,7 @@ struct BreakScreenMiniature: View {
         let long = kind == .long
         let message = long ? "Stand up and stretch" : model.settings.breakMessage
         let seconds = long ? model.settings.longBreakDurationMinutes * 60 : model.settings.breakDurationSeconds
-        return "\(message), \(spokenDuration(seconds))"
+        return "\(message), countdown \(spokenDuration(seconds)), time of day shown"
     }
 }
 

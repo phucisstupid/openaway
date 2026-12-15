@@ -89,6 +89,9 @@ command opens General.
 Blur mode uses an active `NSVisualEffectView` with `behindWindow` blending in clear,
 nonopaque break windows. The desktop is never captured. Full-screen breaks center the message and
 countdown on a dimmed background, with controls and an Escape hint below.
+A clock above the message shows local time in the Mac’s preferred hour format.
+It updates every minute, independently of the break countdown. Eye breaks,
+long breaks and both inline and full-screen previews use the same clock.
 Compact displays use smaller type. The reminder panel cannot become key or main,
 keeping the foreground application's typing focus. Blink and posture reminders
 pair a short prompt with a static SF Symbol at the center of the current display
