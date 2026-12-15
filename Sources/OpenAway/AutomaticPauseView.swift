@@ -9,11 +9,6 @@ struct AutomaticPauseView: View {
             smartPause
             excludedApps
         }
-        .formStyle(.grouped)
-        .scrollContentBackground(.hidden)
-        .scrollIndicators(.automatic)
-        .toggleStyle(.switch)
-        .buttonStyle(.bordered)
     }
 
     private var smartPause: some View {
@@ -28,8 +23,8 @@ struct AutomaticPauseView: View {
         } header: {
             Text("Automatic pauses")
         } footer: {
-            note(
-                "Meetings use microphone or camera activity. Video detection uses audio from supported apps and browsers. Muted video can be missed, and browser audio can pause the timer."
+            Text(
+                "OpenAway checks whether the microphone or camera is in use. Video detection relies on app and browser audio, so muted videos may be missed."
             )
         }
     }
@@ -55,19 +50,15 @@ struct AutomaticPauseView: View {
             Button {
                 model.addExcludedApp()
             } label: {
-                Label("Add an app…", systemImage: "plus")
+                Label("Add App…", systemImage: "plus")
             }
         } header: {
             Text("Pause in apps")
         } footer: {
-            note("Pause reminders while one of these apps is in front.")
+            Text("Pause reminders while one of these apps is in front.")
         }
     }
 
-    private func note(_ text: String) -> some View {
-        Text(text).font(.caption).foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-    }
     private func appName(_ bundleID: String) -> String {
         NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)?.deletingPathExtension().lastPathComponent
             ?? bundleID

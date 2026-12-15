@@ -4,9 +4,14 @@ import QuartzCore
 import SwiftUI
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemValidation, NSWindowDelegate {
     private(set) var model: AppModel!
     private var statusItem: NSStatusItem?
+    private var statusSymbol: String?
+    private var statusMenuIsOpen = false
+    private static let windowSpacing = NSSize(
+        width: ViewSpacing.standardDistance(along: .horizontal),
+        height: ViewSpacing.standardDistance(along: .vertical))
     private var dashboard: NSWindow?
     private var breakWindows: [NSWindow] = []
     private var reminderPanel: NSPanel?
@@ -20,7 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private var animateTransitions = true
     private var reminderPresented = false
     private var reminderAnimation = 0
-    private var reminderShowsHeadsUp: Bool?
+    private var presentedWellnessKind: ReminderKind?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -93,16 +98,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             if !window.setFrameUsingName(frameName) {
                 let visible =
                     (window.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 960)
-                let size = NSSize(width: min(width, visible.width - 24), height: min(900, visible.height - 24))
+                let available = visible.insetBy(dx: Self.windowSpacing.width, dy: Self.windowSpacing.height)
+                let size = NSSize(width: min(width, available.width), height: min(780, available.height))
                 window.setFrame(
                     NSRect(
                         x: visible.midX - size.width / 2, y: visible.midY - size.height / 2,
                         width: size.width, height: size.height), display: false)
-            } else {
-                window.setFrame(
-                    NSRect(
-                        origin: window.frame.origin,
-                        size: NSSize(width: width, height: window.frame.height)), display: false)
             }
             window.setFrameAutosaveName(frameName)
             if smokeTesting {
@@ -134,8 +135,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         controller.addSplitViewItem(sidebar)
         let detail = NSSplitViewItem(viewController: NSHostingController(rootView: DashboardView(model: model)))
         detail.minimumThickness = 522
+        #if compiler(>=6.2)
+            if #available(macOS 26, *) {
+                // Let AppKit inset the form for the system sidebar.
+                detail.automaticallyAdjustsSafeAreaInsets = true
+            }
+        #endif
         controller.addSplitViewItem(detail)
         window.contentViewController = controller
+        // Give the sidebar focus before AppKit can scroll the form to its first text field.
+        window.contentView?.layoutSubtreeIfNeeded()
+        let sidebarView = sidebar.viewController.view
+        if let list = sidebarView.nextValidKeyView, list.isDescendant(of: sidebarView) {
+            window.initialFirstResponder = list
+        }
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -221,7 +234,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let mayPresent =
             !model.isPreviewing && model.engine.phase != .resting
             && (model.isReminderPreview || model.engine.phase != .paused)
-        let shouldShow = (model.isShowingHeadsUp || model.reminderText != nil) && mayPresent
+        let shouldShow = (model.isShowingHeadsUp || model.isShowingWellnessReminder) && mayPresent
         if shouldShow, let panel = reminderPanel { sizeReminderPanel(panel) }
         guard shouldShow != reminderPresented else { return }
         reminderPresented = shouldShow
@@ -230,8 +243,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         guard shouldShow else {
             guard let panel = reminderPanel else { return }
-            // Automatic pauses and breaks suppress the HUD immediately.
-            if !mayPresent || !animateTransitions {
+            // Only wellness reminders fade. A dismissed warning must not flash a wellness prompt.
+            if !mayPresent || !animateTransitions || presentedWellnessKind == nil {
                 panel.orderOut(nil)
                 return
             }
@@ -239,7 +252,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 context.duration = reduceMotion ? 0.12 : 0.25
                 panel.animator().alphaValue = 0
                 if !reduceMotion {
-                    panel.animator().setFrameOrigin(NSPoint(x: panel.frame.minX, y: panel.frame.minY + 10))
+                    panel.animator().setFrameOrigin(
+                        NSPoint(x: panel.frame.minX, y: panel.frame.minY + Self.windowSpacing.height))
                 }
             } completionHandler: { [weak self, weak panel] in
                 Task { @MainActor [weak self, weak panel] in
@@ -268,7 +282,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         sizeReminderPanel(panel)
         guard let destination = reminderOrigin(for: panel) else { return }
         panel.setFrameOrigin(
-            NSPoint(x: destination.x, y: destination.y + (reduceMotion || !animateTransitions ? 0 : 12)))
+            NSPoint(
+                x: destination.x,
+                y: destination.y + (reduceMotion || !animateTransitions ? 0 : Self.windowSpacing.height)))
         panel.alphaValue = animateTransitions ? 0 : 1
         panel.orderFrontRegardless()
         NSAnimationContext.runAnimationGroup { context in
@@ -280,12 +296,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     private func sizeReminderPanel(_ panel: NSPanel) {
         let showsHeadsUp = model.isShowingHeadsUp && !model.isReminderPreview
-        panel.hasShadow = showsHeadsUp
         panel.ignoresMouseEvents = !showsHeadsUp
-        if reminderShowsHeadsUp != showsHeadsUp {
-            // Update the hosting root before measuring a switch between card and icon.
+        let wellnessKind = showsHeadsUp ? nil : model.reminderKind
+        if presentedWellnessKind != wellnessKind {
+            // Update the hosting root before measuring a different reminder.
             (panel.contentView as? NSHostingView<WellnessReminderView>)?.rootView = WellnessReminderView(model: model)
-            reminderShowsHeadsUp = showsHeadsUp
+            presentedWellnessKind = wellnessKind
             panel.contentView?.layoutSubtreeIfNeeded()
         }
         guard let size = panel.contentView?.fittingSize, size.width > 0, size.height > 0,
@@ -300,7 +316,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if model.isShowingHeadsUp && !model.isReminderPreview {
             return NSPoint(
                 x: screen.visibleFrame.midX - panel.frame.width / 2,
-                y: screen.visibleFrame.maxY - panel.frame.height - 18)
+                y: screen.visibleFrame.maxY - panel.frame.height - Self.windowSpacing.height)
         }
         return NSPoint(
             x: screen.frame.midX - panel.frame.width / 2,
@@ -310,11 +326,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private func installStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
-            let image = NSImage(systemSymbolName: "leaf", accessibilityDescription: "OpenAway")
-            image?.isTemplate = true
-            button.image = image
-            button.imagePosition = .imageLeading
-            button.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+            button.setAccessibilityLabel("OpenAway")
+            button.imagePosition = .imageOnly
+            button.font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
         }
         let menu = NSMenu()
         menu.delegate = self
@@ -325,70 +339,96 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     func updateStatusItem() {
         guard let button = statusItem?.button else { return }
-        let title: String
-        if model.settings.showCountdownInMenuBar {
-            let seconds = model.engine.remainingSeconds
-            let time = String(format: "%d:%02d", seconds / 60, seconds % 60)
-            title =
-                model.engine.phase == .paused ? " Ⅱ" : model.isShowingHeadsUp && seconds == 0 ? " ···" : " \(time)"
-        } else {
-            title = ""
+        let status = model.timerStatus()
+        if statusSymbol != status.symbol {
+            let image = NSImage(systemSymbolName: status.symbol, accessibilityDescription: nil)
+            image?.isTemplate = true
+            button.image = image
+            statusSymbol = status.symbol
         }
+        let title = model.settings.showCountdownInMenuBar ? status.seconds.map(timeString) ?? "" : ""
+        let position: NSControl.ImagePosition = title.isEmpty ? .imageOnly : .imageLeading
+        if button.imagePosition != position { button.imagePosition = position }
         if button.title != title { button.title = title }
-        let toolTip =
-            model.engine.phase == .paused
-            ? "OpenAway — \(model.engine.pauseReason ?? "Paused")"
-            : "OpenAway — \(model.engine.phase == .resting ? "Time to rest" : "Your next moment of rest")"
-        if button.toolTip != toolTip { button.toolTip = toolTip }
+        let toolTip = "OpenAway — \(status.summary)"
+        if button.toolTip != toolTip {
+            button.toolTip = toolTip
+            button.setAccessibilityValue(status.spokenSummary)
+        }
+        if statusMenuIsOpen, let summary = statusItem?.menu?.items.first, summary.title != status.summary {
+            summary.title = status.summary
+            summary.setAccessibilityLabel(status.spokenSummary)
+        }
     }
+
+    func menuWillOpen(_ menu: NSMenu) { statusMenuIsOpen = true }
+    func menuDidClose(_ menu: NSMenu) { statusMenuIsOpen = false }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        let title: String
-        switch model.engine.phase {
-        case .paused: title = model.engine.pauseReason ?? "Paused"
-        case .resting: title = "Enjoy a moment away"
-        case .preparing where model.engine.remainingSeconds == 0: title = "Waiting for a pause in your work"
-        default:
-            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-            title = version.map { "OpenAway \($0)" } ?? "OpenAway"
-        }
-        let summary = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        menu.autoenablesItems = false
+        let status = model.timerStatus()
+        let summary = NSMenuItem(title: status.summary, action: nil, keyEquivalent: "")
+        summary.setAccessibilityLabel(status.spokenSummary)
         summary.isEnabled = false
         menu.addItem(summary)
         menu.addItem(.separator())
-        addItem("Take a Break", action: #selector(takeBreak), key: "b", modifiers: [.command, .shift], to: menu)
-        addItem("Take a Long Break", action: #selector(takeLongBreak), to: menu)
-        if model.engine.phase == .resting || model.engine.phase == .preparing || model.isPreviewing {
-            addItem(model.isPreviewing ? "Close Preview" : "Skip This Break", action: #selector(skip), to: menu)
+        if model.isPreviewing {
+            addItem("Close Preview", action: #selector(skip), to: menu)
+        } else {
+            if model.canStartBreak {
+                addItem(
+                    "Take an Eye Break", action: #selector(takeBreak), key: "b", modifiers: [.command, .shift], to: menu
+                )
+                addItem("Take a Long Break", action: #selector(takeLongBreak), to: menu)
+            }
+            if model.engine.phase == .resting || model.engine.phase == .preparing {
+                addItem("Skip This Break", action: #selector(skip), to: menu)
+            }
+            if model.engine.phase != .paused || model.manuallyPaused {
+                if model.canSnooze { addSnoozeMenu(to: menu) }
+                if menu.items.last?.isSeparatorItem != true { menu.addItem(.separator()) }
+                if model.manuallyPaused {
+                    addItem(
+                        "Resume", action: #selector(resume), key: "p", modifiers: [.command, .shift], to: menu)
+                } else {
+                    let pause = NSMenuItem(title: "Pause", action: nil, keyEquivalent: "")
+                    let choices = NSMenu()
+                    for option in PauseOption.allCases {
+                        if option == .untilResumed { choices.addItem(.separator()) }
+                        addItem(
+                            option.title, action: #selector(pauseFor(_:)),
+                            key: option == .untilResumed ? "p" : "", modifiers: [.command, .shift], to: choices
+                        ).tag = option.rawValue
+                    }
+                    pause.submenu = choices
+                    menu.addItem(pause)
+                }
+            }
         }
-        menu.addItem(.separator())
-        addItem(
-            model.engine.phase == .paused ? "Resume" : "Pause", action: #selector(togglePause), key: "p",
-            modifiers: [.command, .shift], to: menu)
-        let pause = NSMenuItem(title: "Pause for…", action: nil, keyEquivalent: "")
-        let pauseMenu = NSMenu()
-        for minutes in [15, 30, 60] {
-            let item = NSMenuItem(title: "\(minutes) minutes", action: #selector(pauseFor(_:)), keyEquivalent: "")
-            item.target = self
-            item.tag = minutes
-            pauseMenu.addItem(item)
-        }
-        pause.submenu = pauseMenu
-        menu.addItem(pause)
-        let snooze = NSMenuItem(title: "Delay Next Break", action: nil, keyEquivalent: "")
-        let snoozeMenu = NSMenu()
-        for minutes in [5, 10, 15] {
-            let item = NSMenuItem(title: "\(minutes) minutes", action: #selector(snoozeFor(_:)), keyEquivalent: "")
-            item.target = self
-            item.tag = minutes
-            snoozeMenu.addItem(item)
-        }
-        snooze.submenu = snoozeMenu
-        menu.addItem(snooze)
-        menu.addItem(.separator())
+        if menu.items.last?.isSeparatorItem != true { menu.addItem(.separator()) }
         addItem("Settings…", action: #selector(openSettings), key: ",", to: menu)
         addItem("Quit OpenAway", action: #selector(quit), key: "q", to: menu)
+    }
+
+    private func addSnoozeMenu(to menu: NSMenu) {
+        let title = model.engine.phase == .resting ? "Snooze" : "Delay Next Break"
+        let snooze = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        let choices = NSMenu()
+        for minutes in [5, 10, 15] {
+            addItem("\(minutes) Minutes", action: #selector(snoozeFor(_:)), to: choices).tag = minutes
+        }
+        snooze.submenu = choices
+        menu.addItem(snooze)
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        switch menuItem.action {
+        case #selector(takeBreak), #selector(takeLongBreak): return model.canStartBreak
+        case #selector(togglePause):
+            return !model.isPreviewing && (model.engine.phase != .paused || model.manuallyPaused)
+        default: return true
+        }
     }
 
     private func installMainMenu() {
@@ -398,7 +438,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         addItem("About OpenAway", action: #selector(openAbout), to: appMenu)
         addItem("Settings…", action: #selector(openSettings), key: ",", to: appMenu)
         appMenu.addItem(.separator())
-        addItem("Take a Break", action: #selector(takeBreak), key: "b", modifiers: [.command, .shift], to: appMenu)
+        addItem(
+            "Take an Eye Break", action: #selector(takeBreak), key: "b", modifiers: [.command, .shift], to: appMenu)
         addItem(
             "Pause or Resume", action: #selector(togglePause), key: "p", modifiers: [.command, .shift], to: appMenu)
         appMenu.addItem(.separator())
@@ -424,14 +465,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         NSApp.mainMenu = main
     }
 
+    @discardableResult
     private func addItem(
         _ title: String, action: Selector, key: String = "", modifiers: NSEvent.ModifierFlags = [.command],
         to menu: NSMenu
-    ) {
+    ) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
         item.keyEquivalentModifierMask = modifiers
         item.target = self
         menu.addItem(item)
+        return item
     }
 
     private func installObservers() {
@@ -488,8 +531,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     @objc private func takeBreak() { model.startBreak() }
     @objc private func takeLongBreak() { model.startBreak(kind: .long) }
     @objc private func skip() { model.skipBreak() }
+    @objc private func resume() {
+        if model.manuallyPaused && !model.isPreviewing { model.resume() }
+    }
     @objc private func togglePause() { model.togglePause() }
-    @objc private func pauseFor(_ sender: NSMenuItem) { model.pause(minutes: sender.tag) }
+    @objc private func pauseFor(_ sender: NSMenuItem) {
+        if let option = PauseOption(rawValue: sender.tag) { model.pause(for: option) }
+    }
     @objc private func snoozeFor(_ sender: NSMenuItem) { model.snooze(minutes: sender.tag) }
     @objc private func quit() { NSApp.terminate(nil) }
 
@@ -603,9 +651,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 && NSApp.mainMenu?.items.compactMap(\.submenu).allSatisfy { menu in
                     !menu.items.contains { $0.title == "Open OpenAway" }
                 } == true, "menus keep Settings without redundant Open OpenAway commands")
+        let pauseItems = statusMenu.items.first { $0.title == "Pause" }?.submenu?.items ?? []
         check(
-            statusMenu.items.first { $0.action == #selector(togglePause) }?.title == "Pause",
-            "active reminders show Pause in the status menu")
+            pauseItems.filter { $0.action == #selector(pauseFor(_:)) }.map(\.tag)
+                == PauseOption.allCases.map(\.rawValue),
+            "the status menu offers the same pause choices as General")
         if let button = statusItem?.button {
             updateStatusItem()
             let title = button.title
@@ -650,22 +700,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             }, "picture import persists, renders its pixels, rejects invalid images, and resets safely")
         check(imageBlurSmokeCheck(), "image blur reduces pixel contrast and returns to sharp at zero")
         check(ActivityMonitor.smokeCheck(), "activity metadata matching, disabled state, and unchanged permissions")
-        func wellnessIconIsCentered() -> Bool {
+        func wellnessReminderIsCentered() -> Bool {
             guard let panel = reminderPanel, let screen = NSScreen.main ?? NSScreen.screens.first else { return false }
             return panel.isVisible && !panel.canBecomeKey && !panel.canBecomeMain && panel.ignoresMouseEvents
-                && panel.frame.width <= 200 && panel.frame.height <= 200
+                && panel.frame.width > 0 && panel.frame.height > 0 && screen.visibleFrame.contains(panel.frame)
                 && abs(panel.frame.midX - screen.frame.midX) < 1 && abs(panel.frame.midY - screen.frame.midY) < 1
         }
         check(
             model.countdownSmokeCheck { [self] in
-                if model.isReminderPreview { return wellnessIconIsCentered() && breakWindows.isEmpty }
+                if model.isReminderPreview { return wellnessReminderIsCentered() && breakWindows.isEmpty }
                 if model.isShowingHeadsUp {
                     guard let panel = reminderPanel, let screen = NSScreen.main ?? NSScreen.screens.first else {
                         return false
                     }
                     return panel.isVisible && !panel.canBecomeKey && !panel.ignoresMouseEvents && breakWindows.isEmpty
                         && abs(panel.frame.midX - screen.visibleFrame.midX) < 1
-                        && abs(panel.frame.maxY - (screen.visibleFrame.maxY - 18)) < 1
+                        && abs(panel.frame.maxY - (screen.visibleFrame.maxY - Self.windowSpacing.height)) < 1
                 }
                 if model.isPreviewing || model.engine.phase == .resting {
                     return reminderPanel?.isVisible != true && breakWindows.count == NSScreen.screens.count
@@ -711,11 +761,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             model.engine.phase == .focusing && breakWindows.isEmpty && !model.escapeArmed,
             "second distinct Escape skips and clears confirmation")
         model.startBreak()
-        model.pause(minutes: nil)
+        model.pause(for: .untilResumed)
         check(model.engine.phase == .paused && breakWindows.isEmpty, "pause hides break windows")
         menuNeedsUpdate(statusMenu)
         check(
-            statusMenu.items.first { $0.action == #selector(togglePause) }?.title == "Resume",
+            statusMenu.items.first { $0.action == #selector(resume) }?.title == "Resume",
             "paused reminders show Resume in the status menu")
         model.resume()
         check(model.engine.phase == .resting && !breakWindows.isEmpty, "resume restores break windows")
@@ -736,7 +786,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         model.startBreak(kind: .long)
         model.skipBreak()
         check(breakWindows.isEmpty && model.engine.phase == .focusing, "skip closes long break windows")
-        model.pause(minutes: nil)
+        model.pause(for: .untilResumed)
         let pausedRemaining = model.engine.remainingSeconds
         model.snooze(minutes: 5)
         model.activeApplicationChanged()
@@ -748,13 +798,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let beforeReminderHistory = model.records
         let beforeReminderKeyWindow = NSApp.keyWindow
         model.previewReminder(.blink)
-        check(wellnessIconIsCentered(), "blink preview is a centered, nonactivating icon that lets clicks pass through")
+        check(
+            wellnessReminderIsCentered(),
+            "blink preview is a centered, nonactivating reminder that lets clicks pass through")
         check(
             model.reminderKind == .blink && model.engine.remainingSeconds == beforeReminder,
             "blink preview preserves focus timer")
         model.previewReminder(.posture)
         check(
-            wellnessIconIsCentered(), "posture preview is a centered, nonactivating icon that lets clicks pass through")
+            wellnessReminderIsCentered(),
+            "posture preview is a centered, nonactivating reminder that lets clicks pass through")
         check(
             model.reminderKind == .posture && model.engine.remainingSeconds == beforeReminder,
             "posture preview preserves focus timer")
@@ -764,29 +817,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if let activeID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier {
             model.settings.excludedBundleIDs = [activeID]
             check(
-                model.engine.phase == .paused && model.reminderText == nil && reminderPanel?.isVisible == false,
+                model.engine.phase == .paused && !model.isShowingWellnessReminder && reminderPanel?.isVisible == false,
                 "foreground exclusion pauses and dismisses reminder")
             model.settings.excludedBundleIDs = []
             check(model.engine.phase == .focusing, "removing foreground exclusion resumes timer")
         } else {
             failures.append("foreground application available for exclusion check")
         }
-        model.pause(minutes: nil)
+        model.pause(for: .untilResumed)
         model.begin()
         model.previewReminder(.blink)
-        check(wellnessIconIsCentered(), "blink preview appears while paused")
+        check(wellnessReminderIsCentered(), "blink preview appears while paused")
         let pausedTimer = model.engine.remainingSeconds
         let previewHistory = model.records
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.25) { [self] in
             check(
-                model.reminderText == nil && !model.isReminderPreview && reminderPanel?.isVisible != true
+                !model.isShowingWellnessReminder && !model.isReminderPreview && reminderPanel?.isVisible != true
                     && model.engine.remainingSeconds == pausedTimer && model.records == previewHistory,
                 "live blink preview expires after 1.5 seconds without changing timer or history")
             model.previewReminder(.posture)
-            check(wellnessIconIsCentered(), "posture preview appears while paused")
+            check(wellnessReminderIsCentered(), "posture preview appears while paused")
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.25) { [self] in
                 check(
-                    model.reminderText == nil && !model.isReminderPreview && reminderPanel?.isVisible != true
+                    !model.isShowingWellnessReminder && !model.isReminderPreview && reminderPanel?.isVisible != true
                         && model.engine.remainingSeconds == pausedTimer && model.records == previewHistory,
                     "live posture preview expires after 1.5 seconds without changing timer or history")
                 animateTransitions = true

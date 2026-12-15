@@ -5,8 +5,10 @@ import OpenAwayCore
 import ServiceManagement
 import UniformTypeIdentifiers
 
-enum ReminderKind: String {
-    case headsUp, posture, blink
+enum ReminderKind {
+    case posture, blink
+
+    var message: String { self == .posture ? "Relax your shoulders" : "Blink slowly" }
 }
 
 @MainActor
@@ -22,9 +24,8 @@ final class AppModel: ObservableObject {
         }
     }
     @Published var selectedPage = "general"
-    @Published var reminderText: String?
+    @Published private(set) var isShowingWellnessReminder = false
     @Published private(set) var reminderKind: ReminderKind = .posture
-    @Published private(set) var reminderStartedAt = Date()
     @Published private(set) var isReminderPreview = false
     @Published var launchAtLoginError: String?
     @Published private(set) var breakImage: NSImage?
@@ -139,10 +140,16 @@ final class AppModel: ObservableObject {
         return count
     }
 
+    var canSnooze: Bool {
+        !isPreviewing && (engine.phase != .paused || (manuallyPaused && !pausedDuringRest))
+    }
+
+    var canStartBreak: Bool {
+        !isPreviewing && (engine.phase == .focusing || engine.phase == .preparing)
+    }
+
     func startBreak(kind: BreakKind = .short) {
-        isPreviewing = false
-        manuallyPaused = false
-        manualPauseUntil = nil
+        guard canStartBreak else { return }
         pausedForIdle = false
         dismissReminder()
         consume(engine.startBreak(now: Date(), kind: kind))
@@ -150,16 +157,8 @@ final class AppModel: ObservableObject {
     }
 
     func snooze(minutes: Int) {
-        if isPreviewing {
-            closePreview()
-            return
-        }
-        // Adding time to a paused focus timer preserves the user's pause intent.
-        if engine.phase != .paused || pausedDuringRest {
-            manuallyPaused = false
-            manualPauseUntil = nil
-            pausedForIdle = false
-        }
+        guard canSnooze else { return }
+        // Extending a paused focus timer preserves the user's pause intent.
         consume(engine.snooze(minutes: minutes, now: Date()))
         dismissReminder()
         refreshPresentation()
@@ -170,6 +169,7 @@ final class AppModel: ObservableObject {
             closePreview()
             return
         }
+        guard engine.phase == .resting || engine.phase == .preparing else { return }
         consume(engine.skipBreak(now: Date()))
         dismissReminder()
         refreshPresentation()
@@ -191,14 +191,15 @@ final class AppModel: ObservableObject {
     }
 
     func togglePause() {
-        if engine.phase == .paused { resume() } else { pause(minutes: nil) }
+        guard !isPreviewing else { return }
+        if manuallyPaused { resume() } else { pause(for: .untilResumed) }
     }
 
-    func pause(minutes: Int?) {
-        closePreview()
+    func pause(for option: PauseOption, now: Date = Date()) {
+        guard !isPreviewing, engine.phase != .paused else { return }
         manuallyPaused = true
-        manualPauseUntil = minutes.map { Date().addingTimeInterval(TimeInterval(max(1, $0) * 60)) }
-        synchronizePause(now: Date())
+        manualPauseUntil = option.deadline(from: now)
+        synchronizePause(now: now)
         dismissReminder()
         refreshPresentation()
     }
@@ -219,19 +220,13 @@ final class AppModel: ObservableObject {
         persistHistory()
     }
     func dismissReminder() {
-        reminderText = nil
+        isShowingWellnessReminder = false
         isReminderPreview = false
         reminderExpiresAt = nil
         coordinator?.synchronizeReminder()
     }
     func previewReminder(_ kind: ReminderKind) {
-        let text: String
-        switch kind {
-        case .headsUp: text = "A short pause for your eyes is coming soon."
-        case .posture: text = "Let your shoulders drop. Sit comfortably."
-        case .blink: text = "Close your eyes gently, then open them slowly."
-        }
-        showReminder(kind, text: text, now: Date(), preview: true)
+        showReminder(kind, now: Date(), preview: true)
     }
     func showDashboard() { coordinator?.showDashboard() }
 
@@ -373,16 +368,16 @@ final class AppModel: ObservableObject {
         if engine.phase == .focusing && !isReminderPreview {
             blinkElapsed += elapsed
             postureElapsed += elapsed
-            if reminderText == nil && settings.postureReminderEnabled
+            if !isShowingWellnessReminder && settings.postureReminderEnabled
                 && postureElapsed >= Double(settings.postureIntervalMinutes * 60)
             {
                 postureElapsed = 0
-                showReminder(.posture, text: "Let your shoulders drop. Sit comfortably.", now: now)
-            } else if reminderText == nil && settings.blinkReminderEnabled
+                showReminder(.posture, now: now)
+            } else if !isShowingWellnessReminder && settings.blinkReminderEnabled
                 && blinkElapsed >= Double(settings.blinkIntervalMinutes * 60)
             {
                 blinkElapsed = 0
-                showReminder(.blink, text: "Close your eyes gently, then open them slowly.", now: now)
+                showReminder(.blink, now: now)
             }
         }
         if let expiry = reminderExpiresAt, now >= expiry { dismissReminder() }
@@ -421,7 +416,14 @@ final class AppModel: ObservableObject {
         } else if isLocked {
             reason = "Screen is locked"
         } else if manuallyPaused {
-            reason = manualPauseUntil == nil ? "Paused by you" : "Taking a pause"
+            if let until = manualPauseUntil {
+                let time = until.formatted(.dateTime.hour().minute())
+                reason =
+                    Calendar.current.isDate(until, inSameDayAs: now)
+                    ? "Paused until \(time)" : "Paused until tomorrow at \(time)"
+            } else {
+                reason = "Paused"
+            }
         } else if !resting, !settings.excludedBundleIDs.isEmpty,
             let active = NSWorkspace.shared.frontmostApplication,
             let id = active.bundleIdentifier,
@@ -474,13 +476,12 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func showReminder(_ kind: ReminderKind, text: String, now: Date, preview: Bool = false) {
+    private func showReminder(_ kind: ReminderKind, now: Date, preview: Bool = false) {
         guard !isPreviewing && engine.phase != .resting && (preview || engine.phase != .paused) else { return }
-        reminderStartedAt = now
         reminderKind = kind
         isReminderPreview = preview
-        reminderText = text
-        reminderExpiresAt = now.addingTimeInterval(kind == .headsUp ? 10 : 1.5)
+        isShowingWellnessReminder = true
+        reminderExpiresAt = now.addingTimeInterval(1.5)
         coordinator?.synchronizeReminder()
     }
 
@@ -490,10 +491,55 @@ final class AppModel: ObservableObject {
             ("Sleep and wake", sleepResetSmokeCheck()),
             ("Active timer", activePulseSmokeCheck()),
             ("Paused timer", pausedPulseSmokeCheck()),
+            ("Timer controls", timerControlsSmokeCheck()),
             ("Reminder expiry", reminderSmokeCheck()),
             ("Short and long break previews", previewKindSmokeCheck()),
         ]
         return checks.compactMap { name, passed in passed ? nil : name }
+    }
+
+    private static func timerControlsSmokeCheck() -> Bool {
+        let model = AppModel(persists: false)
+        model.settings.idlePauseEnabled = false
+        model.settings.pauseForMeetings = false
+        model.settings.pauseForVideo = false
+        model.settings.soundEnabled = false
+        let now = Date()
+        let tomorrow = Calendar.current.dateInterval(of: .day, for: now)?.end
+        let deadlines: [Date?] = [
+            now.addingTimeInterval(300), now.addingTimeInterval(900),
+            now.addingTimeInterval(3600), tomorrow, nil,
+        ]
+        guard PauseOption.allCases.count == deadlines.count, tomorrow != nil,
+            timeString(3601) == "1:00:01", model.canStartBreak
+        else { return false }
+        for (option, deadline) in zip(PauseOption.allCases, deadlines) {
+            model.pause(for: option, now: now)
+            let remaining = model.engine.remainingSeconds
+            model.startBreak()
+            guard model.manualPauseUntil == deadline, model.engine.phase == .paused,
+                model.timerStatus().seconds == nil, model.manuallyPaused
+            else { return false }
+            model.resume()
+            guard model.engine.phase == .focusing, model.engine.remainingSeconds == remaining else { return false }
+        }
+        model.pause(for: .untilResumed)
+        model.previewBreak()
+        model.togglePause()
+        guard model.manuallyPaused else { return false }
+        model.closePreview()
+        model.resume()
+        model.previewBreak()
+        model.togglePause()
+        model.startBreak()
+        guard model.isPreviewing, model.timerStatus().seconds == nil else { return false }
+        model.handleEscape()
+        model.startBreak()
+        model.handleEscape(now: now)
+        model.handleEscape(isRepeat: true, now: now.addingTimeInterval(0.1))
+        guard model.engine.phase == .resting, model.escapeArmed, model.records.isEmpty else { return false }
+        model.handleEscape(now: now.addingTimeInterval(0.5))
+        return model.engine.phase == .focusing && model.records.count == 1 && !model.records[0].completed
     }
 
     private static func previewKindSmokeCheck() -> Bool {
@@ -515,29 +561,30 @@ final class AppModel: ObservableObject {
         model.settings.pauseForMeetings = false
         model.settings.pauseForVideo = false
         model.settings.idlePauseEnabled = false
+        model.settings.postureReminderEnabled = true
         model.settings.blinkReminderEnabled = true
         model.blinkElapsed = Double(model.settings.blinkIntervalMinutes * 60)
         model.postureElapsed = Double(model.settings.postureIntervalMinutes * 60)
         model.pulse()
-        guard model.reminderKind == .posture, model.reminderText != nil else { return false }
+        guard model.reminderKind == .posture, model.isShowingWellnessReminder else { return false }
         model.pulse()
         guard model.reminderKind == .posture else { return false }
         model.dismissReminder()
         model.pulse()
-        guard model.reminderKind == .blink, model.reminderText != nil else { return false }
-        model.pause(minutes: nil)
+        guard model.reminderKind == .blink, model.isShowingWellnessReminder else { return false }
+        model.pause(for: .untilResumed)
         let remaining = model.engine.remainingSeconds
         let history = model.records
         for kind in [ReminderKind.blink, .posture] {
             let presentedAt = Date()
             model.previewReminder(kind)
-            guard model.reminderStartedAt >= presentedAt, let expiry = model.reminderExpiresAt,
+            guard let expiry = model.reminderExpiresAt,
                 abs(expiry.timeIntervalSince(presentedAt) - 1.5) < 0.1
             else { return false }
             model.pulse(now: expiry.addingTimeInterval(-0.01), inputIdleSeconds: 0)
-            guard model.reminderText != nil, model.isReminderPreview else { return false }
+            guard model.isShowingWellnessReminder, model.isReminderPreview else { return false }
             model.pulse(now: expiry, inputIdleSeconds: 0)
-            guard model.reminderText == nil, !model.isReminderPreview,
+            guard !model.isShowingWellnessReminder, !model.isReminderPreview,
                 model.engine.remainingSeconds == remaining, model.records == history
             else { return false }
         }
@@ -661,7 +708,7 @@ final class AppModel: ObservableObject {
         model.settings.pauseForMeetings = false
         model.settings.pauseForVideo = false
         model.settings.idlePauseEnabled = false
-        model.pause(minutes: 1)
+        model.pause(for: .fiveMinutes)
         guard let expiry = model.manualPauseUntil else { return false }
         let remaining = model.engine.remainingSeconds
         var publications = 0
@@ -688,6 +735,9 @@ final class AppModel: ObservableObject {
     static func resetSettingsSmokeCheck() -> Bool {
         let model = AppModel(persists: false)
         model.settings.soundEnabled = false
+        model.settings.idlePauseEnabled = false
+        model.settings.pauseForMeetings = false
+        model.settings.pauseForVideo = false
         model.settings.breakIntervalMinutes = 45
         model.settings.breakTheme = "blur"
         model.settings.breakMessage = "Custom message"
@@ -781,7 +831,7 @@ final class AppModel: ObservableObject {
         guard isShowingHeadsUp, engine.remainingSeconds == 0, presentationMatches() else { return false }
         pulse(now: now.addingTimeInterval(20), inputIdleSeconds: 2.9)
         guard isShowingHeadsUp, records.isEmpty, presentationMatches() else { return false }
-        pause(minutes: nil)
+        pause(for: .untilResumed)
         guard !isShowingHeadsUp, presentationMatches() else { return false }
         manuallyPaused = false
         let resumedAt = Date()

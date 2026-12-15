@@ -1,4 +1,3 @@
-import OpenAwayCore
 import SwiftUI
 
 struct WellnessView: View {
@@ -17,18 +16,11 @@ struct WellnessView: View {
                 isEnabled: $model.settings.postureReminderEnabled, interval: $model.settings.postureIntervalMinutes
             ) { model.previewReminder(.posture) }
         }
-        .formStyle(.grouped)
-        .scrollContentBackground(.hidden)
-        .scrollIndicators(.automatic)
-        .toggleStyle(.switch)
-        .buttonStyle(.bordered)
-        .controlSize(.regular)
     }
 
     private var previewUnavailable: Bool {
         model.isPreviewing || model.engine.phase == .resting
     }
-
 }
 
 private struct WellnessReminderSection: View {
@@ -42,28 +34,21 @@ private struct WellnessReminderSection: View {
 
     var body: some View {
         Section {
-            LabeledContent {
-                HStack(spacing: 10) {
-                    Toggle(title, isOn: $isEnabled)
-                        .labelsHidden()
-                        .accessibilityLabel("Enable \(title.lowercased())")
-                    Button(action: preview) {
-                        Label("Preview", systemImage: "play.fill")
-                    }
-                    .buttonStyle(SecondaryButtonStyle())
+            HStack {
+                Image(systemName: symbol)
+                    .foregroundStyle(.tint)
+                    .frame(width: 18)
+                    .accessibilityHidden(true)
+                Text(title).font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button("Preview", action: preview)
                     .accessibilityLabel("Preview \(title.lowercased())")
                     .disabled(previewUnavailable)
-                }
-            } label: {
-                Label {
-                    Text(title).font(.headline)
-                } icon: {
-                    Image(systemName: symbol)
-                        .foregroundStyle(.tint)
-                        .frame(width: 28, height: 28)
-                        .background(Palette.soft, in: RoundedRectangle(cornerRadius: 7))
-                }
+                Toggle(title, isOn: $isEnabled)
+                    .labelsHidden()
             }
+            .accessibilityElement(children: .contain)
             NumberPreference(title: "Repeat every", value: $interval, range: intervalRange)
                 .disabled(!isEnabled)
         }

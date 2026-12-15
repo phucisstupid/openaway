@@ -27,6 +27,12 @@ breaks are recorded separately from completed breaks. Only completed short break
 advance the longer-break cadence. The engine has no knowledge of windows, system
 idle time, sound, or persistence.
 
+A new installation starts with a 20-second eye break every 20 minutes. Users
+can opt in to long breaks, blink reminders and posture reminders.
+Preferences retain saved
+choices, including the old enabled default for long breaks in files that predate
+that toggle. Reset to Defaults uses the new defaults and retains break history.
+
 ## Application model
 
 `AppModel` runs on the main actor. A half-second pulse advances active timers and
@@ -52,7 +58,7 @@ and their previews expire after 1.5 seconds.
 
 Settings and bounded history are JSON-encoded into the app's UserDefaults domain.
 The launch-at-login setting uses ServiceManagement; failures are exposed in
-General → Application. A preview is independent presentation state and does not alter
+General. A preview is independent presentation state and does not alter
 the timer or create activity records.
 
 Completed-break counts and rest durations are grouped by calendar day and cached
@@ -71,28 +77,25 @@ New break windows, including previews, fade in together over 0.55 seconds with a
 native ease-in/ease-out curve. Reduce Motion uses a brief 0.12-second opacity fade.
 Keyboard handling is active throughout the transition; dismissing a break closes
 its windows immediately without waiting for the entrance animation.
-The status menu's normal heading is OpenAway followed by the bundle version.
-It opens General through Settings and labels its reminder toggle Pause or Resume.
-It has no duplicate Open OpenAway command.
-The menu bar button updates its title and tooltip only when their text changes,
-avoiding redundant native layout and redraw work on the half-second pulse.
+General, the menu bar and the advance reminder share a timer description.
+The menu bar uses a template SF Symbol and an optional countdown. Its menu
+updates the summary while open. General and the menu offer the same pause
+choices of 5 minutes, 15 minutes, 1 hour, until the next local midnight or
+until manually resumed. Timed pauses show their resume time. Shift-Command-P
+pauses indefinitely or resumes a manual pause. Automatic pauses show their reason.
+Preview and pause states prevent starting a replacement break. The Settings
+command opens General.
 
 Blur mode uses an active `NSVisualEffectView` with `behindWindow` blending in clear,
-nonopaque break windows. The desktop is never captured. The centered glass panel holds the break type, message, and countdown.
-On large displays the panel grows to 860 points wide, with a headline up to 78
-points and a 70-point countdown. Compact displays use smaller type and insets.
-The current time sits above the panel and break controls sit below it. The reminder panel cannot
-become key or main, keeping the foreground application's typing focus.
-Blink and posture reminders show only a circular gradient icon at the center of
-the current display and let clicks pass through. Native SwiftUI paths animate a
-blink using only inward-facing chevrons: their upper and lower strokes move
-vertically in a 0.4-second cycle, closing fully into straight lines, with narrow
-lid openings and space between the eyes. Posture shows a minimal seated figure
-on a fixed chair, straightening its back in 0.8 seconds, then holding upright.
-Both use the same gradient and dark strokes. Reduce Motion keeps both icons still.
+nonopaque break windows. The desktop is never captured. Full-screen breaks center the message and
+countdown on a dimmed background, with controls and an Escape hint below.
+Compact displays use smaller type. The reminder panel cannot become key or main,
+keeping the foreground application's typing focus. Blink and posture reminders
+pair a short prompt with a static SF Symbol at the center of the current display
+and let clicks pass through.
 The advance break popup stays at the top center during the warning and wait.
 A system symbol and headline show the countdown or idle state. A native control
-group keeps the three snooze choices beside the Start now button. The panel
+group keeps the three snooze choices beside the Start Now button. The panel
 uses system glass or a solid background with Reduce Transparency and keeps
 the controls readable without taking keyboard focus.
 
@@ -113,14 +116,14 @@ The dashboard uses `NSSplitViewController` with a full-height sidebar
 sidebar material, rounded glass on macOS 26+, and native window-control layout.
 The sidebar header sits below the native window controls. The detail pane uses
 the standard top, side, and bottom margins of a native grouped form.
-An inset divider separates the app icon and name from the navigation list.
 The 200-point sidebar uses a native SwiftUI `List(selection:)` with `.sidebar`
 style for General, Breaks, Wellness Reminders, Automation, Keyboard Shortcuts,
-Activity, and About. General opens by default. It groups the focus timer,
-appearance, break screen, sounds, and application preferences. The break screen
-miniature uses the same panel as a full-screen preview and supports short and
-long breaks. Breaks groups interval and duration controls, Wellness Reminders
-groups blink and posture controls, and Automation holds automatic pause settings.
+Activity, and About. General opens by default. It starts with the current timer
+and a schedule summary that opens Breaks. Launch at login, appearance, the break
+screen, and sounds follow. The inline preview uses the same content as a
+full-screen preview and supports both eye and long breaks. Breaks shows eye
+break timing above optional long breaks. Wellness Reminders groups blink and
+posture controls. Automation holds automatic pause settings.
 Each page uses native controls and keeps dependent fields visible when disabled.
 Image shows choose/change image controls and a continuous native slider without
 tick marks that updates the blur live and saves the selected amount. The zero
@@ -134,18 +137,18 @@ Recent breaks shows up to eight records with their durations and statuses.
 Totals count completed breaks, while recent history also includes breaks ended
 early. The final form group contains Clear History…, which requires destructive
 confirmation and is disabled when history is empty.
-The window opens at 740 points wide, with a default
-height of up to 900 points, bounded by the screen's available area. Restored windows
-use the same opening width while keeping their saved position and height. Native
-resizing remains available, with a 740-point minimum window width and a 522-point
-minimum detail width.
+The window opens at 740 points wide and up to 780 points tall, bounded by
+the available area. AppKit restores the saved position and size. The minimum
+window width is 740 points and the minimum detail width is 522 points.
 The selected sidebar
 row identifies the current section without a repeated header in the detail pane.
 The sidebar, settings pages, and Activity remain scrollable; compact About centers
 its content in the full detail pane. General and Activity use the system scroll
 indicator. Reset to Defaults is the final option in General and preserves break history.
 Liquid Glass uses the system glassEffect/button APIs on macOS 26+, with native
-material/control fallbacks. SwiftUI views observe `AppModel`. Shared colors and background renderers
+material and control fallbacks. Reminder surfaces and the inline preview use
+concentric corners on macOS 26+. The reminder radius follows the inset and size
+of its symbol or control group. Shared styles and background renderers
 live in `Theme.swift`. Custom message editing uses a draft committed on submission
 or focus loss, so validation does not interfere with typing spaces.
 Closing the dashboard commits field editing and releases its SwiftUI controllers
@@ -162,14 +165,15 @@ installed Command Line Tools do not include XCTest. It fails on any assertion
 or undiscoverable test class; it is not a general-purpose XCTest replacement.
 
 The bundled executable's `--smoke-test` checks transient app models and exits
-before SwiftUI starts the window system. `--smoke-test --show-windows` also
+before SwiftUI starts the window system. It covers the pause options, preview
+isolation, Escape key repeat, countdown, reminder expiry and history. `--smoke-test --show-windows` also
 checks real dashboard, reminder, and overlay lifecycles, including preview expiry. It
 checks break entrance fades and dismissal during the transition, and simulates
 sleep, lock, and foreground exclusion transitions. ActivityMonitor uses
 passive CoreAudio/AVFoundation metadata; video classification
 is an audio-based heuristic: muted video can be missed, while browser audio can
-pause reminders. The floating
-reminder panel fades/slides without activation and honors Reduce Motion.
+pause reminders. Wellness reminders fade without activating the app and honor Reduce Motion.
+Dismissing a break warning hides it immediately.
 Interactive smoke previews (`--smoke-test --interactive`) keep the half-second pulse and fade animations running
 so reminders expire as they do in normal use.
 

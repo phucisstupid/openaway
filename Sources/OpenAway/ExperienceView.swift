@@ -10,6 +10,10 @@ struct ExperienceView: View {
     var body: some View {
         Section("Break screen") {
             preview
+            TextField("Break message", text: $messageDraft)
+                .textFieldStyle(.roundedBorder).focused($messageFocused)
+                .onSubmit { saveMessage() }
+                .onChange(of: messageFocused) { focused in if !focused { saveMessage() } }
             LabeledContent("Background") {
                 Picker("Background", selection: $model.settings.breakTheme) {
                     Text("Blur Desktop").tag("blur")
@@ -20,10 +24,6 @@ struct ExperienceView: View {
                 .frame(maxWidth: 220)
             }
             pictureControls
-            TextField("Break message", text: $messageDraft)
-                .textFieldStyle(.roundedBorder).focused($messageFocused)
-                .onSubmit { saveMessage() }
-                .onChange(of: messageFocused) { focused in if !focused { saveMessage() } }
         }
         .onAppear { messageDraft = model.settings.breakMessage }
         .onDisappear { saveMessage() }
@@ -31,20 +31,17 @@ struct ExperienceView: View {
     }
 
     private var preview: some View {
-        VStack(spacing: 12) {
-            BreakScreenMiniature(model: model, kind: previewKind)
-                .frame(maxWidth: .infinity)
-                .frame(height: 170)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            HStack(spacing: 12) {
+        VStack {
+            previewImage
+            HStack {
                 Picker("Preview break type", selection: $previewKind) {
-                    Text("Short break").tag(BreakKind.short)
+                    Text("Eye break").tag(BreakKind.short)
                     Text("Long break").tag(BreakKind.long)
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
                 .fixedSize()
-                Spacer(minLength: 4)
+                Spacer()
                 Button {
                     if model.isPreviewing {
                         model.closePreview()
@@ -54,28 +51,42 @@ struct ExperienceView: View {
                     }
                 } label: {
                     Label(
-                        model.isPreviewing ? "Close preview" : "Preview",
-                        systemImage: model.isPreviewing ? "xmark" : "play.fill")
+                        model.isPreviewing ? "Close Preview" : "Preview",
+                        systemImage: model.isPreviewing ? "xmark" : "arrow.up.left.and.arrow.down.right")
                 }
-                .buttonStyle(SecondaryButtonStyle())
                 .accessibilityLabel(
                     model.isPreviewing
-                        ? "Close preview" : previewKind == .short ? "Preview short break" : "Preview long break"
+                        ? "Close preview" : previewKind == .short ? "Preview eye break" : "Preview long break"
                 )
                 .disabled(!model.isPreviewing && model.engine.phase == .resting)
             }
-            .padding(.horizontal, 3)
         }
-        .padding(.vertical, 3)
-        .listRowInsets(EdgeInsets(top: 8, leading: 10, bottom: 8, trailing: 10))
+    }
+
+    @ViewBuilder private var previewImage: some View {
+        let image = BreakScreenMiniature(model: model, kind: previewKind)
+            .frame(maxWidth: .infinity)
+            .frame(height: 146)
+        // A grouped form doesn't expose its section shape to the preview.
+        let container = RoundedRectangle(
+            cornerRadius: ViewSpacing.standardDistance(along: .horizontal), style: .continuous)
+        #if compiler(>=6.2)
+            if #available(macOS 26, *) {
+                image.clipShape(.rect(corners: .concentric)).containerShape(container)
+            } else {
+                image.clipShape(container)
+            }
+        #else
+            image.clipShape(container)
+        #endif
     }
 
     private var pictureControls: some View {
         let usesPicture = model.settings.breakTheme == "blurImage"
         return Group {
             LabeledContent {
-                HStack(spacing: 8) {
-                    Button(model.breakImage == nil ? "Choose image…" : "Change image…") {
+                HStack {
+                    Button(model.breakImage == nil ? "Choose Image…" : "Change Image…") {
                         model.chooseBreakImage()
                     }
                     if model.settings.breakImagePath != nil {
@@ -89,7 +100,7 @@ struct ExperienceView: View {
                     }
                 }
             } label: {
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading) {
                     Text("Image")
                     if model.breakImage != nil, let name = model.settings.breakImageName {
                         Text(name).font(.caption).foregroundStyle(.secondary)
@@ -105,12 +116,13 @@ struct ExperienceView: View {
                     }
                 }
             }
+            .accessibilityElement(children: .contain)
             if let error = model.breakImageError, usesPicture {
                 Text(error).font(.caption).foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
             LabeledContent("Image blur") {
-                HStack(spacing: 8) {
+                HStack {
                     Text("None").font(.caption).foregroundStyle(.secondary)
                     Slider(value: $model.settings.breakImageBlurRadius, in: 0...80)
                         .accessibilityLabel("Image blur")
@@ -121,12 +133,14 @@ struct ExperienceView: View {
                 }
                 .frame(maxWidth: 220)
             }
+            .accessibilityElement(children: .contain)
             .disabled(model.breakImage == nil)
         }
         .disabled(!usesPicture)
     }
 
     private func saveMessage() {
+        guard messageDraft != model.settings.breakMessage else { return }
         model.settings.breakMessage = messageDraft
         messageDraft = model.settings.breakMessage
     }

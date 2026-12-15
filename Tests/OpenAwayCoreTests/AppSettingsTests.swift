@@ -8,6 +8,9 @@ final class AppSettingsTests: XCTestCase {
         let settings = AppSettings()
         XCTAssertEqual(settings.breakIntervalMinutes, 20)
         XCTAssertEqual(settings.breakDurationSeconds, 20)
+        XCTAssertFalse(settings.longBreakEnabled)
+        XCTAssertFalse(settings.blinkReminderEnabled)
+        XCTAssertFalse(settings.postureReminderEnabled)
         XCTAssertTrue(settings.idlePauseEnabled)
         XCTAssertTrue(settings.pauseForMeetings)
         XCTAssertTrue(settings.pauseForVideo)
@@ -16,6 +19,20 @@ final class AppSettingsTests: XCTestCase {
         XCTAssertNil(settings.breakImagePath)
         XCTAssertNil(settings.breakImageName)
         XCTAssertEqual(settings.breakImageBlurRadius, 0)
+    }
+
+    func testSavedReminderChoicesOverrideDefaults() throws {
+        for enabled in [true, false] {
+            var settings = AppSettings()
+            settings.longBreakEnabled = enabled
+            settings.postureReminderEnabled = enabled
+            settings.blinkReminderEnabled = enabled
+            let data = try JSONEncoder().encode(settings)
+            let restored = try JSONDecoder().decode(AppSettings.self, from: data)
+            XCTAssertEqual(restored.longBreakEnabled, enabled)
+            XCTAssertEqual(restored.postureReminderEnabled, enabled)
+            XCTAssertEqual(restored.blinkReminderEnabled, enabled)
+        }
     }
 
     func testNormalizationSafelyBoundsExtremeInputs() {
@@ -46,7 +63,7 @@ final class AppSettingsTests: XCTestCase {
         settings.normalize()
         XCTAssertEqual(settings.appearance, "system")
         XCTAssertEqual(settings.breakTheme, "blur")
-        XCTAssertEqual(settings.breakMessage, "Look up. Breathe out.")
+        XCTAssertEqual(settings.breakMessage, "Look into the distance")
         XCTAssertEqual(settings.excludedBundleIDs, ["com.apple.Keynote", "com.apple.Terminal"])
         settings.breakMessage = String(repeating: "🌿", count: 200)
         settings.normalize()

@@ -2,9 +2,11 @@ import Foundation
 
 /// All user preferences. Decoding older preferences preserves defaults for new keys.
 public struct AppSettings: Codable, Equatable, Sendable {
+    private static let defaultBreakMessage = "Look into the distance"
+
     public var breakIntervalMinutes = 20
     public var breakDurationSeconds = 20
-    public var longBreakEnabled = true
+    public var longBreakEnabled = false
     public var longBreakEvery = 4
     public var longBreakDurationMinutes = 5
     public var idlePauseEnabled = true
@@ -15,7 +17,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var soundEnabled = true
     public var blinkReminderEnabled = false
     public var blinkIntervalMinutes = 5
-    public var postureReminderEnabled = true
+    public var postureReminderEnabled = false
     public var postureIntervalMinutes = 30
     public var showCountdownInMenuBar = true
     public var launchAtLogin = false
@@ -24,7 +26,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var breakImagePath: String?
     public var breakImageName: String?
     public var breakImageBlurRadius = 0.0
-    public var breakMessage = "Look up. Breathe out."
+    public var breakMessage = AppSettings.defaultBreakMessage
     public var excludedBundleIDs: [String] = []
 
     public init() {}
@@ -46,7 +48,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         if !["blur", "blurImage"].contains(breakTheme) { breakTheme = "blur" }
         breakImageBlurRadius = breakImageBlurRadius.isFinite ? min(max(breakImageBlurRadius, 0), 80) : 0
         breakMessage = String(breakMessage.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))
-        if breakMessage.isEmpty { breakMessage = "Look up. Breathe out." }
+        if breakMessage.isEmpty { breakMessage = Self.defaultBreakMessage }
         var seen = Set<String>()
         excludedBundleIDs = excludedBundleIDs.compactMap { value in
             let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -71,7 +73,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
             try values.decodeIfPresent(Int.self, forKey: .breakIntervalMinutes) ?? breakIntervalMinutes
         breakDurationSeconds =
             try values.decodeIfPresent(Int.self, forKey: .breakDurationSeconds) ?? breakDurationSeconds
-        longBreakEnabled = try values.decodeIfPresent(Bool.self, forKey: .longBreakEnabled) ?? longBreakEnabled
+        // Saved preferences predating the long-break toggle used the enabled default.
+        longBreakEnabled = try values.decodeIfPresent(Bool.self, forKey: .longBreakEnabled) ?? true
         longBreakEvery = try values.decodeIfPresent(Int.self, forKey: .longBreakEvery) ?? longBreakEvery
         longBreakDurationMinutes =
             try values.decodeIfPresent(Int.self, forKey: .longBreakDurationMinutes) ?? longBreakDurationMinutes

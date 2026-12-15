@@ -5,126 +5,98 @@ import SwiftUI
 // backwards-compatible property wrapper on Command Line Tools without plugins.
 typealias ViewState<Value> = SwiftUI.State<Value>
 
-extension Color {
-    init(hex: UInt32) {
-        self.init(
-            .sRGB, red: Double((hex >> 16) & 0xff) / 255, green: Double((hex >> 8) & 0xff) / 255,
-            blue: Double(hex & 0xff) / 255, opacity: 1)
+extension ViewSpacing {
+    static func standardDistance(along axis: Axis) -> CGFloat {
+        let spacing = ViewSpacing()
+        return spacing.distance(to: spacing, along: axis)
     }
 }
 
-enum Palette {
-    static let ink = Color.primary
-    static let secondary = Color.secondary
-    static let background = Color(nsColor: .windowBackgroundColor)
-    static let line = Color(nsColor: .separatorColor)
-    static let accent = Color.accentColor
-    static let soft = Color.accentColor.opacity(0.12)
-}
+struct ReminderSurface: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    let cornerRadius: CGFloat
 
-extension View {
-    @ViewBuilder
-    func nativeGlass(cornerRadius: CGFloat = 20) -> some View {
-        #if compiler(>=6.2)
-            if #available(macOS 26.0, *) {
-                self.glassEffect(.regular, in: RoundedRectangle(cornerRadius: cornerRadius))
-            } else {
-                self.background(.regularMaterial, in: RoundedRectangle(cornerRadius: cornerRadius))
-            }
-        #else
-            self.background(.regularMaterial, in: RoundedRectangle(cornerRadius: cornerRadius))
-        #endif
-    }
-}
-
-struct Card<Content: View>: View {
-    var padding: CGFloat = 22
-    @ViewBuilder var content: Content
-    var body: some View {
-        GroupBox {
-            content.padding(max(0, padding - 10)).frame(maxWidth: .infinity, alignment: .leading)
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        if reduceTransparency {
+            content.background(Color(nsColor: .windowBackgroundColor), in: shape)
+        } else {
+            #if compiler(>=6.2)
+                if #available(macOS 26.0, *) {
+                    content.glassEffect(.regular, in: .rect(corners: .concentric))
+                        .containerShape(shape)
+                } else {
+                    content.background(.regularMaterial, in: shape)
+                }
+            #else
+                content.background(.regularMaterial, in: shape)
+            #endif
         }
     }
 }
 
-struct PrimaryButtonStyle: PrimitiveButtonStyle {
+struct BreakButtonStyle: PrimitiveButtonStyle {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    var prominent = false
+
     @ViewBuilder
     func makeBody(configuration: Configuration) -> some View {
         #if compiler(>=6.2)
-            if #available(macOS 26.0, *) {
-                Button(configuration).buttonStyle(.glassProminent)
+            if #available(macOS 26.0, *), !reduceTransparency {
+                if prominent {
+                    Button(configuration).buttonStyle(.glassProminent)
+                } else {
+                    Button(configuration).buttonStyle(.glass)
+                }
             } else {
-                Button(configuration).buttonStyle(.borderedProminent)
+                standardButton(configuration)
             }
         #else
+            standardButton(configuration)
+        #endif
+    }
+
+    @ViewBuilder private func standardButton(_ configuration: Configuration) -> some View {
+        if prominent {
             Button(configuration).buttonStyle(.borderedProminent)
-        #endif
-    }
-}
-
-struct SecondaryButtonStyle: PrimitiveButtonStyle {
-    @ViewBuilder
-    func makeBody(configuration: Configuration) -> some View {
-        #if compiler(>=6.2)
-            if #available(macOS 26.0, *) {
-                Button(configuration).buttonStyle(.glass)
-            } else {
-                Button(configuration).buttonStyle(.bordered)
-            }
-        #else
+        } else {
             Button(configuration).buttonStyle(.bordered)
-        #endif
-    }
-}
-
-struct SectionLabel: View {
-    let title: String
-    var detail: String? = nil
-    var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(title).font(.system(size: 16, weight: .semibold)).foregroundStyle(Palette.ink)
-            if let detail { Text(detail).font(.system(size: 12)).foregroundStyle(Palette.secondary) }
         }
     }
 }
 
 struct NumberPreference: View {
     let title: String
-    var detail: String = ""
     @Binding var value: Int
     let range: ClosedRange<Int>
     var unit: String = "min"
     var step: Int = 1
+
     var body: some View {
+        let controlLabel = "\(title), \(unit)"
         LabeledContent {
-            HStack(spacing: 8) {
-                TextField(title, value: $value, formatter: Self.formatter)
+            HStack {
+                TextField(controlLabel, value: $value, formatter: Self.formatter)
                     .textFieldStyle(.roundedBorder)
                     .labelsHidden()
                     .multilineTextAlignment(.trailing)
                     .monospacedDigit()
-                    .frame(width: 56)
-                    .accessibilityLabel("\(title), \(unit)")
+                    .frame(width: 48)
                     .onSubmit { value = min(range.upperBound, max(range.lowerBound, value)) }
-                Text(unit).foregroundStyle(.secondary)
-                    .fixedSize().frame(width: 80, alignment: .leading)
-                Stepper(title, value: $value, in: range, step: step)
+                Text(unit).font(.callout).foregroundStyle(.secondary)
+                    .fixedSize()
+                    .accessibilityHidden(true)
+                Stepper(controlLabel, value: $value, in: range, step: step)
                     .labelsHidden()
-                    .accessibilityLabel("\(title), \(unit)")
+                    .accessibilityValue(String(value))
             }
             .fixedSize(horizontal: true, vertical: false)
         } label: {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title)
-                if !detail.isEmpty {
-                    Text(detail).font(.caption).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .fixedSize(horizontal: false, vertical: true)
+            Text(title).fixedSize(horizontal: false, vertical: true)
         }
         .accessibilityElement(children: .contain)
     }
+
     private static let formatter: NumberFormatter = {
         let formatter = NumberFormatter()
         formatter.numberStyle = .none
@@ -133,13 +105,9 @@ struct NumberPreference: View {
     }()
 }
 
-func timeString(_ seconds: Int) -> String {
-    let safe = max(0, seconds)
-    return String(format: "%02d:%02d", safe / 60, safe % 60)
-}
-
 struct BreakBackgroundView: View {
     @ObservedObject var model: AppModel
+    var isSample = false
 
     var body: some View {
         let radius = CGFloat(model.settings.breakImageBlurRadius)
@@ -151,18 +119,16 @@ struct BreakBackgroundView: View {
                         .blur(radius: radius, opaque: true)
                         .position(x: geometry.size.width / 2, y: geometry.size.height / 2)
                 }.clipped()
-                    .overlay {
-                        LinearGradient(
-                            colors: [.black.opacity(0.08), .black.opacity(0.36)], startPoint: .top, endPoint: .bottom)
-                    }
+            } else if isSample {
+                // A neutral stand-in for the desktop without reading the user's screen.
+                LinearGradient(
+                    colors: [Color(.sRGB, red: 0.58, green: 0.76, blue: 0.84), .gray, .indigo],
+                    startPoint: .topLeading, endPoint: .bottomTrailing)
             } else {
                 DesktopBlurView()
-                    .overlay {
-                        LinearGradient(
-                            colors: [.black.opacity(0.12), .black.opacity(0.30)], startPoint: .top, endPoint: .bottom)
-                    }
             }
         }
+        .overlay(.black.opacity(0.58))
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }

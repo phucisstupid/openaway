@@ -11,6 +11,7 @@ final class BreakEngineTests: XCTestCase {
         var settings = AppSettings()
         settings.breakIntervalMinutes = 1
         settings.breakDurationSeconds = 20
+        settings.longBreakEnabled = true
         settings.longBreakEvery = 2
         settings.longBreakDurationMinutes = 1
         return BreakEngine(settings: settings, now: origin)

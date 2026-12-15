@@ -4,7 +4,6 @@ import SwiftUI
 
 struct InsightsView: View {
     @ObservedObject var model: AppModel
-    @Environment(\.colorScheme) private var colorScheme
     @ViewState private var showingClear = false
 
     private struct DailyBreaks: Identifiable {
@@ -12,8 +11,6 @@ struct InsightsView: View {
         let completed: Int
         var id: Date { date }
     }
-
-    private var dataColor: Color { colorScheme == .dark ? Color(hex: 0x69d8be) : Color(hex: 0x15705f) }
 
     var body: some View {
         let calendar = Calendar.current
@@ -26,12 +23,11 @@ struct InsightsView: View {
         }
         Form {
             Section {
-                HStack(alignment: .top, spacing: 12) {
+                HStack(alignment: .top) {
                     metric("Breaks taken", value: String(model.completedToday))
                     metric("Rest time", value: activityDuration(TimeInterval(model.restedTodaySeconds)))
                     metric("Current streak", value: "\(streak) \(streak == 1 ? "day" : "days")")
                 }
-                .padding(.vertical, 8)
             } header: {
                 Text("Today")
             }
@@ -39,10 +35,6 @@ struct InsightsView: View {
             recentBreaks
             activityData
         }
-        .formStyle(.grouped)
-        .scrollContentBackground(.hidden)
-        .scrollIndicators(.automatic)
-        .buttonStyle(.bordered)
         .alert("Clear all activity history?", isPresented: $showingClear) {
             Button("Cancel", role: .cancel) {}
             Button("Clear History", role: .destructive) { model.clearHistory() }
@@ -52,7 +44,7 @@ struct InsightsView: View {
     }
 
     private func metric(_ label: String, value: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading) {
             Text(value)
                 .font(.title3.weight(.semibold).monospacedDigit())
                 .lineLimit(1)
@@ -73,15 +65,14 @@ struct InsightsView: View {
             let step = max(1, (mostInDay + 3) / 4)
             let limit = step * 4
             Section("Last 7 days") {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading) {
                     LabeledContent("Completed breaks", value: String(total))
                     Chart(week) { day in
                         BarMark(
                             x: .value("Day", day.date, unit: .day),
                             y: .value("Completed breaks", day.completed)
                         )
-                        .foregroundStyle(dataColor.opacity(day.date == selected ? 1 : 0.5))
-                        .cornerRadius(3)
+                        .foregroundStyle(Color.accentColor.opacity(day.date == selected ? 1 : 0.5))
                         .accessibilityLabel(Text(day.date, format: .dateTime.weekday(.wide).month().day()))
                         .accessibilityValue(
                             day.completed == 1 ? "1 completed break" : "\(day.completed) completed breaks")
@@ -101,7 +92,6 @@ struct InsightsView: View {
                     .frame(height: 126)
                     .accessibilityLabel("Completed breaks over the last seven days")
                 }
-                .padding(.vertical, 6)
             }
         }
     }
@@ -113,24 +103,24 @@ struct InsightsView: View {
                 HStack {
                     Text("No breaks recorded yet.").foregroundStyle(.secondary)
                     Spacer()
-                    Button("Take an eye break") { model.startBreak() }
-                        .disabled(model.engine.phase == .resting || model.isPreviewing)
+                    Button("Take an Eye Break") { model.startBreak() }
+                        .disabled(!model.canStartBreak)
                 }
             } else {
                 ForEach(recent) { record in
                     let long = record.kind == .long
-                    HStack(spacing: 10) {
+                    HStack {
                         Image(systemName: long ? "figure.walk" : "eye")
-                            .foregroundStyle(record.completed ? dataColor : .secondary)
+                            .foregroundStyle(record.completed ? Color.accentColor : .secondary)
                             .frame(width: 21)
                             .accessibilityHidden(true)
-                        VStack(alignment: .leading, spacing: 3) {
+                        VStack(alignment: .leading) {
                             Text(long ? "Long break" : "Eye break")
                             Text(record.date, format: .dateTime.month(.abbreviated).day().hour().minute())
                                 .font(.caption).foregroundStyle(.secondary)
                         }
-                        Spacer(minLength: 12)
-                        VStack(alignment: .trailing, spacing: 3) {
+                        Spacer()
+                        VStack(alignment: .trailing) {
                             Text(activityDuration(TimeInterval(record.durationSeconds)))
                                 .font(.subheadline.weight(.medium).monospacedDigit())
                             Text(record.completed ? "Completed" : "Ended early")
@@ -138,7 +128,6 @@ struct InsightsView: View {
                         }
                         .fixedSize(horizontal: true, vertical: false)
                     }
-                    .padding(.vertical, 3)
                     .accessibilityElement(children: .combine)
                 }
             }
@@ -155,7 +144,6 @@ struct InsightsView: View {
             Text("Break history is stored only on this Mac.")
         }
     }
-
 }
 
 private func activityDuration(_ seconds: TimeInterval) -> String {

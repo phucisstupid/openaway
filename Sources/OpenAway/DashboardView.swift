@@ -25,46 +25,39 @@ struct DashboardView: View {
             }
         }
         .id(model.selectedPage)
+        .formStyle(.grouped)
+        .toggleStyle(.switch)
         .frame(maxWidth: 820)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(nsColor: .windowBackgroundColor))
-        .ignoresSafeArea(.container, edges: .top)
-        .preferredColorScheme(
-            model.settings.appearance == "dark" ? .dark : model.settings.appearance == "light" ? .light : nil)
     }
 }
 
 struct DashboardSidebarView: View {
     @ObservedObject var model: AppModel
+    @FocusState private var sidebarFocused: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 7) {
+        VStack(alignment: .leading) {
+            HStack {
                 Image(nsImage: NSApp.applicationIconImage)
-                    .resizable().scaledToFit().frame(width: 31, height: 31)
+                    .resizable().scaledToFit().frame(width: 28, height: 28)
                     .accessibilityHidden(true)
-                Text("OpenAway")
-                    .font(.system(size: 17, weight: .semibold, design: .rounded))
+                Text("OpenAway").font(.title3.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
             }
-            .accessibilityAddTraits(.isHeader)
-            .padding(.horizontal, 16)
-            .padding(.top, 4)
-
-            Divider()
-                .padding(.horizontal, 16)
+            .padding([.horizontal, .top])
 
             List(selection: $model.selectedPage) {
                 ForEach(DashboardView.pages, id: \.id) { page in
                     Label(page.title, systemImage: page.symbol)
                         .lineLimit(1)
-                        .frame(minHeight: 30)
                         .tag(page.id)
-                        .help(page.title)
                 }
             }
             .listStyle(.sidebar)
             .scrollContentBackground(.hidden)
-            .scrollIndicators(.automatic)
+            .focused($sidebarFocused)
+            .task { sidebarFocused = true }
         }
     }
 }

@@ -5,48 +5,50 @@ struct GeneralView: View {
     @ViewState private var showingReset = false
 
     var body: some View {
+        let schedule = model.eyeBreakSchedule
         Form {
             Section {
                 FocusOverview(model: model)
+                Button {
+                    model.selectedPage = "breaks"
+                } label: {
+                    LabeledContent("Eye break schedule") {
+                        HStack {
+                            Text(schedule)
+                            Image(systemName: "chevron.forward")
+                                .font(.caption.weight(.semibold))
+                                .accessibilityHidden(true)
+                        }
+                        .foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Eye break schedule")
+                .accessibilityValue(schedule)
+                .help("Open Breaks settings")
             }
-            AppearanceSection(model: model)
-            ExperienceView(model: model)
-            Section("Break sounds") {
-                Toggle("Play break sounds", isOn: $model.settings.soundEnabled)
-            }
-            Section("Application") {
+            Section {
                 Toggle("Launch at login", isOn: $model.settings.launchAtLogin)
                 if let error = model.launchAtLoginError {
                     Text(error).font(.caption).foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+            AppearanceSection(model: model)
+            ExperienceView(model: model)
+            Section("Break sounds") {
+                Toggle("Play break sounds", isOn: $model.settings.soundEnabled)
+            }
             Section {
-                LabeledContent {
-                    Button("Reset to Defaults…") { showingReset = true }
-                } label: {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Preferences")
-                        Text("Restores defaults and keeps your activity history.")
-                            .font(.caption).foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
+                Button("Reset to Defaults…") { showingReset = true }
             }
         }
-        .formStyle(.grouped)
-        .scrollContentBackground(.hidden)
-        .scrollIndicators(.automatic)
-        .toggleStyle(.switch)
-        .buttonStyle(.bordered)
-        .controlSize(.regular)
         .alert("Reset settings to defaults?", isPresented: $showingReset) {
             Button("Cancel", role: .cancel) {}
-            Button("Reset to Defaults") { model.resetSettings() }
+            Button("Reset to Defaults", role: .destructive) { model.resetSettings() }
         } message: {
-            Text(
-                "This resets your break routine, reminders, appearance, and application preferences. Your activity history is kept."
-            )
+            Text("This resets all preferences and removes the imported image. Your activity history is kept.")
         }
     }
 }

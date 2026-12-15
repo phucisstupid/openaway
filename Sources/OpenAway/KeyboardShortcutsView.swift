@@ -3,33 +3,20 @@ import SwiftUI
 struct KeyboardShortcutsView: View {
     var body: some View {
         Form {
+            Section {
+                LabeledContent("Close a preview", value: "Escape")
+                LabeledContent("Skip a break", value: "Escape twice")
+            } header: {
+                Text("During a break")
+            } footer: {
+                Text("Press Escape twice within 2 seconds. Holding it down counts as one press.")
+            }
             Section("App commands") {
-                shortcut("Take an eye break", keys: "⇧⌘B")
-                shortcut("Pause or resume", keys: "⇧⌘P")
-                shortcut("Open settings", keys: "⌘,")
-                shortcut("Quit OpenAway", keys: "⌘Q")
+                LabeledContent("Take an eye break", value: "⇧⌘B")
+                LabeledContent("Pause or resume", value: "⇧⌘P")
+                LabeledContent("Open settings", value: "⌘,")
+                LabeledContent("Quit OpenAway", value: "⌘Q")
             }
-            Section("Break screen") {
-                shortcut("Skip break", keys: "esc  esc")
-                shortcut("Close preview", keys: "esc")
-                Text("Skipping requires two distinct Escape presses within 2 seconds.")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .formStyle(.grouped)
-        .scrollContentBackground(.hidden)
-        .scrollIndicators(.automatic)
-    }
-
-    private func shortcut(_ title: String, keys: String) -> some View {
-        LabeledContent(title) {
-            Text(keys)
-                .font(.system(.body, design: .monospaced))
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 5))
-                .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(.primary.opacity(0.13)) }
         }
     }
 }

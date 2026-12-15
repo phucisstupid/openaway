@@ -15,7 +15,7 @@ struct AppearanceSection: View {
                 .pickerStyle(.segmented)
                 .frame(maxWidth: 220)
             }
-            Toggle("Show countdown in the menu bar", isOn: $model.settings.showCountdownInMenuBar)
+            Toggle("Show countdown in menu bar", isOn: $model.settings.showCountdownInMenuBar)
         }
     }
 }
