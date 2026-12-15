@@ -1370,15 +1370,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         enlargedBlink.size = .large
         model.settings.wellnessPresentation.followsPointer = false
         model.settings.wellnessPresentation.blink = enlargedBlink
-        let enlargedBlinkFits =
-            reminderPanel.flatMap { panel in
-                (NSScreen.main ?? NSScreen.screens.first).map { screen in
-                    panel.isVisible && !panel.canBecomeKey && panel.ignoresMouseEvents
-                        && panel.frame.width > defaultBlinkWidth && reminderPointerTimer == nil
-                        && abs(panel.frame.maxX - (screen.visibleFrame.maxX - gap.width)) < 1
-                        && abs(panel.frame.maxY - (screen.visibleFrame.maxY - gap.height)) < 1
-                }
-            } ?? false
+        let enlargedBlinkFits: Bool
+        if let panel = reminderPanel, let screen = NSScreen.main ?? NSScreen.screens.first {
+            let frame = panel.frame
+            let visibleFrame = screen.visibleFrame
+            let expectedMaxX = visibleFrame.maxX - gap.width
+            let expectedMaxY = visibleFrame.maxY - gap.height
+            let matchesBehavior =
+                panel.isVisible && !panel.canBecomeKey && panel.ignoresMouseEvents && reminderPointerTimer == nil
+            let matchesFrame =
+                frame.width > defaultBlinkWidth && abs(frame.maxX - expectedMaxX) < 1
+                && abs(frame.maxY - expectedMaxY) < 1
+            enlargedBlinkFits = matchesBehavior && matchesFrame
+        } else {
+            enlargedBlinkFits = false
+        }
         check(enlargedBlinkFits, "wellness previews use the selected size and position without taking focus")
         model.settings.wellnessPresentation.blink = defaultBlink
         model.settings.wellnessPresentation.followsPointer = true
