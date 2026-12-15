@@ -13,33 +13,87 @@ extension ViewSpacing {
 }
 
 enum WellnessSymbols {
+    static let blink = "eye.fill"
+
     static var posture: String {
         if #available(macOS 14, *) { return "figure.seated.side" }
         return "figure.stand"
     }
 }
 
+struct WellnessIconBadge: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    let symbol: String
+    let accent: Color
+    var diameter: CGFloat = 34
+
+    var body: some View {
+        let fillOpacity = contrast == .increased ? 0.24 : (colorScheme == .dark ? 0.24 : 0.14)
+        let strokeOpacity = contrast == .increased ? 0.5 : (colorScheme == .dark ? 0.36 : 0.22)
+        ZStack {
+            Circle()
+                .fill(accent.opacity(fillOpacity))
+                .overlay(Circle().strokeBorder(accent.opacity(strokeOpacity), lineWidth: 0.75))
+            Image(systemName: symbol)
+                .font(.system(size: diameter * 0.47, weight: .semibold))
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(contrast == .increased ? Color.primary : accent)
+        }
+        .frame(width: diameter, height: diameter)
+        .accessibilityHidden(true)
+    }
+}
+
 struct ReminderSurface: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorScheme) private var colorScheme
     let cornerRadius: CGFloat
+    var isCapsule = false
 
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        if reduceTransparency {
-            content
-                .background(Color(nsColor: .windowBackgroundColor), in: shape)
-                .overlay(shape.strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1))
+        if isCapsule {
+            if reduceTransparency {
+                content
+                    .background(Color(nsColor: .windowBackgroundColor), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1))
+            } else {
+                #if compiler(>=6.2)
+                    if #available(macOS 26.0, *) {
+                        content.glassEffect(.regular, in: .capsule)
+                    } else {
+                        content
+                            .background(.regularMaterial, in: Capsule())
+                            .overlay(
+                                Capsule().strokeBorder(
+                                    Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.10), lineWidth: 0.75))
+                    }
+                #else
+                    content
+                        .background(.regularMaterial, in: Capsule())
+                        .overlay(
+                            Capsule().strokeBorder(
+                                Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.10), lineWidth: 0.75))
+                #endif
+            }
         } else {
-            #if compiler(>=6.2)
-                if #available(macOS 26.0, *) {
-                    content.glassEffect(.regular, in: .rect(corners: .concentric))
-                        .containerShape(shape)
-                } else {
+            let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            if reduceTransparency {
+                content
+                    .background(Color(nsColor: .windowBackgroundColor), in: shape)
+                    .overlay(shape.strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1))
+            } else {
+                #if compiler(>=6.2)
+                    if #available(macOS 26.0, *) {
+                        content.glassEffect(.regular, in: .rect(corners: .concentric))
+                            .containerShape(shape)
+                    } else {
+                        content.background(.regularMaterial, in: shape)
+                    }
+                #else
                     content.background(.regularMaterial, in: shape)
-                }
-            #else
-                content.background(.regularMaterial, in: shape)
-            #endif
+                #endif
+            }
         }
     }
 }

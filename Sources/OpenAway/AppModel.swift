@@ -17,6 +17,14 @@ enum ReminderKind: Equatable {
         case .custom(let reminder): reminder.message
         }
     }
+
+    var subtitle: String? {
+        switch self {
+        case .posture: "Sit tall and breathe"
+        case .blink: "Soften your gaze"
+        case .headsUp, .custom: nil
+        }
+    }
 }
 
 @MainActor

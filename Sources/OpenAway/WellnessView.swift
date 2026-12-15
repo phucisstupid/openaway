@@ -16,14 +16,16 @@ struct WellnessView: View {
                 }
             }
             WellnessReminderSection(
-                title: "Blink reminder", symbol: "eye", intervalRange: 1...60,
+                title: "Blink reminder", promptPreview: "Blink slowly · Soften your gaze",
+                symbol: WellnessSymbols.blink, accent: .teal, intervalRange: 1...60,
                 previewUnavailable: previewUnavailable, followsPointer: followsPointer,
                 isEnabled: $model.settings.blinkReminderEnabled, interval: $model.settings.blinkIntervalMinutes,
                 appearance: $model.settings.wellnessPresentation.blink,
                 tone: $model.settings.wellnessPresentation.blinkTone
             ) { model.previewReminder(.blink) }
             WellnessReminderSection(
-                title: "Posture reminder", symbol: WellnessSymbols.posture, intervalRange: 1...180,
+                title: "Posture reminder", promptPreview: "Relax your shoulders · Sit tall and breathe",
+                symbol: WellnessSymbols.posture, accent: .indigo, intervalRange: 1...180,
                 previewUnavailable: previewUnavailable, followsPointer: followsPointer,
                 isEnabled: $model.settings.postureReminderEnabled, interval: $model.settings.postureIntervalMinutes,
                 appearance: $model.settings.wellnessPresentation.posture,
@@ -64,7 +66,9 @@ struct WellnessView: View {
 
 private struct WellnessReminderSection: View {
     let title: String
+    let promptPreview: String
     let symbol: String
+    let accent: Color
     let intervalRange: ClosedRange<Int>
     let previewUnavailable: Bool
     let followsPointer: Bool
@@ -76,13 +80,16 @@ private struct WellnessReminderSection: View {
 
     var body: some View {
         Section {
-            HStack {
-                Image(systemName: symbol)
-                    .foregroundStyle(.tint)
-                    .frame(width: 18)
-                    .accessibilityHidden(true)
-                Text(title).font(.headline)
-                    .accessibilityAddTraits(.isHeader)
+            HStack(spacing: 10) {
+                WellnessIconBadge(symbol: symbol, accent: accent, diameter: 28)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.headline)
+                        .accessibilityAddTraits(.isHeader)
+                    Text(promptPreview)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 Spacer()
                 Button("Preview", action: preview)
                     .accessibilityLabel("Preview \(title.lowercased())")

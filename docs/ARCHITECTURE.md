@@ -254,8 +254,12 @@ appearance shows the blurred desktop through the clear window so foreground text
 stays legible even under Light mode. In Image mode the imported picture
 fills the window.
 The reminder panel leaves keyboard focus with the foreground application.
-Blink and posture reminders are opt-in. Their panels pair a short prompt with
-a static SF Symbol (`figure.seated.side` on macOS 14+, falling back to `figure.stand` on macOS 13). They let clicks pass through and follow
+Blink and posture reminders are opt-in. Their click-through Liquid Glass
+capsules (regular material on macOS 13–25, solid bordered capsule under Reduce
+Transparency) pair a concentric tinted SF Symbol medallion (`eye.fill` in teal
+for blink; `figure.seated.side` on macOS 14+ / `figure.stand` on macOS 13 in
+indigo for posture, switching to primary foreground under Increased Contrast)
+with a two-line prompt and calm cue, and follow
 the pointer by default. A visible wellness card stays beside the pointer, flips
 at screen edges, and stays within the pointer display's visible area. Tracking
 stays active through the opacity fade and stops when the panel hides. Blink and

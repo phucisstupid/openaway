@@ -24,10 +24,13 @@ struct CustomWellnessSection: View {
                             .accessibilityLabel("Edit \(reminder.message)")
                     }
                 } label: {
-                    VStack(alignment: .leading) {
-                        Label(reminder.message, systemImage: reminder.resolvedIcon).lineLimit(2)
-                        Text(reminderSummary(reminder))
-                            .font(.caption).foregroundStyle(.secondary)
+                    HStack(spacing: 10) {
+                        WellnessIconBadge(symbol: reminder.resolvedIcon, accent: .accentColor, diameter: 24)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(reminder.message).lineLimit(2)
+                            Text(reminderSummary(reminder))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
