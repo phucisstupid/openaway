@@ -85,7 +85,6 @@ final class AppSettingsTests: XCTestCase {
         XCTAssertNil(settings.breakImagePath)
         XCTAssertNil(settings.breakImageName)
         XCTAssertEqual(settings.breakImageBlurRadius, 0)
-        XCTAssertEqual(settings.breakPresentation.timer, .countdown)
         XCTAssertTrue(settings.breakPresentation.showsClock)
         XCTAssertEqual(settings.breakPresentation.display, "all")
         XCTAssertFalse(settings.breakPresentation.holdUntilEnded)
@@ -106,7 +105,6 @@ final class AppSettingsTests: XCTestCase {
         settings.excludedBundleIDs = ["com.apple.Keynote"]
         settings.pauseForMeetings = false
         settings.pauseForVideo = false
-        settings.breakPresentation.timer = .progress
         settings.breakPresentation.longBreakMessage = "Stand and stretch."
         settings.breakPresentation.display = UUID().uuidString
         settings.breakPresentation.showsClock = false
@@ -235,7 +233,6 @@ final class AppSettingsTests: XCTestCase {
             #"{ "breakPresentation": { "style": "unknown", "timer": "hidden", "display": "unknown", "longBreakMessage": "  " }, "breakSounds": { "pair": "unknown", "volume": 2 } }"#
                 .utf8)
         let settings = try JSONDecoder().decode(AppSettings.self, from: data)
-        XCTAssertEqual(settings.breakPresentation.timer, .hidden)
         XCTAssertEqual(settings.breakPresentation.display, "all")
         XCTAssertEqual(settings.breakPresentation.longBreakMessage, "Stand up and stretch")
         XCTAssertTrue(settings.breakPresentation.showsClock)
@@ -251,11 +248,39 @@ final class AppSettingsTests: XCTestCase {
                 #"{"breakPresentation":{"style":"\#(style)","display":"active","timer":"progress"}}"#.utf8)
             let settings = try JSONDecoder().decode(AppSettings.self, from: data)
             XCTAssertEqual(settings.breakPresentation.display, "active")
-            XCTAssertEqual(settings.breakPresentation.timer, .progress)
             let encoded = try JSONEncoder().encode(settings.breakPresentation)
             let preferences = try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
             XCTAssertEqual(preferences?["display"] as? String, "active")
             XCTAssertNil(preferences?["style"])
+            XCTAssertNil(preferences?["timer"])
+        }
+    }
+
+    func testLegacyBreakTimersAreDroppedWhenSettingsAreSaved() throws {
+        for timer in ["hidden", "progress", "countdown", "unknown"] {
+            let data = Data(
+                #"""
+                {
+                  "breakPresentation": {
+                    "timer": "\#(timer)", "display": "active", "showsClock": false,
+                    "showsTitle": false, "holdUntilEnded": true, "strictLockoutEnabled": true
+                  }
+                }
+                """#.utf8)
+            let settings = try JSONDecoder().decode(AppSettings.self, from: data)
+            XCTAssertEqual(settings.breakPresentation.display, "active")
+            XCTAssertFalse(settings.breakPresentation.showsClock)
+            XCTAssertFalse(settings.breakPresentation.showsTitle)
+            XCTAssertTrue(settings.breakPresentation.holdUntilEnded)
+            XCTAssertTrue(settings.breakPresentation.strictLockoutEnabled)
+            let encoded = try JSONEncoder().encode(settings.breakPresentation)
+            let preferences = try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+            XCTAssertNil(preferences?["timer"])
+            XCTAssertEqual(preferences?["display"] as? String, "active")
+            XCTAssertEqual(preferences?["showsClock"] as? Bool, false)
+            XCTAssertEqual(preferences?["showsTitle"] as? Bool, false)
+            XCTAssertEqual(preferences?["holdUntilEnded"] as? Bool, true)
+            XCTAssertEqual(preferences?["strictLockoutEnabled"] as? Bool, true)
         }
     }
 
@@ -424,7 +449,6 @@ final class AppSettingsTests: XCTestCase {
         XCTAssertEqual(settings.excludedBundleIDs, ["com.example.App"])
         XCTAssertNil(settings.breakImagePath)
         XCTAssertEqual(settings.breakImageBlurRadius, 0)
-        XCTAssertEqual(settings.breakPresentation.timer, .countdown)
         XCTAssertTrue(settings.breakPresentation.showsClock)
         XCTAssertTrue(settings.breakPresentation.strictLockoutEnabled)
         XCTAssertEqual(settings.breakSounds.pair, .soft)

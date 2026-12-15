@@ -15,11 +15,6 @@ struct ExperienceView: View {
         Section("Break screen") {
             preview
             displayPicker
-            Picker("Timer", selection: $model.settings.breakPresentation.timer) {
-                Text("Countdown").tag(BreakPresentationSettings.Timer.countdown)
-                Text("Progress bar").tag(BreakPresentationSettings.Timer.progress)
-                Text("Hidden").tag(BreakPresentationSettings.Timer.hidden)
-            }
             Toggle("Show time of day", isOn: $model.settings.breakPresentation.showsClock)
             Toggle("Show message", isOn: $model.settings.breakPresentation.showsTitle)
             Group {

@@ -3,11 +3,6 @@ import Foundation
 public struct BreakPresentationSettings: Codable, Equatable, Sendable {
     private static let defaultLongBreakMessage = "Stand up and stretch"
 
-    public enum Timer: String, Codable, CaseIterable, Sendable {
-        case countdown, progress, hidden
-    }
-
-    public var timer: Timer = .countdown
     public var showsClock = true
     public var showsTitle = true
     public var longBreakMessage = BreakPresentationSettings.defaultLongBreakMessage
@@ -39,7 +34,7 @@ public struct BreakPresentationSettings: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case timer, showsClock, longBreakMessage, display, holdUntilEnded
+        case showsClock, longBreakMessage, display, holdUntilEnded
         case strictLockoutEnabled
         case showsTitle
     }
@@ -47,9 +42,6 @@ public struct BreakPresentationSettings: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         self.init()
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        if let rawTimer = try? values.decodeIfPresent(String.self, forKey: .timer) {
-            timer = Timer(rawValue: rawTimer) ?? timer
-        }
         showsClock = (try? values.decodeIfPresent(Bool.self, forKey: .showsClock)) ?? showsClock
         showsTitle = (try? values.decodeIfPresent(Bool.self, forKey: .showsTitle)) ?? showsTitle
         longBreakMessage = (try? values.decodeIfPresent(String.self, forKey: .longBreakMessage)) ?? longBreakMessage

@@ -17,12 +17,8 @@ struct BreakOverlayView: View {
     private var live: Bool { sampleKind == nil && !model.isPreviewing }
     private var holding: Bool { live && model.engine.isHoldingCompletedBreak }
     private var strict: Bool { live && model.engine.isStrictBreak }
-    private var timerStyle: BreakPresentationSettings.Timer {
-        strict ? .countdown : model.settings.breakPresentation.timer
-    }
     private var message: String {
         if holding { return "Break complete" }
-        if !model.settings.breakPresentation.showsTitle { return kind == .long ? "Long break" : "Eye break" }
         guard sampleKind != nil else { return model.displayBreakMessage }
         return kind == .long ? model.settings.breakPresentation.longBreakMessage : model.settings.breakMessage
     }
@@ -49,7 +45,7 @@ struct BreakOverlayView: View {
                         Label("Strict break", systemImage: "lock.fill")
                             .font(compact ? .headline : .title3)
                     }
-                    if holding || model.settings.breakPresentation.showsTitle || timerStyle == .hidden {
+                    if holding || model.settings.breakPresentation.showsTitle {
                         Text(message)
                             .font(.system(size: min(compact ? 38 : 56, width * 0.075), weight: .medium))
                             .multilineTextAlignment(.center)
@@ -107,33 +103,20 @@ struct BreakOverlayView: View {
 
     @ViewBuilder
     private func timer(compact: Bool) -> some View {
-        switch timerStyle {
-        case .countdown:
-            let countdown = Text(timeString(seconds))
-                .font(.system(size: compact ? 54 : 88, weight: .light, design: .rounded))
-                .monospacedDigit()
-                .lineLimit(1)
-                .minimumScaleFactor(0.5)
-                .layoutPriority(1)
-                .accessibilityLabel("Time remaining")
-                .accessibilityValue(spokenDuration(seconds))
-            if #available(macOS 14.0, *), live, !reduceMotion {
-                countdown
-                    .contentTransition(.numericText(countsDown: true))
-                    .animation(.default, value: seconds)
-            } else {
-                countdown
-            }
-        case .progress:
-            ProgressView(value: live ? model.engine.progress : 0.5)
-                .progressViewStyle(.linear)
-                .tint(.white)
-                .environment(\.colorScheme, .dark)
-                .frame(maxWidth: 240)
-                .accessibilityLabel(live ? "Time remaining" : "Progress bar preview")
-                .accessibilityValue(live ? spokenDuration(seconds) : "")
-        case .hidden:
-            EmptyView()
+        let countdown = Text(timeString(seconds))
+            .font(.system(size: compact ? 54 : 88, weight: .light, design: .rounded))
+            .monospacedDigit()
+            .lineLimit(1)
+            .minimumScaleFactor(0.5)
+            .layoutPriority(1)
+            .accessibilityLabel("Time remaining")
+            .accessibilityValue(spokenDuration(seconds))
+        if #available(macOS 14.0, *), live, !reduceMotion {
+            countdown
+                .contentTransition(.numericText(countsDown: true))
+                .animation(.default, value: seconds)
+        } else {
+            countdown
         }
     }
 
@@ -199,15 +182,8 @@ struct BreakScreenMiniature: View {
         if presentation.showsTitle {
             parts.append(kind == .long ? presentation.longBreakMessage : settings.breakMessage)
         }
-        switch presentation.timer {
-        case .countdown:
-            let seconds = kind == .long ? settings.longBreakDurationMinutes * 60 : settings.breakDurationSeconds
-            parts.append("Countdown, \(spokenDuration(seconds))")
-        case .progress:
-            parts.append("Progress bar")
-        case .hidden:
-            parts.append("Timer hidden")
-        }
+        let seconds = kind == .long ? settings.longBreakDurationMinutes * 60 : settings.breakDurationSeconds
+        parts.append("Countdown, \(spokenDuration(seconds))")
         if presentation.showsClock { parts.append("Time of day shown") }
         return parts.joined(separator: ", ")
     }

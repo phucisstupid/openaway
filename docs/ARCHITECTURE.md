@@ -233,7 +233,7 @@ its windows immediately without waiting for the entrance animation.
 
 Breaks → Break behavior offers an opt-in strict lockout for real breaks. A break
 captures its mode and duration when it starts. In strict mode it covers all
-displays, always displays the countdown, and ends automatically at its deadline.
+displays and ends automatically at its deadline.
 Wink uses AppKit presentation options to hide the Dock and menu bar and
 disable ordinary app switching during the overlay. macOS Force Quit remains
 available. Wink restores the previous presentation options when the overlay
@@ -259,7 +259,7 @@ advance skipping, and snoozing when available. In both General and the menu bar,
 Pause opens a choice of 5 minutes, 15 minutes, 1 hour, until tomorrow, or until
 manually resumed. Settings opens General.
 
-Full-screen breaks center a single message and the selected timer directly on
+Full-screen breaks center a single message and numeric countdown directly on
 a dimmed background. A clock above the message shows local time in the Mac’s
 preferred hour format. It updates every minute, independently of the break
 countdown, including in previews. Available actions and
@@ -345,13 +345,13 @@ optional menu bar countdown. Break screen opens with an eye or long break sample
 drawn by the same SwiftUI view as the actual overlay. The grouped form doesn't
 expose its section shape, so the sample provides a rounded container based on
 system spacing for concentric clipping on macOS 26+. Background, image blur,
-messages, clock, and timer choices update that sample. Desktop blur uses an illustrative
+messages, and clock choices update that sample. Desktop blur uses an illustrative
 backdrop in settings. The Preview button opens the selected presentation on its target display.
 Each break or preview keeps its title once it starts. Explicit custom or planned
 break titles take priority. The title can be hidden independently of the clock
-and timer.
-The timer supports a numeric countdown, progress bar, and hidden state. New
-settings show the countdown and clock and play only the end sound at 50%
+and countdown.
+Breaks always show a numeric countdown. New
+settings show the message and clock and play only the end sound at 50%
 volume. Saved choices override these defaults.
 Break sounds include a master switch, independent start and finish switches, a volume adjustment,
 and a choice of system sound pairs. Each stage can instead use an imported audio
