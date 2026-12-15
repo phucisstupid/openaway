@@ -10,17 +10,17 @@ only when the user explicitly requests a README change. Keep detailed app behavi
 UI descriptions, timing rules, and implementation notes in `AGENTS.md` or
 `docs/ARCHITECTURE.md`.
 
-OpenAway is a native macOS menu bar break reminder, built with SwiftUI, AppKit,
+Wink is a native macOS menu bar break reminder, built with SwiftUI, AppKit,
 and Foundation. It supports macOS 13+, with Liquid Glass on macOS 26+ when built
 with Xcode 26+ or matching Command Line Tools. There are no external package dependencies.
 
 ## Work in the existing structure
 
-- `Sources/OpenAwayCore/`: deterministic timer state machine and version-tolerant
+- `Sources/WinkCore/`: deterministic timer state machine and version-tolerant
   Codable preferences. Supply explicit dates; keep platform effects out of this target.
-- `Sources/OpenAway/`: main-actor app model, AppKit windows and menus, passive
+- `Sources/Wink/`: main-actor app model, AppKit windows and menus, passive
   activity detection, and SwiftUI views.
-- `Tests/OpenAwayCoreTests/`: XCTest tests with synthetic dates.
+- `Tests/WinkCoreTests/`: XCTest tests with synthetic dates.
 - `scripts/`: local packaging, the Command Line Tools test fallback, and icon generation.
 - `tap_migrations.json`: redirects the former app tap to `phucisstupid/tap`.
   The Homebrew cask and its updater live in `phucisstupid/homebrew-tap`.
@@ -100,7 +100,7 @@ DEVELOPER_DIR=/Library/Developer/CommandLineTools ./scripts/build-app.sh
 Use the background smoke test for routine verification, including UI changes.
 
 ```sh
-dist/OpenAway.app/Contents/MacOS/OpenAway --smoke-test
+dist/Wink.app/Contents/MacOS/Wink --smoke-test
 ```
 
 Run visible checks on the user's desktop only when explicitly requested.
@@ -117,9 +117,9 @@ tracked in Git.
 The build script assembles, signs, and archives in a temporary directory to avoid
 Finder/cloud metadata during signing. Generated `.build/`, `.swiftpm/`, and `dist/`
 content stays out of Git. Local builds produce an app and ZIP, not a DMG.
-A default build contains the host's architecture in `OpenAway-macos.zip`;
+A default build contains the host's architecture in `Wink-macos.zip`;
 `./scripts/build-app.sh --universal` combines arm64 and x86_64 in
-`OpenAway-macos-universal.zip`. Apps are ad-hoc
+`Wink-macos-universal.zip`. Apps are ad-hoc
 signed and not notarized. Publishing is handled by `.github/workflows/release.yml`
 after a version tag is pushed, or by manually dispatching it for an existing tag.
 
@@ -138,10 +138,10 @@ or installation boilerplate.
    and push the changes.
 2. Push an annotated `v<version>` tag to trigger the release workflow. Tag notes
    become the release notes. On `macos-26`, the workflow uses the existing build
-   script to produce and verify `OpenAway-macos-arm64.zip`, then builds the
-   universal `OpenAway-macos-universal.zip`. Wait for both ZIPs,
-   `OpenAway-macos-universal.dmg`, and their SHA256 files.
-3. The shared tap's hourly `Update OpenAway cask` workflow downloads the published
+   script to produce and verify `Wink-macos-arm64.zip`, then builds the
+   universal `Wink-macos-universal.zip`. Wait for both ZIPs,
+   `Wink-macos-universal.dmg`, and their SHA256 files.
+3. The shared tap's hourly `Update Wink cask` workflow downloads the published
    arm64 ZIP/checksum, verifies them, and
    commits the cask's `version`, `sha256`, arm64 asset URL, and Apple Silicon
    architecture requirement together to the tap's default branch as the Actions bot.
@@ -150,7 +150,7 @@ or installation boilerplate.
 
 The separate `create-dmg` job verifies the published ZIP, packages the same
 universal app using the latest published `create-dmg/create-dmg` release as
-`OpenAway-macos-universal.dmg`. Its source folder contains only `OpenAway.app`,
+`Wink-macos-universal.dmg`. Its source folder contains only `Wink.app`,
 and its Finder layout places the app beside an Applications shortcut.
 Resolve the tool's latest release at packaging time; do not pin a fixed version.
 The job checks the mounted app's signature, architectures, and Applications link.
@@ -158,9 +158,9 @@ It adds DMG assets without
 overwriting existing assets or changing the ZIP/cask. Dispatch `Release` with
 the existing tag and `dmg_only` enabled to add a DMG without rebuilding the app
 or bumping its version. Recovery also accepts the legacy universal ZIP name
-`OpenAway-macos.zip` and refuses to overwrite either DMG naming scheme.
+`Wink-macos.zip` and refuses to overwrite either DMG naming scheme.
 
-If publishing succeeds but the cask update fails, dispatch `Update OpenAway cask`
+If publishing succeeds but the cask update fails, dispatch `Update Wink cask`
 in `phucisstupid/homebrew-tap` with the existing tag. This requires that release's arm64
 ZIP and checksum and does not rebuild or replace the release. Branch protection
 must permit the bot's normal push; concurrent branch changes cause a visible
@@ -170,4 +170,4 @@ GitHub disables scheduled workflows after 60 days of repository inactivity;
 re-enable the tap workflow if needed before dispatching it.
 
 Update architecture notes when behavior changes. Use original artwork,
-preserve the MIT license, and describe OpenAway as an independent project.
+preserve the MIT license, and describe Wink as an independent project.

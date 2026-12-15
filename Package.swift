@@ -2,12 +2,12 @@
 import PackageDescription
 
 let package = Package(
-    name: "OpenAway",
+    name: "Wink",
     platforms: [.macOS(.v13)],
-    products: [.executable(name: "OpenAway", targets: ["OpenAway"])],
+    products: [.executable(name: "Wink", targets: ["Wink"])],
     targets: [
-        .target(name: "OpenAwayCore"),
-        .executableTarget(name: "OpenAway", dependencies: ["OpenAwayCore"]),
-        .testTarget(name: "OpenAwayCoreTests", dependencies: ["OpenAwayCore"]),
+        .target(name: "WinkCore"),
+        .executableTarget(name: "Wink", dependencies: ["WinkCore"]),
+        .testTarget(name: "WinkCoreTests", dependencies: ["WinkCore"]),
     ]
 )
