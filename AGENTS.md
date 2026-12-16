@@ -37,8 +37,8 @@ its test bodies come from the XCTest source files.
   startup and default page. Wellness Reminders contains all blink/posture
   toggles, intervals, and previews.
   General shows separate Appearance, Break screen, and Break sounds sections.
-  Appearance contains the appearance mode and menu bar countdown. Shortcut help
-  belongs in Keyboard Shortcuts.
+  Appearance contains the color scheme. Running timers always show the numeric
+  countdown in the menu bar. Shortcut help belongs in Keyboard Shortcuts.
   Reset to Defaults remains last in General, resets all preferences, and preserves history.
   About stays compact with app identity, bundle version, and the GitHub link;
   confirmed history deletion belongs in Activity.

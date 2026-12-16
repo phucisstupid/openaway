@@ -1,12 +1,19 @@
 import SwiftUI
 
 struct AppearanceSection: View {
-    @ObservedObject var model: AppModel
+    let model: AppModel
+    @StateObject private var observer: ModelSliceObserver<String>
+
+    init(model: AppModel) {
+        self.model = model
+        _observer = StateObject(wrappedValue: ModelSliceObserver(model) { $0.settings.appearance })
+    }
 
     var body: some View {
+        let _ = observer.state
         Section("Appearance") {
             LabeledContent("Color scheme") {
-                Picker("Color scheme", selection: $model.settings.appearance) {
+                Picker("Color scheme", selection: model.settingsBinding(\.appearance)) {
                     Text("System").tag("system")
                     Text("Light").tag("light")
                     Text("Dark").tag("dark")
@@ -15,7 +22,6 @@ struct AppearanceSection: View {
                 .pickerStyle(.segmented)
                 .frame(maxWidth: 220)
             }
-            Toggle("Show countdown in menu bar", isOn: $model.settings.showCountdownInMenuBar)
         }
     }
 }

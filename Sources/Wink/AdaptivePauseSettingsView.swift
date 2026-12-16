@@ -1,41 +1,81 @@
 import AppKit
 import EventKit
 import SwiftUI
+import WinkCore
 
 struct AutomaticPauseView: View {
+    private static let isPackagedApp = FocusPauseIntent.isPackaged
+
     private struct CalendarReloadKey: Equatable {
         let hasAccess: Bool
         let token: Int
     }
 
-    @ObservedObject var model: AppModel
+    private struct Slice: Equatable {
+        let idlePauseEnabled: Bool
+        let idleThresholdMinutes: Int
+        let resetAfterIdle: Bool
+        let pauseForMeetings: Bool
+        let pauseForVideo: Bool
+        let adaptivePause: AdaptivePausePreferences
+        let breakStartShortcut: String
+        let breakEndShortcut: String
+        let breakShortcutResult: String?
+        let settingsRevision: UInt64
+
+        @MainActor init(_ model: AppModel) {
+            let settings = model.settings
+            idlePauseEnabled = settings.idlePauseEnabled
+            idleThresholdMinutes = settings.idleThresholdMinutes
+            resetAfterIdle = settings.resetAfterIdle
+            pauseForMeetings = settings.pauseForMeetings
+            pauseForVideo = settings.pauseForVideo
+            adaptivePause = settings.adaptivePause
+            breakStartShortcut = settings.breakStartShortcut
+            breakEndShortcut = settings.breakEndShortcut
+            breakShortcutResult = model.breakShortcutResult
+            settingsRevision = model.settingsRevision
+        }
+    }
+
+    let model: AppModel
+    @StateObject private var observer: ModelSliceObserver<Slice>
     @ViewState private var calendarAccess = CalendarPauseMonitor.hasAccess
     @ViewState private var canRequestAccess = CalendarPauseMonitor.canRequestAccess
     @ViewState private var isRequestingAccess = false
     @ViewState private var calendars: [PauseCalendar] = []
     @ViewState private var calendarReloadToken = 0
 
+    init(model: AppModel) {
+        self.model = model
+        _observer = StateObject(wrappedValue: ModelSliceObserver(model, select: Slice.init))
+    }
+
     var body: some View {
+        let state = observer.state
         Form {
             idle
             media
             Section("Pause in these apps") { PauseAppsSettingsView(model: model) }
             RecordingSettingsSection(model: model)
             calendar
-            if FocusPauseIntent.isPackaged {
+            if Self.isPackagedApp {
                 Section("Focus") {
-                    Toggle("Run only during an enabled Focus", isOn: $model.settings.adaptivePause.requiresFocusToRun)
-                        .help("Add Wink under Focus Filters in System Settings.")
+                    Toggle(
+                        "Run only during an enabled Focus",
+                        isOn: model.settingsBinding(\.adaptivePause.requiresFocusToRun)
+                    )
+                    .help("Add Wink under Focus Filters in System Settings.")
                 }
             }
             Section {
                 BreakShortcutField(
                     model: model, title: "When a break starts", event: .started,
-                    name: $model.settings.breakStartShortcut)
+                    name: model.settingsBinding(\.breakStartShortcut))
                 BreakShortcutField(
                     model: model, title: "When a break ends", event: .finished,
-                    name: $model.settings.breakEndShortcut)
-                if let result = model.breakShortcutResult {
+                    name: model.settingsBinding(\.breakEndShortcut))
+                if let result = state.breakShortcutResult {
                     Text(result).font(.caption)
                         .foregroundStyle(result.hasPrefix("Ran ") ? Color.secondary : Color.orange)
                         .fixedSize(horizontal: false, vertical: true)
@@ -67,18 +107,19 @@ struct AutomaticPauseView: View {
     }
 
     private var media: some View {
-        Section {
-            Toggle("Meetings", isOn: $model.settings.pauseForMeetings)
-            Toggle("Video playback", isOn: $model.settings.pauseForVideo)
+        let state = observer.state
+        return Section {
+            Toggle("Meetings", isOn: model.settingsBinding(\.pauseForMeetings))
+            Toggle("Video playback", isOn: model.settingsBinding(\.pauseForVideo))
             Toggle(
                 "Only when the video app is in front",
-                isOn: $model.settings.adaptivePause.videoFrontmostOnly
+                isOn: model.settingsBinding(\.adaptivePause.videoFrontmostOnly)
             )
-            .disabled(!model.settings.pauseForVideo)
-            Toggle("Games", isOn: $model.settings.adaptivePause.pauseForGames)
+            .disabled(!state.pauseForVideo)
+            Toggle("Games", isOn: model.settingsBinding(\.adaptivePause.pauseForGames))
             NumberPreference(
                 title: "Delay pending breaks after a pause",
-                value: $model.settings.adaptivePause.resumeDelaySeconds, range: 0...300, unit: "sec", step: 5)
+                value: model.settingsBinding(\.adaptivePause.resumeDelaySeconds), range: 0...300, unit: "sec", step: 5)
         } header: {
             Text("Pause reminders during")
         } footer: {
@@ -89,27 +130,32 @@ struct AutomaticPauseView: View {
     }
 
     private var idle: some View {
-        Section("While you’re away") {
-            Toggle("Pause when idle", isOn: $model.settings.idlePauseEnabled)
+        let state = observer.state
+        return Section("While you’re away") {
+            Toggle("Pause when idle", isOn: model.settingsBinding(\.idlePauseEnabled))
             Group {
-                NumberPreference(title: "Pause after", value: $model.settings.idleThresholdMinutes, range: 1...60)
-                Toggle("Restart timer when I return", isOn: $model.settings.resetAfterIdle)
+                NumberPreference(
+                    title: "Pause after", value: model.settingsBinding(\.idleThresholdMinutes), range: 1...60)
+                Toggle("Restart timer when I return", isOn: model.settingsBinding(\.resetAfterIdle))
                 NumberPreference(
                     title: "Minimum time away", detail: "At 0, time away can count as a due eye break.",
-                    value: $model.settings.adaptivePause.idleResetThresholdMinutes, range: 0...180
+                    value: model.settingsBinding(\.adaptivePause.idleResetThresholdMinutes), range: 0...180
                 )
-                .disabled(!model.settings.resetAfterIdle)
+                .disabled(!state.resetAfterIdle)
             }
-            .disabled(!model.settings.idlePauseEnabled)
+            .disabled(!state.idlePauseEnabled)
         }
     }
 
     private var calendar: some View {
-        Section("Calendar") {
-            Toggle("Pause during calendar events", isOn: $model.settings.adaptivePause.pauseForCalendar)
-            if model.settings.adaptivePause.pauseForCalendar && !calendarAccess { calendarAccessControl }
+        let state = observer.state
+        return Section("Calendar") {
+            Toggle(
+                "Pause during calendar events",
+                isOn: model.settingsBinding(\.adaptivePause.pauseForCalendar))
+            if state.adaptivePause.pauseForCalendar && !calendarAccess { calendarAccessControl }
             calendarOptions
-                .disabled(!model.settings.adaptivePause.pauseForCalendar || !calendarAccess)
+                .disabled(!state.adaptivePause.pauseForCalendar || !calendarAccess)
         }
     }
 
@@ -133,8 +179,10 @@ struct AutomaticPauseView: View {
     }
 
     @ViewBuilder private var calendarOptions: some View {
-        let usesAllCalendars = model.settings.adaptivePause.selectedCalendarIDs == nil
-        Toggle("Only accepted calendar events", isOn: $model.settings.adaptivePause.acceptedCalendarEventsOnly)
+        let usesAllCalendars = observer.state.adaptivePause.selectedCalendarIDs == nil
+        Toggle(
+            "Only accepted calendar events",
+            isOn: model.settingsBinding(\.adaptivePause.acceptedCalendarEventsOnly))
         Toggle(
             "All calendars",
             isOn: Binding(
@@ -169,15 +217,27 @@ struct AutomaticPauseView: View {
 }
 
 private struct BreakShortcutField: View {
-    @ObservedObject var model: AppModel
+    let model: AppModel
     let title: String
     let event: BreakShortcutEvent
     @Binding var name: String
-    @ViewState private var draft = ""
-    @ViewState private var lastResetCount = 0
+    @StateObject private var resetObserver: ModelSliceObserver<Int>
+    @ViewState private var draft: String
+    @ViewState private var lastResetCount: Int
     @FocusState private var editing: Bool
 
+    init(model: AppModel, title: String, event: BreakShortcutEvent, name: Binding<String>) {
+        self.model = model
+        self.title = title
+        self.event = event
+        self._name = name
+        _resetObserver = StateObject(wrappedValue: ModelSliceObserver(model) { $0.settingsResetCount })
+        _draft = ViewState(initialValue: name.wrappedValue)
+        _lastResetCount = ViewState(initialValue: model.settingsResetCount)
+    }
+
     var body: some View {
+        let resetCount = resetObserver.state
         LabeledContent(title) {
             HStack {
                 TextField(title, text: $draft, prompt: Text("Shortcut name"))
@@ -194,7 +254,7 @@ private struct BreakShortcutField: View {
                     .onChange(of: editing) { focused in
                         if !focused, model.settingsResetCount == lastResetCount { commit() }
                     }
-                    .onChange(of: model.settingsResetCount) { count in
+                    .onChange(of: resetCount) { count in
                         lastResetCount = count
                         editing = false
                         draft = name
@@ -221,12 +281,44 @@ private struct BreakShortcutField: View {
     }
 }
 
+@MainActor
+private enum ExcludedAppNameCache {
+    private static var names: [String: String] = [:]
+
+    static func displayName(for bundleID: String) -> String {
+        if let cached = names[bundleID] { return cached }
+        let resolved =
+            NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)?
+            .deletingPathExtension().lastPathComponent ?? bundleID
+        if names.count >= 256 { names.removeAll(keepingCapacity: true) }
+        names[bundleID] = resolved
+        return resolved
+    }
+}
+
 private struct PauseAppsSettingsView: View {
-    @ObservedObject var model: AppModel
+    private struct Slice: Equatable {
+        let excludedBundleIDs: [String]
+        let fullscreenOnlyBundleIDs: Set<String>
+
+        @MainActor init(_ model: AppModel) {
+            excludedBundleIDs = model.settings.excludedBundleIDs
+            fullscreenOnlyBundleIDs = model.settings.adaptivePause.fullscreenOnlyBundleIDs
+        }
+    }
+
+    let model: AppModel
+    @StateObject private var observer: ModelSliceObserver<Slice>
+
+    init(model: AppModel) {
+        self.model = model
+        _observer = StateObject(wrappedValue: ModelSliceObserver(model, select: Slice.init))
+    }
 
     var body: some View {
-        ForEach(model.settings.excludedBundleIDs, id: \.self) { id in
-            let name = appName(id)
+        let excludedBundleIDs = observer.state.excludedBundleIDs
+        ForEach(excludedBundleIDs, id: \.self) { id in
+            let name = ExcludedAppNameCache.displayName(for: id)
             HStack {
                 Text(name).fixedSize(horizontal: false, vertical: true)
                 Spacer()
@@ -261,10 +353,5 @@ private struct PauseAppsSettingsView: View {
         } label: {
             Label("Add App…", systemImage: "plus")
         }
-    }
-
-    private func appName(_ bundleID: String) -> String {
-        NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)?.deletingPathExtension().lastPathComponent
-            ?? bundleID
     }
 }

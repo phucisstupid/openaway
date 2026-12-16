@@ -19,10 +19,27 @@ extension ShortcutAction {
 }
 
 struct KeyboardShortcutsView: View {
-    @ObservedObject var model: AppModel
+    private struct Slice: Equatable {
+        let globalShortcuts: [String: ShortcutBinding]
+        let unavailableShortcuts: Set<ShortcutAction>
+
+        @MainActor init(_ model: AppModel) {
+            globalShortcuts = model.settings.globalShortcuts
+            unavailableShortcuts = model.unavailableShortcuts
+        }
+    }
+
+    let model: AppModel
+    @StateObject private var observer: ModelSliceObserver<Slice>
     @ViewState private var message: (action: ShortcutAction, text: String)?
 
+    init(model: AppModel) {
+        self.model = model
+        _observer = StateObject(wrappedValue: ModelSliceObserver(model, select: Slice.init))
+    }
+
     var body: some View {
+        let state = observer.state
         Form {
             Section {
                 LabeledContent("Close a preview", value: "Escape")
@@ -34,7 +51,7 @@ struct KeyboardShortcutsView: View {
             }
             Section {
                 ForEach(ShortcutAction.allCases) { action in
-                    let binding = model.settings.globalShortcuts[action.rawValue]
+                    let binding = state.globalShortcuts[action.rawValue]
                     HStack {
                         Text(action.title).fixedSize(horizontal: false, vertical: true)
                         Spacer()
@@ -61,7 +78,7 @@ struct KeyboardShortcutsView: View {
                     if let message, message.action == action {
                         Text(message.text).font(.caption).foregroundStyle(.orange)
                             .fixedSize(horizontal: false, vertical: true)
-                    } else if model.unavailableShortcuts.contains(action) {
+                    } else if state.unavailableShortcuts.contains(action) {
                         Text("This shortcut is unavailable. Try a different combination.")
                             .font(.caption).foregroundStyle(.orange)
                             .fixedSize(horizontal: false, vertical: true)

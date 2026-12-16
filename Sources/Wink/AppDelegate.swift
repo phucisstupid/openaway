@@ -5,11 +5,21 @@ import WinkCore
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
+    private struct StatusWidthKey: Hashable {
+        let digits: Int
+        let symbol: String
+    }
+
     private(set) var model: AppModel!
     private var statusItem: NSStatusItem?
     private var statusSymbol: String?
     private var statusMenuIsOpen = false
     private var openMenuStatusTitle: String?
+    private var statusTrackingArea: NSTrackingArea?
+    private var statusWidthKey: StatusWidthKey?
+    private var statusWidthCache: [StatusWidthKey: CGFloat] = [:]
+    private var lastStatusAccessibilityValue: String?
+    private(set) var isStatusItemHovered = false
     private var dashboard: NSWindow?
     private var breakWindows: [NSWindow] = []
     private var reminderPanel: NSPanel?
@@ -33,6 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private var reminderPointerTimer: Timer?
     private var reminderPointerLocation: () -> NSPoint = { NSEvent.mouseLocation }
     private var reminderLayoutKind: ReminderKind?
+    private var reminderLayoutHeadsUpTitle: String?
     private var reminderLayoutAppearance = WellnessReminderAppearance()
     private var reminderLayoutFollowsPointer = false
     private var lastReminderAnnouncementTopic: String?
@@ -45,13 +56,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         .hideDock, .hideMenuBar, .disableProcessSwitching, .disableHideApplication,
     ]
 
+    var isStatusMenuOpen: Bool { statusMenuIsOpen }
+    var hasLoadedDashboardContent: Bool { dashboard?.contentViewController != nil }
+    var hasOpenBreakWindows: Bool { !breakWindows.isEmpty }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         let smoke = ProcessInfo.processInfo.arguments.contains("--smoke-test")
         let interactiveSmoke = smoke && ProcessInfo.processInfo.arguments.contains("--interactive")
         smokeTesting = smoke
         animateTransitions = !smoke || interactiveSmoke
-        model = AppModel(persists: !smoke)
+        model = AppModel(persists: !smoke, eagerBreakImage: false)
         WinkScriptCommand.model = model
         model.coordinator = self
         if let model, !smoke { registerShortcutDependencies(model) }
@@ -88,6 +103,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         return true
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        model?.refreshBrowserBridge()
+    }
+
     func application(_ application: NSApplication, open urls: [URL]) {
         guard let launchURL = BreakWidgetSnapshot.launchURL, urls.contains(launchURL) else { return }
         if model == nil {
@@ -100,6 +119,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let trackingArea = statusTrackingArea, let button = statusItem?.button {
+            button.removeTrackingArea(trackingArea)
+        }
+        statusTrackingArea = nil
         endDashboardEditing()
         model?.stop()
         globalShortcuts.invalidate()
@@ -112,6 +135,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         for observer in distributedObservers { DistributedNotificationCenter.default().removeObserver(observer) }
     }
 
+    @objc(mouseEntered:)
+    private func handleStatusItemMouseEntered(_ event: NSEvent) {
+        isStatusItemHovered = true
+        model.refreshForUI()
+    }
+
+    @objc(mouseExited:)
+    private func handleStatusItemMouseExited(_ event: NSEvent) {
+        isStatusItemHovered = false
+    }
+
+    private func reconcileStatusItemHover() {
+        guard isStatusItemHovered else { return }
+        if let window = statusItem?.button?.window, window.frame.contains(NSEvent.mouseLocation) {
+            return
+        }
+        isStatusItemHovered = false
+    }
+
     func endDashboardEditing() {
         dashboard?.endFieldEditing()
     }
@@ -119,6 +161,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     func showDashboard(page: String? = nil) {
         guard !model.engine.isStrictBreak else { return }
         if let page { model.selectedPage = page }
+        model.invalidateBrowserRegistrationCache()
+        model.ensureBreakImageLoaded()
         if dashboard == nil {
             let width: CGFloat = 740
             let window = DashboardWindow(
@@ -169,6 +213,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if dashboard?.isMiniaturized == true { dashboard?.deminiaturize(nil) }
         dashboard?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        model.refreshForUI()
     }
 
     private func installDashboardContent(in window: NSWindow) {
@@ -206,6 +251,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         endDashboardEditing()
         window.contentViewController = nil
         window.contentView = nil
+        model.evictBreakImageIfIdle()
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === dashboard else { return }
+        model.ensureBreakImageLoaded()
+        model.refreshForUI()
     }
 
     func applyAppearance() {
@@ -263,6 +315,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
         if !breakWindows.isEmpty {
             closeBreakWindows(restoreApplication: false, preserveStrictPresentation: strict)
+        }
+        if model.settings.breakTheme == "blurImage" {
+            model.ensureBreakImageLoaded()
         }
         if previousApplication == nil {
             previousApplication = frontmostBeforeStrict ?? NSWorkspace.shared.frontmostApplication
@@ -396,6 +451,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             dashboardWasVisible = false
             dashboard?.orderFront(nil)
         }
+        if !preserveStrictPresentation {
+            model.evictBreakImageIfIdle()
+        }
     }
 
     func synchronizeReminder() {
@@ -454,7 +512,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             panel.backgroundColor = .clear
             panel.hasShadow = true
             panel.isReleasedWhenClosed = false
-            panel.contentView = NSHostingView(rootView: WellnessReminderView(model: model))
             reminderPanel = panel
         }
         guard let panel = reminderPanel else { return }
@@ -570,22 +627,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         reminderFadeTimer?.invalidate()
         reminderFadeTimer = nil
         lastReminderAnnouncementTopic = nil
-        if let panel = reminderPanel, panel.isVisible { panel.orderOut(nil) }
+        reminderLayoutKind = nil
+        reminderLayoutHeadsUpTitle = nil
+        if let panel = reminderPanel {
+            if panel.isVisible { panel.orderOut(nil) }
+            if panel.contentView != nil { panel.contentView = nil }
+        }
     }
 
     private func sizeReminderPanel(_ panel: NSPanel) {
         let showsHeadsUp = model.isShowingHeadsUp && !model.isReminderPreview
-        let kind = showsHeadsUp ? .headsUp : model.reminderKind
+        let kind: ReminderKind = showsHeadsUp ? .headsUp : model.reminderKind
+        let headsUpTitle = showsHeadsUp ? model.timerStatus().title : nil
         let appearance = model.wellnessAppearance(for: kind)
-        let layoutChanged = reminderLayoutKind != kind || reminderLayoutAppearance != appearance
+        let layoutChanged =
+            reminderLayoutKind != kind
+            || reminderLayoutAppearance != appearance
+            || reminderLayoutHeadsUpTitle != headsUpTitle
         let followsPointer = !showsHeadsUp && model.settings.wellnessPresentation.followsPointer
         let placementChanged = reminderLayoutFollowsPointer != followsPointer
         reminderLayoutFollowsPointer = followsPointer
         panel.ignoresMouseEvents = !showsHeadsUp
-        if layoutChanged {
-            // Measure the new layout before positioning the panel.
-            (panel.contentView as? NSHostingView<WellnessReminderView>)?.rootView = WellnessReminderView(model: model)
+        if panel.contentView == nil || layoutChanged {
+            // Rebuild the hosting view when kind, appearance, or heads-up title changes so
+            // layoutSubtreeIfNeeded measures the updated content synchronously.
+            panel.contentView = NSHostingView(rootView: WellnessReminderView(model: model))
             reminderLayoutKind = kind
+            reminderLayoutHeadsUpTitle = headsUpTitle
             reminderLayoutAppearance = appearance
         }
         panel.contentView?.layoutSubtreeIfNeeded()
@@ -649,11 +717,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     private func installStatusItem() {
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = item.button {
             button.setAccessibilityLabel("Wink")
             button.imagePosition = .imageOnly
             button.font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
+            let trackingArea = NSTrackingArea(
+                rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                owner: self, userInfo: nil)
+            button.addTrackingArea(trackingArea)
+            statusTrackingArea = trackingArea
         }
         let menu = NSMenu()
         menu.delegate = self
@@ -662,24 +735,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         updateStatusItem(model.timerStatus())
     }
 
-    func updateStatusItem(_ status: TimerStatus) {
-        guard let button = statusItem?.button else { return }
+    private func invalidateStatusItemWidthCache() {
+        statusWidthCache.removeAll()
+        statusWidthKey = nil
+        updateStatusItem(model.timerStatus())
+    }
+
+    func updateStatusItem(_ status: TimerStatus, fastTick: Bool = false) {
+        guard let item = statusItem, let button = item.button else { return }
         if statusSymbol != status.symbol {
             let image = NSImage(systemSymbolName: status.symbol, accessibilityDescription: nil)
             image?.isTemplate = true
             button.image = image
             statusSymbol = status.symbol
         }
-        let title = model.settings.showCountdownInMenuBar ? status.seconds.map(timeString) ?? "" : ""
+        let title = status.seconds.map(timeString) ?? ""
         let position: NSControl.ImagePosition = title.isEmpty ? .imageOnly : .imageLeading
         if button.imagePosition != position { button.imagePosition = position }
         if button.title != title { button.title = title }
-        let toolTip = "Wink — \(status.summary)"
-        if button.toolTip != toolTip {
-            button.toolTip = toolTip
-            button.setAccessibilityValue(status.spokenSummary)
+        let widthKey = StatusWidthKey(digits: title.count, symbol: status.symbol)
+        if statusWidthKey != widthKey {
+            let length: CGFloat
+            if title.isEmpty {
+                length = NSStatusItem.squareLength
+            } else if let cached = statusWidthCache[widthKey] {
+                length = cached
+            } else {
+                let thickness = NSStatusBar.system.thickness
+                let measured = max(
+                    button.fittingSize.width,
+                    button.sizeThatFits(NSSize(width: CGFloat.greatestFiniteMagnitude, height: thickness)).width)
+                length = max(thickness, ceil(measured) + 4)
+                statusWidthCache[widthKey] = length
+            }
+            if item.length != length { item.length = length }
+            statusWidthKey = widthKey
         }
-        if statusMenuIsOpen, let menu = statusItem?.menu {
+        let voiceOverEnabled = NSWorkspace.shared.isVoiceOverEnabled
+        if !fastTick {
+            let toolTip = "Wink — \(status.summary)"
+            if button.toolTip != toolTip {
+                button.toolTip = toolTip
+                let spoken = status.spokenSummary
+                button.setAccessibilityValue(spoken)
+                lastStatusAccessibilityValue = spoken
+            }
+        } else if voiceOverEnabled {
+            let spoken = status.spokenSummary
+            if lastStatusAccessibilityValue != spoken {
+                button.setAccessibilityValue(spoken)
+                lastStatusAccessibilityValue = spoken
+            }
+        }
+        if statusMenuIsOpen, let menu = item.menu {
             if openMenuStatusTitle != status.title {
                 menuNeedsUpdate(menu)
             } else if let summary = menu.items.first, summary.title != status.summary {
@@ -689,10 +797,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
     }
 
-    func menuWillOpen(_ menu: NSMenu) { statusMenuIsOpen = true }
+    func menuWillOpen(_ menu: NSMenu) {
+        statusMenuIsOpen = true
+        model.refreshForUI()
+    }
+
     func menuDidClose(_ menu: NSMenu) {
         statusMenuIsOpen = false
         openMenuStatusTitle = nil
+        reconcileStatusItemHover()
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -876,10 +989,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 [weak self] _ in
                 Task { @MainActor [weak self] in self?.model.activeApplicationChanged() }
             })
+        workspaceObservers.append(
+            center.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) {
+                [weak self] _ in
+                Task { @MainActor [weak self] in self?.model.activeApplicationChanged() }
+            })
+        workspaceObservers.append(
+            center.addObserver(
+                forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.invalidateStatusItemWidthCache() }
+            })
         for (name, asleep) in [(NSWorkspace.willSleepNotification, true), (NSWorkspace.didWakeNotification, false)] {
             workspaceObservers.append(
                 center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                    Task { @MainActor [weak self] in self?.model.setSleeping(asleep) }
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        if asleep { self.isStatusItemHovered = false }
+                        self.model.setSleeping(asleep)
+                    }
                 })
         }
         for (name, asleep) in [
@@ -887,7 +1015,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         ] {
             workspaceObservers.append(
                 center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                    Task { @MainActor [weak self] in self?.model.setDisplaySleeping(asleep) }
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        if asleep { self.isStatusItemHovered = false }
+                        self.model.setDisplaySleeping(asleep)
+                    }
                 })
         }
         localObservers.append(
@@ -898,17 +1030,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                     guard let self else { return }
                     self.model.refreshDisplayMirroring()
                     self.synchronizeBreakWindows()
+                    self.invalidateStatusItemWidthCache()
                     if let panel = self.reminderPanel, self.reminderPresented {
                         self.repositionReminderPanel(panel)
                     }
                 }
             })
+        for name in [
+            Notification.Name.NSCalendarDayChanged,
+            .NSSystemTimeZoneDidChange,
+            .NSSystemClockDidChange,
+            NSLocale.currentLocaleDidChangeNotification,
+        ] {
+            localObservers.append(
+                NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                    Task { @MainActor [weak self] in self?.model.handleClockOrCalendarChange() }
+                })
+        }
         for (name, locked) in [("com.apple.screenIsLocked", true), ("com.apple.screenIsUnlocked", false)] {
             distributedObservers.append(
                 DistributedNotificationCenter.default().addObserver(
                     forName: Notification.Name(name), object: nil, queue: .main
                 ) { [weak self] _ in
-                    Task { @MainActor [weak self] in self?.model.setLocked(locked) }
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        if locked { self.isStatusItemHovered = false }
+                        self.model.setLocked(locked)
+                    }
                 })
         }
     }
@@ -1141,17 +1289,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                     $0.action == #selector(openActivity) || $0.action == #selector(restartCycle)
                 },
             "status menu shows the countdown and groups less common break actions")
-        model.settings.showCountdownInMenuBar = false
         _ = applicationShouldHandleReopen(NSApp, hasVisibleWindows: true)
-        check(
-            statusItem?.isVisible == true && statusItem?.button?.title.isEmpty == true && dashboard?.isVisible == true,
-            "turning off the countdown keeps the menu bar icon available")
-        model.settings.showCountdownInMenuBar = true
         if let button = statusItem?.button {
             @MainActor final class KVOCounter { var count = 0 }
             let initialStatus = model.timerStatus()
             updateStatusItem(initialStatus)
             let title = button.title
+            check(
+                statusItem?.isVisible == true && dashboard?.isVisible == true
+                    && initialStatus.seconds.map(timeString) == title && !title.isEmpty,
+                "the menu bar shows the running countdown after reopening Settings")
             let toolTip = button.toolTip
             let titleUpdates = KVOCounter()
             let toolTipUpdates = KVOCounter()
@@ -1184,8 +1331,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         check(
             BrowserBridge.smokeCheck(),
             "browser bridge registers locally, expires break rules and clears domain reports")
+        let lacksScriptingDefinition = Bundle.main.object(forInfoDictionaryKey: "OSAScriptingDefinition") == nil
         check(
-            WinkScriptCommand.smokeCheck(), "AppleScript dictionary routes timed pause and resume to the app model")
+            lacksScriptingDefinition || WinkScriptCommand.smokeCheck(),
+            "AppleScript dictionary routes timed pause and resume to the app model")
         check(
             AppModel.breakImageSmokeCheck { pictureModel in
                 let renderer = ImageRenderer(

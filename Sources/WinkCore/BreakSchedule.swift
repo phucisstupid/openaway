@@ -85,6 +85,115 @@ public struct WorkSchedule: Codable, Equatable, Sendable {
         return previousHours.startMinute > previousHours.endMinute && time < previousHours.endMinute
     }
 
+    public func nextTransitionDate(after date: Date, calendar: Calendar = .current) -> Date? {
+        guard isEnabled, !days.isEmpty else { return nil }
+        guard
+            days.contains(where: {
+                let h = hours(on: $0)
+                return h.startMinute != h.endMinute
+            })
+        else {
+            return nil
+        }
+
+        let currentState = allowsBreaks(at: date, calendar: calendar)
+        let timeZone = calendar.timeZone
+        var day = calendar.startOfDay(for: date)
+
+        for _ in 0..<16 {
+            guard let dayInterval = calendar.dateInterval(of: .day, for: day),
+                dayInterval.end > day
+            else { break }
+            let nextDay = dayInterval.end
+
+            let dayComponents = calendar.dateComponents([.weekday, .hour, .minute, .second], from: day)
+            guard let weekday = dayComponents.weekday,
+                let currentDay = ScheduleDay(rawValue: weekday),
+                let previousDay = ScheduleDay(rawValue: weekday == 1 ? 7 : weekday - 1)
+            else { break }
+
+            let currentHours = hours(on: currentDay)
+            let previousHours = hours(on: previousDay)
+
+            var minutes: [Int] = []
+            minutes.reserveCapacity(3)
+            if days.contains(currentDay), currentHours.startMinute != currentHours.endMinute {
+                minutes.append(currentHours.startMinute)
+                if currentHours.startMinute < currentHours.endMinute {
+                    minutes.append(currentHours.endMinute)
+                }
+            }
+            if days.contains(previousDay),
+                previousHours.startMinute > previousHours.endMinute,
+                previousHours.endMinute > 0
+            {
+                minutes.append(previousHours.endMinute)
+            }
+
+            var candidates: [Date] = []
+            candidates.reserveCapacity(8)
+            if day > date {
+                candidates.append(day)
+            }
+
+            let initialOffset = timeZone.secondsFromGMT(for: day)
+            var offsets: [Int] = [initialOffset]
+            var probe = day.addingTimeInterval(-1)
+            while let transition = timeZone.nextDaylightSavingTimeTransition(after: probe),
+                transition < nextDay
+            {
+                if transition >= day {
+                    if transition > date, transition != day {
+                        candidates.append(transition)
+                    }
+                    let transitionOffset = timeZone.secondsFromGMT(for: transition)
+                    if !offsets.contains(transitionOffset) {
+                        offsets.append(transitionOffset)
+                    }
+                }
+                guard transition > probe else { break }
+                probe = transition
+            }
+
+            if !minutes.isEmpty {
+                let dayStartSeconds =
+                    (dayComponents.hour ?? 0) * 3600
+                    + (dayComponents.minute ?? 0) * 60
+                    + (dayComponents.second ?? 0)
+                let civilMidnight =
+                    day.timeIntervalSinceReferenceDate + TimeInterval(initialOffset - dayStartSeconds)
+
+                for offset in offsets {
+                    for minute in minutes {
+                        let candidate = Date(
+                            timeIntervalSinceReferenceDate: civilMidnight + TimeInterval(minute * 60 - offset))
+                        if candidate >= day,
+                            candidate < nextDay,
+                            candidate > date,
+                            timeZone.secondsFromGMT(for: candidate) == offset
+                        {
+                            candidates.append(candidate)
+                        }
+                    }
+                }
+            }
+
+            candidates.sort()
+            var lastChecked: Date?
+            for candidate in candidates {
+                if candidate == lastChecked { continue }
+                lastChecked = candidate
+                if allowsBreaks(at: candidate, calendar: calendar) != currentState {
+                    return candidate
+                }
+            }
+
+            day = nextDay
+        }
+
+        return nil
+    }
+
     private func hours(on day: ScheduleDay) -> WorkHours {
         usesIndividualHours ? dailyHours[day] ?? sharedHours : sharedHours
     }
@@ -142,25 +251,28 @@ public enum BreakPlanner {
         in plans: [PlannedBreak], from start: Date, through end: Date, calendar: Calendar,
         handled: [UUID: Date] = [:]
     ) -> PlannedBreakOccurrence? {
-        guard start <= end else { return nil }
+        guard plans.contains(where: \.isEnabled), start <= end else { return nil }
         var day = calendar.startOfDay(for: start)
         while day <= end {
-            let weekday = ScheduleDay(rawValue: calendar.component(.weekday, from: day))
-            let dayComponents = calendar.dateComponents([.era, .year, .month, .day], from: day)
-            let occurrence = plans.compactMap { plan -> PlannedBreakOccurrence? in
-                guard plan.isEnabled, let weekday, plan.days.contains(weekday) else { return nil }
-                var components = dayComponents
-                components.hour = plan.startMinute / 60
-                components.minute = plan.startMinute % 60
-                components.second = 0
-                guard let date = calendar.date(from: components),
-                    calendar.isDate(date, inSameDayAs: day), date >= start, date <= end,
-                    handled[plan.id].map({ !calendar.isDate($0, inSameDayAs: date) }) ?? true
-                else { return nil }
-                return PlannedBreakOccurrence(plan: plan, date: date)
-            }.min { $0.date < $1.date }
-            if let occurrence { return occurrence }
-            guard let next = calendar.date(byAdding: .day, value: 1, to: day), next > day else { break }
+            if let weekday = ScheduleDay(rawValue: calendar.component(.weekday, from: day)) {
+                let dayComponents = calendar.dateComponents([.era, .year, .month, .day], from: day)
+                var earliest: PlannedBreakOccurrence?
+                for plan in plans where plan.isEnabled && plan.days.contains(weekday) {
+                    var components = dayComponents
+                    components.hour = plan.startMinute / 60
+                    components.minute = plan.startMinute % 60
+                    components.second = 0
+                    guard let date = calendar.date(from: components),
+                        calendar.isDate(date, inSameDayAs: day), date >= start, date <= end,
+                        handled[plan.id].map({ !calendar.isDate($0, inSameDayAs: date) }) ?? true
+                    else { continue }
+                    if earliest.map({ date < $0.date }) ?? true {
+                        earliest = PlannedBreakOccurrence(plan: plan, date: date)
+                    }
+                }
+                if let earliest { return earliest }
+            }
+            guard let next = calendar.dateInterval(of: .day, for: day)?.end, next > day else { break }
             day = next
         }
         return nil

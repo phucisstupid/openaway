@@ -78,7 +78,6 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var postureIntervalMinutes = 30
     public var wellnessPresentation = WellnessPresentationSettings()
     public var customWellnessReminders: [CustomWellnessReminder] = []
-    public var showCountdownInMenuBar = true
     public var recordScreenTime = false
     public var recordAppUsage = false
     public var browser = BrowserPreferences()
@@ -161,7 +160,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case resetAfterIdle, soundEnabled, blinkReminderEnabled, blinkIntervalMinutes
         case breakSounds, breakPresentation
         case customWellnessReminders, wellnessPresentation
-        case postureReminderEnabled, postureIntervalMinutes, showCountdownInMenuBar
+        case postureReminderEnabled, postureIntervalMinutes
         case recordScreenTime, recordAppUsage
         case browser
         case globalShortcuts
@@ -218,8 +217,6 @@ public struct AppSettings: Codable, Equatable, Sendable {
             (try? values.decodeIfPresent(LossyArray<CustomWellnessReminder>.self, forKey: .customWellnessReminders))?
             .elements
             ?? customWellnessReminders
-        showCountdownInMenuBar =
-            (try? values.decodeIfPresent(Bool.self, forKey: .showCountdownInMenuBar)) ?? showCountdownInMenuBar
         recordScreenTime = (try? values.decodeIfPresent(Bool.self, forKey: .recordScreenTime)) ?? recordScreenTime
         recordAppUsage = (try? values.decodeIfPresent(Bool.self, forKey: .recordAppUsage)) ?? recordAppUsage
         browser = (try? values.decodeIfPresent(BrowserPreferences.self, forKey: .browser)) ?? BrowserPreferences()

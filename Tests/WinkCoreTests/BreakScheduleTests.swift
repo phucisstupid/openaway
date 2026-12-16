@@ -269,4 +269,260 @@ final class BreakScheduleTests: XCTestCase {
         XCTAssertEqual(plan.days, [.monday, .friday])
         XCTAssertTrue(plan.isEnabled)
     }
+
+    func testNextTransitionDateReturnsNilWhenDisabledEmptyOrEqualHours() {
+        let now = date(7, hour: 10)
+
+        let disabled = WorkSchedule()
+        XCTAssertNil(disabled.nextTransitionDate(after: now, calendar: calendar))
+
+        var emptyDays = WorkSchedule()
+        emptyDays.isEnabled = true
+        emptyDays.days = []
+        XCTAssertNil(emptyDays.nextTransitionDate(after: now, calendar: calendar))
+
+        var equalShared = WorkSchedule()
+        equalShared.isEnabled = true
+        equalShared.days = [.monday, .tuesday]
+        equalShared.sharedHours = WorkHours(startMinute: 9 * 60, endMinute: 9 * 60)
+        XCTAssertNil(equalShared.nextTransitionDate(after: now, calendar: calendar))
+
+        var equalIndividual = WorkSchedule()
+        equalIndividual.isEnabled = true
+        equalIndividual.usesIndividualHours = true
+        equalIndividual.days = [.monday]
+        equalIndividual.dailyHours[.monday] = WorkHours(startMinute: 8 * 60, endMinute: 8 * 60)
+        equalIndividual.dailyHours[.tuesday] = WorkHours(startMinute: 9 * 60, endMinute: 17 * 60)
+        XCTAssertNil(equalIndividual.nextTransitionDate(after: now, calendar: calendar))
+    }
+
+    func testNextTransitionDateHandlesWeekdaysWeekendsAndExactBoundaries() {
+        var schedule = WorkSchedule()
+        schedule.isEnabled = true
+        schedule.days = [.monday, .tuesday, .wednesday, .thursday, .friday]
+        schedule.sharedHours = WorkHours(startMinute: 9 * 60, endMinute: 17 * 60)
+
+        // 2026-12-07 is Monday; 2026-12-11 is Friday; 2026-12-14 is next Monday.
+        let mondayStart = date(7, hour: 9)
+        let mondayEnd = date(7, hour: 17)
+        let fridayEnd = date(11, hour: 17)
+        let nextMondayStart = date(14, hour: 9)
+
+        XCTAssertEqual(
+            schedule.nextTransitionDate(after: date(7, hour: 8, minute: 59), calendar: calendar), mondayStart)
+        XCTAssertEqual(
+            schedule.nextTransitionDate(after: mondayStart.addingTimeInterval(-0.5), calendar: calendar), mondayStart)
+        XCTAssertEqual(schedule.nextTransitionDate(after: mondayStart, calendar: calendar), mondayEnd)
+        XCTAssertEqual(
+            schedule.nextTransitionDate(after: mondayStart.addingTimeInterval(0.5), calendar: calendar), mondayEnd)
+        XCTAssertEqual(schedule.nextTransitionDate(after: fridayEnd, calendar: calendar), nextMondayStart)
+        XCTAssertEqual(schedule.nextTransitionDate(after: date(12, hour: 12), calendar: calendar), nextMondayStart)
+    }
+
+    func testNextTransitionDateHandlesOvernightAndContiguousMidnightWraps() {
+        var overnight = WorkSchedule()
+        overnight.isEnabled = true
+        overnight.days = [.monday]
+        overnight.sharedHours = WorkHours(startMinute: 22 * 60, endMinute: 2 * 60)
+
+        XCTAssertEqual(
+            overnight.nextTransitionDate(after: date(7, hour: 21, minute: 59), calendar: calendar),
+            date(7, hour: 22))
+        XCTAssertEqual(
+            overnight.nextTransitionDate(after: date(7, hour: 22), calendar: calendar),
+            date(8, hour: 2))
+        XCTAssertEqual(
+            overnight.nextTransitionDate(after: date(8, hour: 1, minute: 59), calendar: calendar),
+            date(8, hour: 2))
+        XCTAssertEqual(
+            overnight.nextTransitionDate(after: date(8, hour: 2), calendar: calendar),
+            date(14, hour: 22))
+
+        // Overnight window ending right at midnight transitions at 00:00 next day.
+        var endsAtMidnight = WorkSchedule()
+        endsAtMidnight.isEnabled = true
+        endsAtMidnight.days = [.monday]
+        endsAtMidnight.sharedHours = WorkHours(startMinute: 22 * 60, endMinute: 0)
+        XCTAssertEqual(
+            endsAtMidnight.nextTransitionDate(after: date(7, hour: 22), calendar: calendar),
+            date(8, hour: 0))
+
+        // Contiguous midnight wrap across Monday 22:00-00:00 and Tuesday 00:00-09:00 stays allowed at midnight.
+        var contiguousAtMidnight = WorkSchedule()
+        contiguousAtMidnight.isEnabled = true
+        contiguousAtMidnight.usesIndividualHours = true
+        contiguousAtMidnight.days = [.monday, .tuesday]
+        contiguousAtMidnight.dailyHours[.monday] = WorkHours(startMinute: 22 * 60, endMinute: 0)
+        contiguousAtMidnight.dailyHours[.tuesday] = WorkHours(startMinute: 0, endMinute: 9 * 60)
+        XCTAssertEqual(
+            contiguousAtMidnight.nextTransitionDate(after: date(7, hour: 23), calendar: calendar),
+            date(8, hour: 9))
+
+        // Contiguous wrap across Monday 22:00-02:00 and Tuesday 02:00-09:00 skips both 00:00 and 02:00.
+        var contiguousPostMidnight = WorkSchedule()
+        contiguousPostMidnight.isEnabled = true
+        contiguousPostMidnight.usesIndividualHours = true
+        contiguousPostMidnight.days = [.monday, .tuesday]
+        contiguousPostMidnight.dailyHours[.monday] = WorkHours(startMinute: 22 * 60, endMinute: 2 * 60)
+        contiguousPostMidnight.dailyHours[.tuesday] = WorkHours(startMinute: 2 * 60, endMinute: 9 * 60)
+        XCTAssertEqual(
+            contiguousPostMidnight.nextTransitionDate(after: date(7, hour: 23), calendar: calendar),
+            date(8, hour: 9))
+    }
+
+    func testNextTransitionDatePreservesMidnightAfterDSTSpringForwardInHavana() {
+        var havana = calendar
+        havana.timeZone = TimeZone(identifier: "America/Havana")!
+        let saturdayNoon = havana.date(from: DateComponents(year: 2026, month: 3, day: 7, hour: 12))!
+
+        // 2026-03-08 springs forward 00:00 -> 01:00; Monday 2026-03-09 starts at 00:00-04:00 (not 01:00).
+        var mondayEarly = WorkSchedule()
+        mondayEarly.isEnabled = true
+        mondayEarly.days = [.monday]
+        mondayEarly.sharedHours = WorkHours(startMinute: 30, endMinute: 120)
+        let expectedMonday0030 = havana.date(from: DateComponents(year: 2026, month: 3, day: 9, hour: 0, minute: 30))!
+        XCTAssertEqual(mondayEarly.nextTransitionDate(after: saturdayNoon, calendar: havana), expectedMonday0030)
+
+        var mondayBrief = WorkSchedule()
+        mondayBrief.isEnabled = true
+        mondayBrief.days = [.monday]
+        mondayBrief.sharedHours = WorkHours(startMinute: 15, endMinute: 45)
+        let expectedMonday0015 = havana.date(from: DateComponents(year: 2026, month: 3, day: 9, hour: 0, minute: 15))!
+        XCTAssertEqual(mondayBrief.nextTransitionDate(after: saturdayNoon, calendar: havana), expectedMonday0015)
+
+        // Schedule starting inside the midnight spring-forward gap becomes allowed at 01:00-04:00.
+        var sundayGapStraddle = WorkSchedule()
+        sundayGapStraddle.isEnabled = true
+        sundayGapStraddle.days = [.sunday]
+        sundayGapStraddle.sharedHours = WorkHours(startMinute: 30, endMinute: 120)
+        let saturdayLate = havana.date(from: DateComponents(year: 2026, month: 3, day: 7, hour: 23, minute: 30))!
+        let sundayStart = havana.startOfDay(
+            for: havana.date(from: DateComponents(year: 2026, month: 3, day: 8, hour: 12))!)
+        XCTAssertEqual(sundayGapStraddle.nextTransitionDate(after: saturdayLate, calendar: havana), sundayStart)
+    }
+
+    func testNextTransitionDateHandlesNonOneHourDSTFallBackZones() throws {
+        // Australia/Lord_Howe falls back 30 minutes: 2026-04-05 02:00+11:00 -> 01:30+10:30 (2026-04-04T15:00:00Z).
+        var lordHowe = calendar
+        lordHowe.timeZone = try XCTUnwrap(TimeZone(identifier: "Australia/Lord_Howe"))
+        var lordHoweSchedule = WorkSchedule()
+        lordHoweSchedule.isEnabled = true
+        lordHoweSchedule.days = Set(ScheduleDay.allCases)
+        lordHoweSchedule.sharedHours = WorkHours(startMinute: 1 * 60 + 45, endMinute: 2 * 60 + 15)
+
+        let lordHoweFallBack = Date(timeIntervalSince1970: 1_775_314_800)  // 2026-04-05 01:30:00+10:30
+        let lordHoweFirstPass0150 = lordHoweFallBack.addingTimeInterval(-10 * 60)  // 01:50:00+11:00
+        let lordHoweSecondPass0145 = lordHoweFallBack.addingTimeInterval(15 * 60)  // 01:45:00+10:30
+        let lordHoweSecondPass0215 = lordHoweFallBack.addingTimeInterval(45 * 60)  // 02:15:00+10:30
+
+        XCTAssertEqual(
+            lordHoweSchedule.nextTransitionDate(after: lordHoweFirstPass0150, calendar: lordHowe), lordHoweFallBack)
+        XCTAssertEqual(
+            lordHoweSchedule.nextTransitionDate(after: lordHoweFallBack, calendar: lordHowe), lordHoweSecondPass0145)
+        XCTAssertEqual(
+            lordHoweSchedule.nextTransitionDate(after: lordHoweSecondPass0145, calendar: lordHowe),
+            lordHoweSecondPass0215)
+
+        // Pacific/Chatham falls back at :45 offset: 2026-04-05 03:45+13:45 -> 02:45+12:45 (2026-04-04T14:00:00Z).
+        var chatham = calendar
+        chatham.timeZone = try XCTUnwrap(TimeZone(identifier: "Pacific/Chatham"))
+        var chathamSchedule = WorkSchedule()
+        chathamSchedule.isEnabled = true
+        chathamSchedule.days = Set(ScheduleDay.allCases)
+        chathamSchedule.sharedHours = WorkHours(startMinute: 2 * 60 + 50, endMinute: 3 * 60 + 30)
+
+        let chathamFallBack = Date(timeIntervalSince1970: 1_775_311_200)  // 2026-04-05 02:45:00+12:45
+        let chathamSecondPass0250 = chathamFallBack.addingTimeInterval(5 * 60)  // 02:50:00+12:45
+        XCTAssertEqual(
+            chathamSchedule.nextTransitionDate(after: chathamFallBack, calendar: chatham), chathamSecondPass0250)
+
+        // Antarctica/Troll falls back 2 hours: 2026-10-25 03:00+02:00 -> 01:00+00:00 (2026-10-25T01:00:00Z).
+        var troll = calendar
+        troll.timeZone = try XCTUnwrap(TimeZone(identifier: "Antarctica/Troll"))
+        var trollSchedule = WorkSchedule()
+        trollSchedule.isEnabled = true
+        trollSchedule.days = Set(ScheduleDay.allCases)
+        trollSchedule.sharedHours = WorkHours(startMinute: 1 * 60 + 30, endMinute: 2 * 60 + 15)
+
+        let trollFallBack = Date(timeIntervalSince1970: 1_792_890_000)  // 2026-10-25 01:00:00+00:00
+        let trollSecondPass0130 = trollFallBack.addingTimeInterval(30 * 60)  // 01:30:00+00:00
+        let trollSecondPass0215 = trollFallBack.addingTimeInterval(75 * 60)  // 02:15:00+00:00
+        XCTAssertEqual(
+            trollSchedule.nextTransitionDate(after: trollFallBack, calendar: troll), trollSecondPass0130)
+        XCTAssertEqual(
+            trollSchedule.nextTransitionDate(after: trollSecondPass0130, calendar: troll), trollSecondPass0215)
+    }
+
+    func testNextTransitionDateJumpsTwoWeeksWhenSingleWeekdayFallsInSpringForwardGap() throws {
+        var ny = calendar
+        ny.timeZone = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+
+        // Sunday-only 02:30-02:50 is completely skipped on 2026-03-08 (02:00 -> 03:00).
+        var schedule = WorkSchedule()
+        schedule.isEnabled = true
+        schedule.days = [.sunday]
+        schedule.sharedHours = WorkHours(startMinute: 2 * 60 + 30, endMinute: 2 * 60 + 50)
+
+        let expectedMarch15 = try XCTUnwrap(
+            ny.date(from: DateComponents(year: 2026, month: 3, day: 15, hour: 2, minute: 30)))
+
+        let march1AfterWindow = try XCTUnwrap(
+            ny.date(from: DateComponents(year: 2026, month: 3, day: 1, hour: 3, minute: 0)))
+        XCTAssertEqual(schedule.nextTransitionDate(after: march1AfterWindow, calendar: ny), expectedMarch15)
+
+        let march6Afternoon = try XCTUnwrap(
+            ny.date(from: DateComponents(year: 2026, month: 3, day: 6, hour: 14, minute: 0)))
+        XCTAssertEqual(schedule.nextTransitionDate(after: march6Afternoon, calendar: ny), expectedMarch15)
+    }
+
+    func testNextTransitionDateSupportsNonGregorianCalendars() throws {
+        let timeZone = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+        var schedule = WorkSchedule()
+        schedule.isEnabled = true
+        schedule.days = [.monday, .wednesday, .friday]
+        schedule.sharedHours = WorkHours(startMinute: 9 * 60, endMinute: 17 * 60)
+
+        let probe = Date(timeIntervalSince1970: 1_772_928_000)  // 2026-03-08T00:00:00Z
+        for identifier in [Calendar.Identifier.hebrew, .japanese, .islamicCivil, .chinese] {
+            var nonGregorian = Calendar(identifier: identifier)
+            nonGregorian.timeZone = timeZone
+            let transition = try XCTUnwrap(schedule.nextTransitionDate(after: probe, calendar: nonGregorian))
+            XCTAssertGreaterThan(transition, probe)
+            XCTAssertNotEqual(
+                schedule.allowsBreaks(at: transition, calendar: nonGregorian),
+                schedule.allowsBreaks(at: probe, calendar: nonGregorian))
+            XCTAssertEqual(
+                schedule.allowsBreaks(at: transition.addingTimeInterval(-1), calendar: nonGregorian),
+                schedule.allowsBreaks(at: probe, calendar: nonGregorian))
+        }
+    }
+
+    func testBreakPlannerNextDoesNotDriftPastMidnightDSTSpringForwardInHavana() throws {
+        var havana = calendar
+        havana.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Havana"))
+        let from = try XCTUnwrap(havana.date(from: DateComponents(year: 2026, month: 3, day: 7, hour: 12)))
+        let through = try XCTUnwrap(
+            havana.date(from: DateComponents(year: 2026, month: 3, day: 9, hour: 0, minute: 30)))
+        let expected = try XCTUnwrap(
+            havana.date(from: DateComponents(year: 2026, month: 3, day: 9, hour: 0, minute: 15)))
+
+        var mondayEarly = PlannedBreak()
+        mondayEarly.title = "Early stretch"
+        mondayEarly.days = [.monday]
+        mondayEarly.startMinute = 15
+
+        let occurrence = BreakPlanner.next(in: [mondayEarly], from: from, through: through, calendar: havana)
+        XCTAssertEqual(occurrence?.date, expected)
+        XCTAssertEqual(occurrence?.plan.id, mondayEarly.id)
+
+        // Tie-breaking preserves the first matching plan, and all-disabled plans return nil.
+        var duplicate = mondayEarly
+        duplicate.id = UUID()
+        duplicate.title = "Second at same time"
+        let tied = BreakPlanner.next(in: [mondayEarly, duplicate], from: from, through: through, calendar: havana)
+        XCTAssertEqual(tied?.plan.id, mondayEarly.id)
+
+        mondayEarly.isEnabled = false
+        XCTAssertNil(BreakPlanner.next(in: [mondayEarly], from: from, through: through, calendar: havana))
+    }
 }

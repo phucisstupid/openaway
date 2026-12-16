@@ -1,7 +1,9 @@
 import SwiftUI
 
 struct DashboardView: View {
-    @ObservedObject var model: AppModel
+    let model: AppModel
+    @StateObject private var pageObserver: ModelSliceObserver<String>
+
     static let pages: [(id: String, title: String, symbol: String)] = [
         ("general", "General", "gearshape"),
         ("breaks", "Breaks", "cup.and.saucer"),
@@ -12,9 +14,15 @@ struct DashboardView: View {
         ("about", "About", "info.circle"),
     ]
 
+    init(model: AppModel) {
+        self.model = model
+        _pageObserver = StateObject(wrappedValue: ModelSliceObserver(model) { $0.selectedPage })
+    }
+
     var body: some View {
+        let selectedPage = pageObserver.state
         Group {
-            switch model.selectedPage {
+            switch selectedPage {
             case "wellness": WellnessView(model: model)
             case "breaks": ScheduleView(model: model)
             case "pauses": AutomaticPauseView(model: model)
@@ -24,7 +32,7 @@ struct DashboardView: View {
             default: GeneralView(model: model)
             }
         }
-        .id(model.selectedPage)
+        .id(selectedPage)
         .formStyle(.grouped)
         .toggleStyle(.switch)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -32,10 +40,17 @@ struct DashboardView: View {
 }
 
 struct DashboardSidebarView: View {
-    @ObservedObject var model: AppModel
+    let model: AppModel
+    @StateObject private var pageObserver: ModelSliceObserver<String>
     @FocusState private var sidebarFocused: Bool
 
+    init(model: AppModel) {
+        self.model = model
+        _pageObserver = StateObject(wrappedValue: ModelSliceObserver(model) { $0.selectedPage })
+    }
+
     var body: some View {
+        let _ = pageObserver.state
         VStack(alignment: .leading) {
             HStack {
                 Image(nsImage: AppIconImage.current)
@@ -46,7 +61,12 @@ struct DashboardSidebarView: View {
             }
             .padding([.horizontal, .top])
 
-            List(selection: $model.selectedPage) {
+            List(
+                selection: Binding(
+                    get: { model.selectedPage },
+                    set: { model.selectedPage = $0 }
+                )
+            ) {
                 ForEach(DashboardView.pages, id: \.id) { page in
                     Label(page.title, systemImage: page.symbol)
                         .lineLimit(1)

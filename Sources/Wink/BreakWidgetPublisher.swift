@@ -6,10 +6,12 @@ import WinkCore
 final class BreakWidgetPublisher {
     private let destination: URL?
     private let reloadTimelines: @MainActor () -> Void
+    private let encoder = JSONEncoder()
     private var lastSnapshot: BreakWidgetSnapshot?
     private var pendingSnapshot: BreakWidgetSnapshot?
     private var retryAfter = Date.distantPast
     private var retryTask: Task<Void, Never>?
+    private var directoryCreated = false
 
     convenience init() {
         self.init(destination: Self.defaultDestination())
@@ -36,6 +38,7 @@ final class BreakWidgetPublisher {
     }
 
     func publish(engine: BreakEngine, stopped: Bool, scheduledDate: Date?) {
+        guard destination != nil else { return }
         let status: BreakWidgetSnapshot.Status
         switch engine.phase {
         case .focusing: status = .focusing
@@ -47,20 +50,23 @@ final class BreakWidgetPublisher {
     }
 
     func stop() {
+        clearPendingRetry()
+        write(BreakWidgetSnapshot(status: .unavailable), bypassBackoff: true)
+    }
+
+    private func clearPendingRetry() {
         retryTask?.cancel()
         retryTask = nil
         retryAfter = .distantPast
         pendingSnapshot = nil
-        write(BreakWidgetSnapshot(status: .unavailable), bypassBackoff: true)
     }
 
     private func write(_ snapshot: BreakWidgetSnapshot, bypassBackoff: Bool = false) {
         guard let destination else { return }
-        guard snapshot != lastSnapshot else {
-            pendingSnapshot = nil
-            retryAfter = .distantPast
-            retryTask?.cancel()
-            retryTask = nil
+        if snapshot == lastSnapshot {
+            if pendingSnapshot != nil || retryTask != nil || retryAfter != .distantPast {
+                clearPendingRetry()
+            }
             return
         }
         let now = Date()
@@ -72,17 +78,27 @@ final class BreakWidgetPublisher {
             return
         }
         do {
-            try FileManager.default.createDirectory(
-                at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try JSONEncoder().encode(snapshot).write(to: destination, options: .atomic)
+            let payload = try encoder.encode(snapshot)
+            if directoryCreated {
+                do {
+                    try payload.write(to: destination, options: .atomic)
+                } catch {
+                    try FileManager.default.createDirectory(
+                        at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try payload.write(to: destination, options: .atomic)
+                }
+            } else {
+                try FileManager.default.createDirectory(
+                    at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try payload.write(to: destination, options: .atomic)
+                directoryCreated = true
+            }
             lastSnapshot = snapshot
-            pendingSnapshot = nil
-            retryAfter = .distantPast
-            retryTask?.cancel()
-            retryTask = nil
+            clearPendingRetry()
             reloadTimelines()
         } catch {
             // Retry shortly on transient write errors; critical phase transitions retry immediately.
+            directoryCreated = false
             pendingSnapshot = snapshot
             retryAfter = now.addingTimeInterval(2)
             if !bypassBackoff { scheduleRetryIfNeeded() }
@@ -103,6 +119,9 @@ final class BreakWidgetPublisher {
             let initial = try? JSONDecoder().decode(BreakWidgetSnapshot.self, from: initialData),
             initial.status == .focusing, initial.deadline != nil
         else { return false }
+        // Publishing an identical snapshot is a fast no-op.
+        publisher.publish(engine: engine, stopped: false, scheduledDate: nil)
+        guard reloads == 1 else { return false }
         _ = engine.pause(now: now.addingTimeInterval(1))
         publisher.publish(engine: engine, stopped: false, scheduledDate: now.addingTimeInterval(300))
         guard reloads == 2,

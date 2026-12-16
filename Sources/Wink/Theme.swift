@@ -1,9 +1,68 @@
 import AppKit
+import Combine
+import ImageIO
 import SwiftUI
+import WinkCore
 
 // SDK 27 also exports a State macro. A type alias explicitly selects the
 // backwards-compatible property wrapper on Command Line Tools without plugins.
 typealias ViewState<Value> = SwiftUI.State<Value>
+
+@MainActor
+private final class PendingUpdateGate {
+    var isScheduled = false
+}
+
+/// Subscribes to `model.objectWillChange` and coalesces updates onto the next
+/// `.common` run-loop turn on the main actor.
+@MainActor
+func observeAppModel(_ model: AppModel, onUpdate: @escaping @MainActor () -> Void) -> AnyCancellable {
+    let gate = PendingUpdateGate()
+    return model.objectWillChange.sink { _ in
+        let schedule: @MainActor () -> Void = {
+            guard !gate.isScheduled else { return }
+            gate.isScheduled = true
+            RunLoop.main.perform(inModes: [.common]) {
+                MainActor.assumeIsolated {
+                    gate.isScheduled = false
+                    onUpdate()
+                }
+            }
+        }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated(schedule)
+        } else {
+            Task { @MainActor in schedule() }
+        }
+    }
+}
+
+/// Publishes updates to a view only when an `Equatable` slice derived from `AppModel` changes.
+@MainActor
+final class ModelSliceObserver<State: Equatable>: ObservableObject {
+    private(set) var state: State
+    private var subscription: AnyCancellable?
+
+    init(_ model: AppModel, select: @escaping @MainActor (AppModel) -> State) {
+        self.state = select(model)
+        self.subscription = observeAppModel(model) { [weak self, weak model] in
+            guard let self, let model else { return }
+            let next = select(model)
+            guard next != self.state else { return }
+            self.objectWillChange.send()
+            self.state = next
+        }
+    }
+}
+
+extension AppModel {
+    func settingsBinding<Value>(_ keyPath: WritableKeyPath<AppSettings, Value> & Sendable) -> Binding<Value> {
+        Binding(
+            get: { self.settings[keyPath: keyPath] },
+            set: { self.settings[keyPath: keyPath] = $0 }
+        )
+    }
+}
 
 extension ViewSpacing {
     static func standardDistance(along axis: Axis) -> CGFloat {
@@ -181,22 +240,44 @@ struct NumberPreference: View {
     var step: Int = 1
     var unlimitedAtZero = false
     @FocusState private var isFocused: Bool
+    @ViewState private var syncGeneration = 0
+    @ViewState private var needsResync = false
 
     var body: some View {
         let controlLabel = unit.isEmpty ? title : "\(title), \(unit)"
         let formatter = unlimitedAtZero ? Self.limitFormatter : Self.formatter
+        let fieldBinding = Binding<Int>(
+            get: { value },
+            set: { incoming in
+                let clamped = min(range.upperBound, max(range.lowerBound, incoming))
+                value = clamped
+                // Defer field re-sync while focused so typing valid prefixes (e.g. "3" before "30")
+                // never recreates the TextField or drops keyboard focus mid-edit.
+                if incoming != clamped || value != incoming {
+                    if isFocused {
+                        needsResync = true
+                    } else {
+                        needsResync = false
+                        syncGeneration &+= 1
+                    }
+                } else {
+                    needsResync = false
+                }
+            }
+        )
         LabeledContent {
             HStack {
-                TextField(controlLabel, value: $value, formatter: formatter)
+                TextField(controlLabel, value: fieldBinding, formatter: formatter)
+                    .id(syncGeneration)
                     .textFieldStyle(.roundedBorder)
                     .labelsHidden()
                     .multilineTextAlignment(.trailing)
                     .monospacedDigit()
                     .frame(minWidth: unlimitedAtZero ? 74 : 48, maxWidth: unlimitedAtZero ? nil : 48)
                     .focused($isFocused)
-                    .onSubmit(clamp)
+                    .onSubmit(commit)
                     .onChange(of: isFocused) { focused in
-                        if !focused { clamp() }
+                        if !focused { commit() }
                     }
                     .onChange(of: value) { _ in clamp() }
                 if !unit.isEmpty {
@@ -222,9 +303,30 @@ struct NumberPreference: View {
         .accessibilityElement(children: .contain)
     }
 
+    private func commit() {
+        let clamped = min(range.upperBound, max(range.lowerBound, value))
+        var shouldResync = needsResync
+        needsResync = false
+        if clamped != value {
+            value = clamped
+            shouldResync = true
+        }
+        if shouldResync {
+            syncGeneration &+= 1
+        }
+    }
+
     private func clamp() {
         let clamped = min(range.upperBound, max(range.lowerBound, value))
-        if clamped != value { value = clamped }
+        if clamped != value {
+            value = clamped
+            if isFocused {
+                needsResync = true
+            } else {
+                needsResync = false
+                syncGeneration &+= 1
+            }
+        }
     }
 
     private static let formatter = makeFormatter()
@@ -262,19 +364,127 @@ struct VolumePreference: View {
     }
 }
 
-struct BreakBackgroundView: View {
-    @ObservedObject var model: AppModel
-    var isSample = false
+@MainActor
+private final class BreakBackgroundState: ObservableObject {
+    private static let sampleThumbnailMaxPixels = 600
+
+    private let isSample: Bool
+    private(set) var theme: String
+    private(set) var blurRadius: Double
+    private(set) var imageRevision: UInt64 = 0
+    private(set) var displayImage: NSImage?
+    private var lastModelImageRevision: UInt64?
+    private var lastPath: String?
+    private var subscription: AnyCancellable?
+
+    init(model: AppModel, isSample: Bool) {
+        self.isSample = isSample
+        self.theme = model.settings.breakTheme
+        self.blurRadius = model.settings.breakImageBlurRadius
+        self.syncImage(from: model)
+        self.subscription = observeAppModel(model) { [weak self, weak model] in
+            guard let self, let model else { return }
+            self.refresh(from: model)
+        }
+    }
+
+    private func refresh(from model: AppModel) {
+        let nextTheme = model.settings.breakTheme
+        let nextBlur = model.settings.breakImageBlurRadius
+        let usesImage = nextTheme == "blurImage" && model.breakImage != nil
+        let nextModelRevision: UInt64? = usesImage ? model.breakImageRevision : nil
+        let nextPath = usesImage ? model.settings.breakImagePath : nil
+        let sourceChanged = (lastModelImageRevision != nextModelRevision) || (lastPath != nextPath)
+        guard nextTheme != theme || nextBlur != blurRadius || sourceChanged else { return }
+        objectWillChange.send()
+        theme = nextTheme
+        blurRadius = nextBlur
+        if sourceChanged {
+            syncImage(from: model)
+        }
+    }
+
+    private func syncImage(from model: AppModel) {
+        let usesImage = model.settings.breakTheme == "blurImage" && model.breakImage != nil
+        let source = usesImage ? model.breakImage : nil
+        let path = usesImage ? model.settings.breakImagePath : nil
+        lastModelImageRevision = usesImage ? model.breakImageRevision : nil
+        lastPath = path
+        imageRevision &+= 1
+        guard let source else {
+            displayImage = nil
+            return
+        }
+        displayImage =
+            isSample ? Self.thumbnail(for: source, path: path, maxPixels: Self.sampleThumbnailMaxPixels) : source
+    }
+
+    private static func thumbnail(for image: NSImage, path: String?, maxPixels: Int) -> NSImage {
+        if let path, let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil) {
+            let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+            let pixelWidth = (properties?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+            let pixelHeight = (properties?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+            if pixelWidth > 0, pixelHeight > 0, max(pixelWidth, pixelHeight) <= maxPixels {
+                return image
+            }
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixels,
+            ]
+            if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+            }
+        }
+        guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return image }
+        let width = cgImage.width
+        let height = cgImage.height
+        guard max(width, height) > maxPixels else { return image }
+        let scale = CGFloat(maxPixels) / CGFloat(max(width, height))
+        let targetWidth = max(1, Int((CGFloat(width) * scale).rounded()))
+        let targetHeight = max(1, Int((CGFloat(height) * scale).rounded()))
+        guard
+            let context = CGContext(
+                data: nil, width: targetWidth, height: targetHeight, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return image }
+        context.interpolationQuality = .high
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+        return context.makeImage().map {
+            NSImage(cgImage: $0, size: NSSize(width: targetWidth, height: targetHeight))
+        } ?? image
+    }
+}
+
+private struct BreakBackgroundContent: View, Equatable {
+    let theme: String
+    let image: NSImage?
+    let imageRevision: UInt64
+    let blurRadius: CGFloat
+    let isSample: Bool
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.theme == rhs.theme && lhs.imageRevision == rhs.imageRevision && lhs.blurRadius == rhs.blurRadius
+            && lhs.isSample == rhs.isSample
+    }
 
     var body: some View {
-        let radius = CGFloat(model.settings.breakImageBlurRadius)
         Group {
-            if model.settings.breakTheme == "blurImage", let image = model.breakImage {
+            if theme == "blurImage", let image {
                 GeometryReader { geometry in
-                    Image(nsImage: image).resizable().scaledToFill()
-                        .frame(width: geometry.size.width + radius * 3, height: geometry.size.height + radius * 3)
-                        .blur(radius: radius, opaque: true)
-                        .position(x: geometry.size.width / 2, y: geometry.size.height / 2)
+                    let size = geometry.size
+                    let imageView = Image(nsImage: image).resizable().scaledToFill()
+                    if blurRadius > 0 {
+                        imageView
+                            .frame(width: size.width + blurRadius * 3, height: size.height + blurRadius * 3)
+                            .blur(radius: blurRadius, opaque: true)
+                            .position(x: size.width / 2, y: size.height / 2)
+                    } else {
+                        imageView
+                            .frame(width: size.width, height: size.height)
+                            .position(x: size.width / 2, y: size.height / 2)
+                    }
                 }.clipped()
             } else if isSample {
                 // A neutral stand-in for the desktop without reading the user's screen.
@@ -288,6 +498,33 @@ struct BreakBackgroundView: View {
         .overlay(.black.opacity(0.58))
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+    }
+}
+
+struct BreakBackgroundView: View, Equatable {
+    let model: AppModel
+    let isSample: Bool
+    @StateObject private var state: BreakBackgroundState
+
+    init(model: AppModel, isSample: Bool = false) {
+        self.model = model
+        self.isSample = isSample
+        _state = StateObject(wrappedValue: BreakBackgroundState(model: model, isSample: isSample))
+    }
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model && lhs.isSample == rhs.isSample
+    }
+
+    var body: some View {
+        BreakBackgroundContent(
+            theme: state.theme,
+            image: state.displayImage,
+            imageRevision: state.imageRevision,
+            blurRadius: CGFloat(state.blurRadius),
+            isSample: isSample
+        )
+        .equatable()
     }
 }
 

@@ -53,18 +53,34 @@ struct RecordingAwareness: Equatable {
 
 @MainActor
 final class DisplayConfigurationObserver {
-    private let registrationID: Int
+    private let handler: @MainActor @Sendable () -> Void
+    nonisolated(unsafe) private var registrationID: Int?
 
-    init(handler: @escaping @MainActor @Sendable () -> Void) {
-        registrationID = DisplayReconfigurationRegistry.shared.register(handler)
+    init(active: Bool = true, handler: @escaping @MainActor @Sendable () -> Void) {
+        self.handler = handler
+        if active {
+            registrationID = DisplayReconfigurationRegistry.shared.register(handler)
+        }
+    }
+
+    func setActive(_ active: Bool) {
+        if active {
+            guard registrationID == nil else { return }
+            registrationID = DisplayReconfigurationRegistry.shared.register(handler)
+        } else if let currentID = registrationID {
+            registrationID = nil
+            DisplayReconfigurationRegistry.shared.unregister(currentID)
+        }
     }
 
     func invalidate() {
-        DisplayReconfigurationRegistry.shared.unregister(registrationID)
+        setActive(false)
     }
 
     deinit {
-        DisplayReconfigurationRegistry.shared.unregister(registrationID)
+        if let registrationID {
+            DisplayReconfigurationRegistry.shared.unregister(registrationID)
+        }
     }
 }
 
@@ -75,15 +91,19 @@ private final class DisplayReconfigurationRegistry: @unchecked Sendable {
     private var nextID = 1
     private var handlers: [Int: @MainActor @Sendable () -> Void] = [:]
 
-    func register(_ handler: @escaping @MainActor @Sendable () -> Void) -> Int {
+    func register(_ handler: @escaping @MainActor @Sendable () -> Void) -> Int? {
         let id: Int = lock.withLock {
             let current = nextID
             nextID += 1
             handlers[current] = handler
             return current
         }
-        CGDisplayRegisterReconfigurationCallback(
+        let status = CGDisplayRegisterReconfigurationCallback(
             displayReconfigurationCallback, UnsafeMutableRawPointer(bitPattern: id))
+        guard status == .success else {
+            lock.withLock { _ = handlers.removeValue(forKey: id) }
+            return nil
+        }
         return id
     }
 

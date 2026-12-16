@@ -2,9 +2,10 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-// Original vector icon for Wink ("Calm Eye & Horizon"), rendered locally at each macOS icon size.
+// Original vector icon for Wink ("Calm Eye & Horizon"), rendered locally at each unique macOS icon pixel size.
 let output = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "Resources/AppIcon.iconset"
-try FileManager.default.createDirectory(atPath: output, withIntermediateDirectories: true)
+let outputDirectory = URL(fileURLWithPath: output)
+try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
 
 let srgbSpace = CGColorSpace(name: CGColorSpace.sRGB)!
 
@@ -138,50 +139,59 @@ func drawIcon(in context: CGContext) {
     context.restoreGState()
 }
 
+func renderPNG(pixels: Int) -> Data {
+    let bitmap = NSBitmapImageRep(
+        bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels,
+        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+        isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+    NSGraphicsContext.saveGraphicsState()
+    let graphicsContext = NSGraphicsContext(bitmapImageRep: bitmap)!
+    NSGraphicsContext.current = graphicsContext
+    let cgContext = graphicsContext.cgContext
+    cgContext.scaleBy(x: CGFloat(pixels) / 1024, y: CGFloat(pixels) / 1024)
+    drawIcon(in: cgContext)
+    NSGraphicsContext.restoreGraphicsState()
+    return bitmap.representation(using: .png, properties: [:])!
+}
+
+// Render each unique pixel size once; iconset entries like 16@2x and 32@1x share the same 32px bitmap.
+var renderedPNGs: [Int: Data] = [:]
+for pixels in [16, 32, 64, 128, 256, 512, 1024] {
+    renderedPNGs[pixels] = renderPNG(pixels: pixels)
+}
+
 for points in [16, 32, 128, 256, 512] {
     for scale in [1, 2] {
-        let pixels = points * scale
-        let bitmap = NSBitmapImageRep(
-            bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels,
-            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
-            isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
-        NSGraphicsContext.saveGraphicsState()
-        let graphicsContext = NSGraphicsContext(bitmapImageRep: bitmap)!
-        NSGraphicsContext.current = graphicsContext
-        let cgContext = graphicsContext.cgContext
-        cgContext.scaleBy(x: CGFloat(pixels) / 1024, y: CGFloat(pixels) / 1024)
-        drawIcon(in: cgContext)
-        NSGraphicsContext.restoreGraphicsState()
         let suffix = scale == 2 ? "@2x" : ""
-        let url = URL(fileURLWithPath: output).appendingPathComponent("icon_\(points)x\(points)\(suffix).png")
-        try bitmap.representation(using: .png, properties: [:])!.write(to: url)
+        let url = outputDirectory.appendingPathComponent("icon_\(points)x\(points)\(suffix).png")
+        try renderedPNGs[points * scale]!.write(to: url)
     }
 }
 
 // An ICNS file is a sized container of PNG representations. Writing it directly
 // keeps icon regeneration independent of iconutil versions and tool selection.
-let representations = [
-    ("icp4", "icon_16x16.png"), ("icp5", "icon_32x32.png"),
-    ("icp6", "icon_32x32@2x.png"), ("ic07", "icon_128x128.png"),
-    ("ic08", "icon_256x256.png"), ("ic09", "icon_512x512.png"),
-    ("ic10", "icon_512x512@2x.png"), ("ic11", "icon_16x16@2x.png"),
-    ("ic12", "icon_32x32@2x.png"), ("ic13", "icon_128x128@2x.png"),
-    ("ic14", "icon_256x256@2x.png"),
+let representations: [(type: String, pixels: Int)] = [
+    ("icp4", 16), ("icp5", 32), ("icp6", 64), ("ic07", 128),
+    ("ic08", 256), ("ic09", 512), ("ic10", 1024), ("ic11", 32),
+    ("ic12", 64), ("ic13", 256), ("ic14", 512),
 ]
+
 func lengthData(_ count: Int) -> Data {
     var value = UInt32(count).bigEndian
     return withUnsafeBytes(of: &value) { Data($0) }
 }
+
 var entries = Data()
-for (type, filename) in representations {
-    let png = try Data(contentsOf: URL(fileURLWithPath: output).appendingPathComponent(filename))
+for (type, pixels) in representations {
+    let png = renderedPNGs[pixels]!
     entries.append(contentsOf: type.utf8)
     entries.append(lengthData(png.count + 8))
     entries.append(png)
 }
+
 var icon = Data("icns".utf8)
 icon.append(lengthData(entries.count + 8))
 icon.append(entries)
-let iconURL = URL(fileURLWithPath: output).deletingPathExtension().appendingPathExtension("icns")
+let iconURL = outputDirectory.deletingPathExtension().appendingPathExtension("icns")
 try icon.write(to: iconURL)
 print("Created \(iconURL.path)")

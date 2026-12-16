@@ -11,12 +11,17 @@ struct WorkScheduleControls: View {
             ScheduleDaysPicker(days: $schedule.days)
             Toggle("Different hours for each day", isOn: $schedule.usesIndividualHours)
             if schedule.usesIndividualHours {
+                let scheduleBinding = $schedule
                 ForEach(schedule.days.sorted { $0.rawValue < $1.rawValue }) { day in
                     LabeledContent(day.name) {
                         hoursRow(
                             Binding(
-                                get: { schedule.dailyHours[day] ?? schedule.sharedHours },
-                                set: { schedule.dailyHours[day] = $0 }))
+                                get: {
+                                    // Read live through the binding so rapid Start/End edits never see a stale snapshot.
+                                    let current = scheduleBinding.wrappedValue
+                                    return current.dailyHours[day] ?? current.sharedHours
+                                },
+                                set: { scheduleBinding.wrappedValue.dailyHours[day] = $0 }))
                     }
                 }
             } else {

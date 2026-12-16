@@ -1,59 +1,216 @@
 import Charts
+import Combine
 import SwiftUI
 import WinkCore
 
-struct InsightsView: View {
-    @ObservedObject var model: AppModel
-    @Environment(\.colorSchemeContrast) private var contrast
-    @ViewState private var showingClear = false
-    @ViewState private var selectedDate: Date?
-
-    private struct DailyBreaks: Identifiable {
+@MainActor
+private final class InsightsStore: ObservableObject {
+    struct DailyBreaks: Identifiable {
         let date: Date
         let completed: Int
         var id: Date { date }
     }
 
-    var body: some View {
+    struct Key: Equatable {
+        let selectedDate: Date?
+        let today: Date
+        let calendarIdentifier: Calendar.Identifier
+        let timeZoneIdentifier: String
+        let timeZoneSecondsFromGMT: Int
+        let localeIdentifier: String?
+        let modelCalendar: Calendar
+        let recordCount: Int
+        let firstRecordID: UUID?
+        let lastRecordID: UUID?
+        let recordScreenTime: Bool
+        let recordAppUsage: Bool
+        let screenTimeRevision: UInt64
+    }
+
+    struct Snapshot {
+        let calendar: Calendar
+        let today: Date
+        let date: Date
+        let total: TimeInterval
+        let completed: Int
+        let restedSeconds: Int
+        let skipped: Int
+        let weekTotal: Int
+        let week: [DailyBreaks]
+        let recentBreaks: [BreakRecord]
+        let applications: [ActivityUsage]
+        let websites: [ActivityUsage]
+        let isEmpty: Bool
+    }
+
+    private weak var model: AppModel?
+    private var selectedDate: Date?
+    private var dayEnd: Date?
+    private var lastKey: Key
+    private(set) var snapshot: Snapshot
+    private var subscription: AnyCancellable?
+
+    init(model: AppModel) {
+        self.model = model
+        let built = Self.build(model: model, selectedDate: nil)
+        self.lastKey = built.key
+        self.snapshot = built.snapshot
+        self.dayEnd = built.dayEnd
+        self.subscription = observeAppModel(model) { [weak self] in
+            self?.refreshNow()
+        }
+    }
+
+    func selectDay(_ date: Date?) {
+        selectedDate = date
+        refreshNow()
+    }
+
+    func refreshNow() {
+        guard let model else { return }
+        let nextKey = Self.makeKey(
+            model: model, selectedDate: selectedDate, cachedToday: lastKey.today, dayEnd: dayEnd, lastKey: lastKey)
+        if nextKey != lastKey {
+            objectWillChange.send()
+            let built = Self.build(model: model, selectedDate: selectedDate)
+            lastKey = built.key
+            snapshot = built.snapshot
+            dayEnd = built.dayEnd
+        }
+    }
+
+    private static func makeKey(
+        model: AppModel, selectedDate: Date?, cachedToday: Date?, dayEnd: Date?, lastKey: Key?
+    ) -> Key {
         let calendar = Calendar.current
-        let today = calendar.startOfDay(for: Date())
+        let now = Date()
+        let timeZoneIdentifier = calendar.timeZone.identifier
+        let timeZoneSeconds = calendar.timeZone.secondsFromGMT(for: now)
+        let localeIdentifier = calendar.locale?.identifier
+        let today: Date =
+            if let cachedToday, let dayEnd, let lastKey,
+                now >= cachedToday, now < dayEnd,
+                calendar.identifier == lastKey.calendarIdentifier,
+                timeZoneIdentifier == lastKey.timeZoneIdentifier,
+                timeZoneSeconds == lastKey.timeZoneSecondsFromGMT,
+                localeIdentifier == lastKey.localeIdentifier
+            {
+                cachedToday
+            } else {
+                calendar.startOfDay(for: now)
+            }
+        return Key(
+            selectedDate: selectedDate,
+            today: today,
+            calendarIdentifier: calendar.identifier,
+            timeZoneIdentifier: timeZoneIdentifier,
+            timeZoneSecondsFromGMT: timeZoneSeconds,
+            localeIdentifier: localeIdentifier,
+            modelCalendar: model.currentCalendar,
+            recordCount: model.records.count,
+            firstRecordID: model.records.first?.id,
+            lastRecordID: model.records.last?.id,
+            recordScreenTime: model.settings.recordScreenTime,
+            recordAppUsage: model.settings.recordAppUsage,
+            screenTimeRevision: model.screenTime.revision
+        )
+    }
+
+    private static func rank(_ entries: [ActivityUsage]) -> [ActivityUsage] {
+        entries.sorted {
+            $0.seconds == $1.seconds
+                ? $0.name.localizedStandardCompare($1.name) == .orderedAscending
+                : $0.seconds > $1.seconds
+        }
+    }
+
+    private static func build(model: AppModel, selectedDate: Date?) -> (key: Key, snapshot: Snapshot, dayEnd: Date?) {
+        let calendar = Calendar.current
+        let key = makeKey(model: model, selectedDate: selectedDate, cachedToday: nil, dayEnd: nil, lastKey: nil)
+        let today = key.today
         let date = min(selectedDate ?? today, today)
-        let log = model.screenTime.log.day(containing: date, calendar: calendar)
-        let total = log.total
-        let completed = model.completedCount(on: date)
-        let skipped = model.skippedCount(on: date)
-        let week = (0..<7).reversed().compactMap { offset in
+        let day = model.screenTime.log.day(containing: date, calendar: calendar)
+        let week: [DailyBreaks] = (0..<7).reversed().compactMap { offset in
             calendar.date(byAdding: .day, value: -offset, to: today).map {
                 DailyBreaks(date: $0, completed: model.completedCount(on: $0))
             }
         }
+        let applications = rank(
+            day.applications.values.map { ActivityUsage(id: $0.id, name: $0.name, seconds: $0.seconds) })
+        let websites = rank(day.websites.map { ActivityUsage(id: $0.key, name: $0.key, seconds: $0.value) })
+        let snapshot = Snapshot(
+            calendar: calendar,
+            today: today,
+            date: date,
+            total: day.total,
+            completed: model.completedCount(on: date),
+            restedSeconds: model.restedSeconds(on: date),
+            skipped: model.skippedCount(on: date),
+            weekTotal: week.reduce(0) { $0 + $1.completed },
+            week: week,
+            recentBreaks: model.recentBreaks(on: date),
+            applications: applications,
+            websites: websites,
+            isEmpty: model.records.isEmpty && model.screenTime.log.isEmpty
+        )
+        let dayEnd = calendar.dateInterval(of: .day, for: today)?.end
+        return (key, snapshot, dayEnd)
+    }
+}
+
+struct InsightsView: View {
+    let model: AppModel
+    @StateObject private var store: InsightsStore
+    @Environment(\.colorSchemeContrast) private var contrast
+    @ViewState private var showingClear = false
+
+    init(model: AppModel) {
+        self.model = model
+        _store = StateObject(wrappedValue: InsightsStore(model: model))
+    }
+
+    var body: some View {
+        let snapshot = store.snapshot
+        let calendar = snapshot.calendar
+        let today = snapshot.today
+        let date = snapshot.date
         Form {
             Section {
-                dailyOverview(
-                    date: date, today: today, calendar: calendar, total: total, completed: completed, skipped: skipped)
+                dailyOverview(snapshot: snapshot)
             }
-            weeklyBreaks(week, selected: date, today: today, calendar: calendar)
-            recentBreaks(on: date)
-            usageBreakdown(log: log, total: total)
-            activityData
+            weeklyBreaks(
+                snapshot.week, total: snapshot.weekTotal, selected: date, today: today, calendar: calendar)
+            recentBreaks(snapshot.recentBreaks)
+            usageBreakdown(applications: snapshot.applications, websites: snapshot.websites, total: snapshot.total)
+            activityData(isEmpty: snapshot.isEmpty)
         }
         .alert("Clear all activity history?", isPresented: $showingClear) {
             Button("Cancel", role: .cancel) {}
             Button("Clear History", role: .destructive) {
                 model.clearHistory()
-                selectedDate = nil
+                store.selectDay(nil)
             }
         } message: {
             Text(
                 "This permanently deletes your break history and saved screen time, including app and website activity."
             )
         }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in store.refreshNow() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in store.refreshNow() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemClockDidChange)) { _ in store.refreshNow() }
+        .onReceive(NotificationCenter.default.publisher(for: NSLocale.currentLocaleDidChangeNotification)) { _ in
+            store.refreshNow()
+        }
     }
 
-    private func dailyOverview(
-        date: Date, today: Date, calendar: Calendar, total: TimeInterval, completed: Int, skipped: Int
-    ) -> some View {
-        VStack(alignment: .leading) {
+    private func dailyOverview(snapshot: InsightsStore.Snapshot) -> some View {
+        let date = snapshot.date
+        let today = snapshot.today
+        let calendar = snapshot.calendar
+        let total = snapshot.total
+        let completed = snapshot.completed
+        let skipped = snapshot.skipped
+        return VStack(alignment: .leading) {
             HStack {
                 Group {
                     if date == today {
@@ -89,7 +246,7 @@ struct InsightsView: View {
             } else {
                 HStack(alignment: .top) {
                     metric("Completed", value: String(completed))
-                    metric("Rest time", value: activityDuration(TimeInterval(model.restedSeconds(on: date))))
+                    metric("Rest time", value: activityDuration(TimeInterval(snapshot.restedSeconds)))
                     metric("Ended early", value: String(skipped))
                     if total > 0 || model.settings.recordScreenTime {
                         metric("Focused time", value: activityDuration(total))
@@ -116,7 +273,7 @@ struct InsightsView: View {
 
     private func select(_ date: Date, today: Date, calendar: Calendar) {
         let day = min(calendar.startOfDay(for: date), today)
-        selectedDate = day == today ? nil : day
+        store.selectDay(day == today ? nil : day)
     }
 
     private func metric(_ label: String, value: String) -> some View {
@@ -134,8 +291,9 @@ struct InsightsView: View {
     }
 
     @ViewBuilder
-    private func weeklyBreaks(_ week: [DailyBreaks], selected: Date, today: Date, calendar: Calendar) -> some View {
-        let total = week.reduce(0) { $0 + $1.completed }
+    private func weeklyBreaks(
+        _ week: [InsightsStore.DailyBreaks], total: Int, selected: Date, today: Date, calendar: Calendar
+    ) -> some View {
         if total > 0 {
             let mostInDay = week.map(\.completed).max() ?? 0
             let step = max(1, (mostInDay + 3) / 4)
@@ -197,13 +355,9 @@ struct InsightsView: View {
     }
 
     @ViewBuilder
-    private func usageBreakdown(log: ScreenTimeLog.Day, total: TimeInterval) -> some View {
-        let applications = log.applications.values.map {
-            ActivityUsage(id: $0.id, name: $0.name, seconds: $0.seconds)
-        }
-        let websites = log.websites.map {
-            ActivityUsage(id: $0.key, name: $0.key, seconds: $0.value)
-        }
+    private func usageBreakdown(applications: [ActivityUsage], websites: [ActivityUsage], total: TimeInterval)
+        -> some View
+    {
         if !applications.isEmpty {
             Section("Foreground apps") {
                 UsageRanking(entries: applications, total: total, moreTitle: "More apps")
@@ -216,8 +370,7 @@ struct InsightsView: View {
         }
     }
 
-    @ViewBuilder private func recentBreaks(on date: Date) -> some View {
-        let recent = model.recentBreaks(on: date)
+    @ViewBuilder private func recentBreaks(_ recent: [BreakRecord]) -> some View {
         if !recent.isEmpty {
             Section("Recent breaks") {
                 ForEach(recent) { record in
@@ -247,13 +400,13 @@ struct InsightsView: View {
         }
     }
 
-    private var activityData: some View {
+    private func activityData(isEmpty: Bool) -> some View {
         Section {
-            Toggle("Record focused screen time", isOn: $model.settings.recordScreenTime)
-            Toggle("Include foreground app names", isOn: $model.settings.recordAppUsage)
+            Toggle("Record focused screen time", isOn: model.settingsBinding(\.recordScreenTime))
+            Toggle("Include foreground app names", isOn: model.settingsBinding(\.recordAppUsage))
                 .disabled(!model.settings.recordScreenTime)
             Button("Clear History…", role: .destructive) { showingClear = true }
-                .disabled(model.records.isEmpty && model.screenTime.log.isEmpty)
+                .disabled(isEmpty)
         } header: {
             Text("Activity data")
         } footer: {
@@ -282,15 +435,10 @@ private struct UsageRanking: View {
     let moreTitle: String
 
     var body: some View {
-        let ranked = entries.sorted {
-            $0.seconds == $1.seconds
-                ? $0.name.localizedStandardCompare($1.name) == .orderedAscending
-                : $0.seconds > $1.seconds
-        }
-        ForEach(ranked.prefix(4)) { row($0) }
-        if ranked.count > 4 {
-            DisclosureGroup("\(moreTitle) (\(ranked.count - 4))") {
-                ForEach(ranked.dropFirst(4)) { row($0) }
+        ForEach(entries.prefix(4)) { row($0) }
+        if entries.count > 4 {
+            DisclosureGroup("\(moreTitle) (\(entries.count - 4))") {
+                ForEach(entries.dropFirst(4)) { row($0) }
             }
         }
     }

@@ -35,15 +35,33 @@ of windows, system idle time, sound, or persistence.
 
 ## Application model
 
-`AppModel` runs on the main actor. A half-second timer scheduled on the main run
-loop's `.common` mode advances active timers and publishes engine state only when
-the countdown second or phase changes, avoiding redundant updates across every
-observed view. The timer has 50 milliseconds of tolerance for wakeup coalescing. While paused, it checks for resume conditions and
-reminder expiry without publishing unchanged engine state. Day or calendar changes
-still refresh Activity while paused. It converts system conditions into pause reasons,
+`AppModel` runs on the main actor with an adaptive one-shot scheduler on the main
+run loop's `.common` mode:
+
+- **0 Hz deep sleep** while stopped, manually paused indefinitely, screen-locked
+  (evaluating idle-reset duration on unlock), or sleeping.
+- **Full evaluations** during focus run at the earliest upcoming boundary
+  (warning deadline, work-hours transition via `WorkSchedule.nextTransitionDate`,
+  calendar event edge, wellness reminder, browser heartbeat, or screen-time sample).
+- **1 Hz second-aligned countdown ticks** (with coalescing tolerance) update
+  the menu bar during focus and active breaks. Between full evaluations, focus
+  ticks update the countdown and check for returning input after the screen-time
+  idle cutoff. Wellness reminders and their previews keep the countdown running.
+- **Short-interval ticks** (0.25–0.5 s) only during the five-second warning or
+  three-second idle gate, and a 1.5-second idle-return check while waiting for
+  input after an idle pause.
+
+Before every state transition, `AppModel` flushes elapsed focus, wellness, and
+screen-time intervals using pre-transition state and app attribution, and resets
+the pulse anchor without crediting elapsed time when leaving paused or resting
+states. It publishes engine state only when the countdown second or phase changes,
+and wakes immediately on event-driven monitor, calendar, Focus, browser, display,
+clock, and workspace notifications. Day or calendar changes still refresh
+Activity while paused. It converts system conditions into pause reasons,
 with system/display sleep, screen lock, an explicit stop, a manual pause, and
 weekly work hours taking priority over activity-based pauses and idle detection.
-Idle detection is disabled during rest. During focus, the app remembers idle
+Idle detection and idle-reset checks stay disabled during rest, including a
+paused rest. A timed pause still wakes at its resume deadline. During focus, the app remembers idle
 time even when a meeting or screen lock takes priority. System and display sleep
 also count as away when idle pausing is enabled. An interrupted break resumes
 with its remaining time.
@@ -118,8 +136,18 @@ The commands use the same application model and allowance rules as the menu.
 Automation groups controls for meetings, video, games, recording, apps, Calendar,
 Focus, and idle time. The same form includes the browser connection and website rules.
 Video uses audio activity from supported apps and browsers and can be restricted
-to the foreground app. Games are recognized using the foreground app's bundle
-category. Each selected app can pause breaks whenever it is in front, or only
+to the foreground app. `ActivityMonitor` tracks active meetings and audio via
+event-driven passive CoreAudio and CoreMediaIO C-function-pointer property
+listeners on a background utility queue (preserving the five-second post-inactive
+holdover without requesting microphone or camera permission), and caches the
+current/previous foreground application (`FrontmostAppCache`) and display geometry
+(`DisplayBoundsCache`) from workspace activation, termination, display, and Space
+notifications to avoid repeated LaunchServices XPC and Quartz queries on timer ticks.
+On macOS 14.2 and later, a failed process listener or property read arms one
+shared two-second retry timer on the media queue. Retries refresh missing signals
+and leave healthy subscriptions in place. Recovery or teardown cancels the timer.
+Games are recognized using the foreground app's bundle
+category (memoized per app URL). Each selected app can pause breaks whenever it is in front, or only
 while its visible window fills a display. The full-screen check uses Quartz
 window geometry and reads no window titles, image data, or input events.
 
@@ -127,9 +155,10 @@ Calendar pause is opt-in. EventKit needs macOS Calendar access to read event
 times, availability, attendance, and calendar identifiers. The app does not
 change events or save event data. Full-day, free, canceled, and declined events
 are ignored. Users can limit the pause to accepted events or selected calendars.
-Calendar queries run off the main actor, `EKEventStoreChanged` notifications
-invalidate the cached busy ranges, and the app checks the cached time
-ranges against the current clock between refreshes. When limiting pauses to accepted
+Calendar queries run off the main actor across a cached six-hour busy window,
+register `EKEventStoreChanged`, day-change, and time-zone observers lazily only
+while Calendar pause is active, expose exact event boundary dates to the adaptive
+scheduler, and release the `EKEventStore` when disabled or stopped. When limiting pauses to accepted
 events, events without a resolved organizer or participant status are treated
 conservatively rather than dropped.
 
@@ -193,15 +222,24 @@ recent records for the selected local day, including records restored out of ord
 Focused screen time is opt-in and uses the same idle timing metadata as the timer. It counts
 focus and the advance warning while recent input activity is present, and pauses
 during previews, breaks, automatic or manual pauses, and when reminders are off.
-App names and durations are collected only when explicitly enabled. The tracker
-groups screen time by the local calendar date when it was recorded. Totals stay
+If a sample crosses 120 seconds of inactivity, only the portion ending at that
+cutoff counts, even when the callback arrives after midnight. The first sample
+on return never fills in time spent away.
+App names and durations are collected only when explicitly enabled, with
+`FrontmostAppCache` attributing elapsed time to the outgoing app on application
+switches. The tracker mutates `ScreenTimeLog` days in place,
+groups screen time by the local calendar date when it was recorded, and flushes
+pending elapsed time when opening Activity. Totals stay
 on that date when the time zone changes. It reads saved snapshots in full, writes
-an atomic snapshot about once a minute, and retains 90 days. If loading an
+an atomic snapshot asynchronously about once a minute (retrying synchronously on
+termination if an async flush failed), and retains 90 days. If loading an
 existing snapshot fails, ordinary saves leave the file untouched until the user
 explicitly clears history. Older unmarked buckets without time-zone metadata
 map to the nearest UTC midnight with collisions merged, and older hourly records
 combine into day totals. App and website totals carry forward. Reset to Defaults
-preserves screen time and break records. The confirmed Clear History action deletes both sets of records.
+preserves screen time and break records. Clear History closes the pending interval
+before deleting both sets of records, preserving wellness timers and preventing
+the next sample or application exit from restoring time before confirmation.
 
 ## Native presentation
 
@@ -253,8 +291,13 @@ short-lived local rules and release them at the deadline.
 
 General, the menu bar, and the Get Wink Status action share a timer description.
 It accounts for planned breaks, snoozes, the idle wait, and timed pause deadlines.
-The menu bar uses a template SF Symbol and an optional countdown. Its menu
-updates the summary while open. Break Options offers the other break durations,
+The menu bar always shows the remaining time beside a template SF Symbol while
+a countdown is running. Paused and stopped timers show only the symbol. Wink
+ignores the former icon-only preference and drops it on the next settings save.
+It caches a fixed `NSStatusItem` width per digit/symbol layout to avoid layout
+jitter and clears the cache on display and accessibility display changes.
+`NSTrackingArea` callbacks update hover tooltips. The menu updates the summary
+while open. Break Options offers the other break durations,
 advance skipping, and snoozing when available. In both General and the menu bar,
 Pause opens a choice of 5 minutes, 15 minutes, 1 hour, until tomorrow, or until
 manually resumed. Settings opens General.
@@ -304,8 +347,15 @@ a saved blur radius from 0–80 points, defaulting to 0; zero keeps the image sh
 It does not read system wallpaper or capture the screen.
 The native image picker validates images with AppKit and atomically saves a local
 copy in the app's Application Support directory. The settings store its path and
-original name, and `AppModel` caches the decoded image. `BreakBackgroundView` fills
-each break overlay's display and dims pictures for text contrast. The native image
+original name. `AppModel` decodes the saved image lazily on demand using
+`CGImageSourceCreateThumbnailAtIndex` bounded to the largest display's pixel
+dimensions (preserving EXIF orientation and raw bytes on disk without upscaling),
+pre-warms it asynchronously during the five-second warning, evicts the cached
+bitmap when idle after Settings closes and no overlay is active, and reloads it
+when Settings reopens or deminiaturizes. `BreakBackgroundView` fills
+each break overlay's display, dims pictures for text contrast, skips the GPU blur
+pass when the blur radius is zero, and caches a 600-pixel downscaled thumbnail
+for the compact General preview (freed when Settings closes). The native image
 smoke check uses the same renderer. Missing pictures fall back to desktop blur.
 Removing a picture or resetting settings clears the cached image and local copy.
 
@@ -340,8 +390,8 @@ are individually accessible to VoiceOver. Custom reminders have their own group.
 Follow pointer appears first and explains how to enable individual position
 pickers. Pause behavior and volume also apply across reminders.
 Numeric rows use native `LabeledContent` for label alignment.
-General's Appearance section shows system, light, and dark modes and the
-optional menu bar countdown. Break screen opens with an eye or long break sample
+General's Appearance section shows system, light, and dark modes.
+Break screen opens with an eye or long break sample
 drawn by the same SwiftUI view as the actual overlay. The grouped form doesn't
 expose its section shape, so the sample provides a rounded container based on
 system spacing for concentric clipping on macOS 26+. Background, image blur,
@@ -383,10 +433,22 @@ The sidebar, settings pages, and Activity remain scrollable; compact About cente
 its content in the full detail pane. General and Activity use the system scroll
 indicator. Reset to Defaults is the final option in General and preserves break history.
 Liquid Glass uses the system glassEffect/button APIs on macOS 26+, with native
-material/control fallbacks. SwiftUI views observe `AppModel`. Surface styles and background renderers
-live in `Theme.swift`. Custom message editing uses a draft committed on submission,
-focus loss, or disappearance, and syncs on external setting changes or resets so
-validation does not interfere with typing spaces.
+material/control fallbacks. Surface styles, `ModelSliceObserver`, and the
+`.equatable()` `BreakBackgroundView` renderer live in `Theme.swift`. SwiftUI
+views subscribe only to their relevant `Equatable` slices of `AppModel` via
+`ModelSliceObserver` (coalesced onto `.common`-mode run-loop turns) so
+non-countdown tabs, Swift Charts (`InsightsStore`), and full-screen break
+backgrounds do not re-evaluate at 1 Hz; live countdown updates are isolated to
+tiny leaf views (`FocusCountdownHeader`, `BreakCountdownLeaf`,
+`BreakEscapeHintLeaf`, and the synchronous `HeadsUpLeaf` during the five-second
+warning so `AppDelegate.sizeReminderPanel` always measures current text).
+`InsightsStore` memoizes 7-day chart totals, recent breaks, and ranked usage
+keyed on calendar, time zone, locale, day boundary, history, and screen-time
+state, refreshing on calendar-day, time-zone, system-clock, and locale changes.
+Custom message editing uses a draft initialized from saved settings, committed on
+submission, focus loss, disappearance, or when previewing an actively edited
+field, and synced on external setting changes or resets so validation does not
+interfere with typing spaces.
 Closing the dashboard commits field editing and releases its SwiftUI controllers
 and content. Reopening rebuilds the views in the same native window, preserving
 its position and selected page.
@@ -449,6 +511,9 @@ of the active tab in a focused regular browser window (falling back to
 with a `changedAt` timestamp so multiple profiles resolve to the latest focused
 change. Wink matches the report
 to the current foreground browser and aggregates eligible focused time per domain.
+After a directory change, Wink indexes report files for all browsers in one pass,
+sharing the scan with periodic cleanup. It decodes reports only for the requested
+browser and rechecks the three-second freshness limit on every lookup.
 It stores no URLs, paths, page titles, or page content. Website totals follow the
 same retention and confirmed history deletion as other Activity data.
 
@@ -487,12 +552,12 @@ AppleScript commands, pixel-rendered break images and CIImage blur contrast,
 pointer-following and fixed-position wellness cards, five-second warning and
 three-second idle wait, preview and real break transitions (display selection,
 entrance fades, double-Escape confirmation, pause/sleep/lock hiding and restore,
-foreground app exclusion), and strict lockout presentation. ActivityMonitor uses
-passive CoreAudio/AVFoundation metadata; video classification
+foreground app exclusion), and strict lockout presentation. ActivityMonitor uses event-driven
+passive CoreAudio/CoreMediaIO metadata; video classification
 is an audio-based heuristic: muted video can be missed, while browser audio can
 pause reminders. The floating
 reminder panel fades/slides without activation and honors Reduce Motion.
-Interactive smoke previews (`--smoke-test --interactive`) keep the half-second pulse and fade animations running
+Interactive smoke previews (`--smoke-test --interactive`) keep the adaptive scheduler and fade animations running
 so reminders expire as they do in normal use.
 
 GitHub Actions (`checks.yml`) verifies `swift-format lint --strict`, the
