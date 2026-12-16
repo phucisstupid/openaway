@@ -141,10 +141,12 @@ extension AppModel {
     }
 
     func timerStatus(at now: Date = Date()) -> TimerStatus {
+        // Use one snapshot of the published engine for this entire status update.
+        let engine = self.engine
         // A plan can take priority over the focus deadline. After the warning,
         // the engine owns its countdown, including any snooze.
         let scheduled =
-            engine.phase == .focusing && engine.plannedBreak == nil
+            engine.phase == .focusing && engine.plannedBreak == nil && !engine.settings.plannedBreaks.isEmpty
             ? nextPlannedBreak(now: now, calendar: currentCalendar) : nil
         if isPreviewing {
             return TimerStatus(title: "Break preview", symbol: "eye", scheduledDate: scheduled?.date)

@@ -85,17 +85,19 @@ struct BrowserBridgeFiles {
         directory.appendingPathComponent("\(browser.rawValue)-\(connection.uuidString).json")
     }
 
-    func reports(for browser: SupportedBrowser) -> [URL] {
+    func reports() -> [(browser: SupportedBrowser, url: URL)] {
         let paths =
             (try? FileManager.default.contentsOfDirectory(
                 at: directory,
                 includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles])) ?? []
-        return paths.filter { url in
-            let name = url.deletingPathExtension().lastPathComponent
-            let prefix = "\(browser.rawValue)-"
-            return url.pathExtension == "json" && name.hasPrefix(prefix)
-                && UUID(uuidString: String(name.dropFirst(prefix.count))) != nil
-                && (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+        return paths.compactMap { url in
+            let name = url.lastPathComponent
+            guard name.hasSuffix(".json"), let dash = name.firstIndex(of: "-"),
+                let browser = SupportedBrowser(rawValue: String(name[..<dash])),
+                UUID(uuidString: String(name[name.index(after: dash)...].dropLast(5))) != nil,
+                (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+            else { return nil }
+            return (browser, url)
         }
     }
 
@@ -228,9 +230,12 @@ final class BrowserBridge {
     private var checkedInactiveState = false
     private var directoryPrepared = false
     private var cachedRegistration: (hasRegistered: Bool, generation: UInt64)?
-    private var domainCache: (mtime: (sec: Int, nsec: Int)?, reports: [SupportedBrowser: [BrowserDomainReport]]) = (
-        nil, [:]
-    )
+    private struct DomainCache {
+        var mtime: (sec: Int, nsec: Int)?
+        var urls: [SupportedBrowser: [URL]] = [:]
+        var reports: [SupportedBrowser: [BrowserDomainReport]] = [:]
+    }
+    private var domainCache = DomainCache()
 
     init(dataDirectory: URL?) {
         files = dataDirectory.map { BrowserBridgeFiles(dataDirectory: $0) }
@@ -379,25 +384,7 @@ final class BrowserBridge {
         else {
             return nil
         }
-        if abs(now.timeIntervalSince(lastCleanup)) >= 60 {
-            lastCleanup = now
-            var removedAny = false
-            for candidate in SupportedBrowser.allCases {
-                for url in files.reports(for: candidate) {
-                    if let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey])
-                        .contentModificationDate,
-                        now.timeIntervalSince(modified) > 60
-                    {
-                        try? FileManager.default.removeItem(at: url)
-                        removedAny = true
-                    }
-                }
-            }
-            if removedAny {
-                domainCache = (nil, [:])
-            }
-        }
-
+        let cleanup = abs(now.timeIntervalSince(lastCleanup)) >= 60
         let currentMTime = files.directoryModTime()
         let sameMTime: Bool =
             if let currentMTime, let cachedMTime = domainCache.mtime {
@@ -405,32 +392,39 @@ final class BrowserBridge {
             } else {
                 false
             }
-        if !sameMTime || watcher.isDirty || !watcher.isWatching {
+        if cleanup || !sameMTime || watcher.isDirty || !watcher.isWatching {
             watcher.clearDirty()
-            var refreshed: [SupportedBrowser: [BrowserDomainReport]] = [:]
-            for candidate in SupportedBrowser.allCases {
-                let reports = files.reports(for: candidate).compactMap {
-                    BrowserBridgeFiles.read(BrowserDomainReport.self, at: $0, decoder: decoder)
+            if cleanup { lastCleanup = now }
+            // Share one directory listing across browsers and the periodic cleanup.
+            domainCache = DomainCache(mtime: currentMTime)
+            for (candidate, url) in files.reports() {
+                if cleanup,
+                    let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey])
+                        .contentModificationDate, now.timeIntervalSince(modified) > 60
+                {
+                    try? FileManager.default.removeItem(at: url)
+                    continue
                 }
-                if !reports.isEmpty {
-                    refreshed[candidate] = reports
-                }
+                domainCache.urls[candidate, default: []].append(url)
             }
-            domainCache = (currentMTime, refreshed)
+        }
+        // Other browsers' reports are often replaced before they ever become foreground.
+        if domainCache.reports[browser] == nil {
+            domainCache.reports[browser] = domainCache.urls.removeValue(forKey: browser)?.compactMap {
+                BrowserBridgeFiles.read(BrowserDomainReport.self, at: $0, decoder: decoder)
+            }
         }
 
-        return (domainCache.reports[browser] ?? [])
+        return (domainCache.reports[browser] ?? []).lazy
             .filter { abs(now.timeIntervalSince($0.date)) <= 3 }
             .max { ($0.changedAt ?? $0.date) < ($1.changedAt ?? $1.date) }
             .flatMap { BrowserDomain.normalize($0.hostname) }
     }
 
     func clearReports() {
-        domainCache = (nil, [:])
+        domainCache = DomainCache()
         guard let files else { return }
-        for browser in SupportedBrowser.allCases {
-            for file in files.reports(for: browser) { try? FileManager.default.removeItem(at: file) }
-        }
+        for report in files.reports() { try? FileManager.default.removeItem(at: report.url) }
     }
 
     func stop() {
@@ -511,6 +505,15 @@ final class BrowserBridge {
             else { return false }
             let oldProfile = files.report(for: .chrome, connection: UUID())
             let activeProfile = files.report(for: .chrome, connection: UUID())
+            let otherBrowser = files.report(for: .chromium, connection: UUID())
+            let expiredFile = files.report(for: .firefox, connection: UUID())
+            let unrelated = files.directory.appendingPathComponent("chrome-invalid.json")
+            for url in [otherBrowser, expiredFile, unrelated] {
+                try BrowserBridgeFiles.write(
+                    BrowserDomainReport(date: now, hostname: "other.example", changedAt: now), at: url)
+            }
+            try FileManager.default.setAttributes(
+                [.modificationDate: now.addingTimeInterval(-61)], ofItemAtPath: expiredFile.path)
             try BrowserBridgeFiles.write(
                 BrowserDomainReport(
                     date: now, hostname: "stale.example", changedAt: now.addingTimeInterval(-10)),
@@ -521,13 +524,24 @@ final class BrowserBridge {
                     changedAt: now.addingTimeInterval(-1)),
                 at: activeProfile)
             guard bridge.activeDomain(bundleID: SupportedBrowser.chrome.bundleIdentifier, now: now) == "example.com",
+                bridge.domainCache.reports[.chromium] == nil,
+                !FileManager.default.fileExists(atPath: expiredFile.path),
+                bridge.activeDomain(bundleID: SupportedBrowser.chromium.bundleIdentifier, now: now) == "other.example",
                 bridge.activeDomain(bundleID: SupportedBrowser.firefox.bundleIdentifier, now: now) == nil
+            else { return false }
+            try BrowserBridgeFiles.write(
+                BrowserDomainReport(date: now, hostname: "new.example", changedAt: now), at: activeProfile)
+            guard bridge.activeDomain(bundleID: SupportedBrowser.chrome.bundleIdentifier, now: now) == "new.example",
+                bridge.activeDomain(
+                    bundleID: SupportedBrowser.chrome.bundleIdentifier, now: now.addingTimeInterval(4)) == nil
             else { return false }
             bridge.publish(preferences: preferences, tracksScreenTime: false, resting: false, now: now)
             guard !FileManager.default.fileExists(atPath: files.state.path),
                 let heartbeat = BrowserBridgeFiles.read(BrowserHostHeartbeat.self, at: files.host),
                 heartbeat.isCurrent(at: now),
                 bridge.nextHeartbeatDate(now: now.addingTimeInterval(1.5)) == now.addingTimeInterval(2.0),
+                FileManager.default.fileExists(atPath: unrelated.path),
+                !FileManager.default.fileExists(atPath: otherBrowser.path),
                 !FileManager.default.fileExists(atPath: oldProfile.path),
                 !FileManager.default.fileExists(atPath: activeProfile.path)
             else { return false }

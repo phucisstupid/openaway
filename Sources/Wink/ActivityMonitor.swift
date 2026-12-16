@@ -252,12 +252,24 @@ private final class MediaSensor: @unchecked Sendable {
         var usesProcessList = false
     }
 
+    private struct ProcessSignal {
+        var listenerID: Int?
+        var running: Bool?
+        var needsRetry: Bool { listenerID == nil || running == nil }
+
+        mutating func refresh(register: () -> Int?, read: () -> UInt32?) {
+            guard needsRetry else { return }
+            // Subscribe before reading to avoid missing an edge during registration.
+            // A failed subscription still needs a fresh value on every retry.
+            if listenerID == nil { listenerID = register() }
+            running = read().map { $0 == 1 }
+        }
+    }
+
     private struct ProcessEntry {
         var bundleID: String?
-        var inputRunning: Bool
-        var outputRunning: Bool
-        var inputListenerID: Int?
-        var outputListenerID: Int?
+        var input = ProcessSignal()
+        var output = ProcessSignal()
     }
 
     private struct FallbackDeviceEntry {
@@ -283,6 +295,7 @@ private final class MediaSensor: @unchecked Sendable {
     private var queueGeneration: UInt64 = 0
     private var systemAudioListeners: [(selector: AudioObjectPropertySelector, id: Int)] = []
     private var processMap: [AudioObjectID: ProcessEntry] = [:]
+    private var processRetry: DispatchSourceTimer?
     private var fallbackDeviceMap: [AudioObjectID: FallbackDeviceEntry] = [:]
     private var cmioDeviceListListenerID: Int?
     private var cameraMap: [CMIODeviceID: CameraEntry] = [:]
@@ -553,7 +566,7 @@ private final class MediaSensor: @unchecked Sendable {
             startAudio()
         } else if queueState.usesProcessList, wasMeetings != target.meetings {
             if #available(macOS 14.2, *) {
-                syncProcessInputListeners()
+                syncProcesses()
             }
         } else if !queueState.usesProcessList, wasMeetings != target.meetings {
             syncFallbackDevices()
@@ -602,9 +615,9 @@ private final class MediaSensor: @unchecked Sendable {
             )
             if let listID {
                 systemAudioListeners.append((kAudioHardwarePropertyProcessObjectList, listID))
-                if Self.audioProcesses() != nil {
+                if let processes = Self.audioProcesses() {
                     queueState.usesProcessList = true
-                    syncProcesses()
+                    syncProcesses(processes)
                     return
                 }
             }
@@ -628,6 +641,8 @@ private final class MediaSensor: @unchecked Sendable {
     }
 
     private func tearDownAudio() {
+        processRetry?.cancel()
+        processRetry = nil
         let system = AudioObjectID(kAudioObjectSystemObject)
         for listener in systemAudioListeners {
             removeAudioListener(object: system, selector: listener.selector, id: listener.id)
@@ -637,9 +652,9 @@ private final class MediaSensor: @unchecked Sendable {
         if #available(macOS 14.2, *) {
             for (process, entry) in processMap {
                 removeAudioListener(
-                    object: process, selector: kAudioProcessPropertyIsRunningInput, id: entry.inputListenerID)
+                    object: process, selector: kAudioProcessPropertyIsRunningInput, id: entry.input.listenerID)
                 removeAudioListener(
-                    object: process, selector: kAudioProcessPropertyIsRunningOutput, id: entry.outputListenerID)
+                    object: process, selector: kAudioProcessPropertyIsRunningOutput, id: entry.output.listenerID)
             }
         }
         processMap.removeAll()
@@ -652,83 +667,88 @@ private final class MediaSensor: @unchecked Sendable {
     }
 
     @available(macOS 14.2, *)
-    private func addProcessInputListener(for process: AudioObjectID) -> Int? {
-        addAudioListener(
-            object: process,
-            selector: kAudioProcessPropertyIsRunningInput,
-            handler: { [weak self] in
-                guard let self, self.queueState.active, var entry = self.processMap[process] else { return }
-                let running = Self.readUInt32(process, kAudioProcessPropertyIsRunningInput) == 1
-                if entry.inputRunning != running {
-                    entry.inputRunning = running
-                    self.processMap[process] = entry
-                    self.publish()
-                }
-            }
-        )
+    private func setProcessRetry(_ needed: Bool) {
+        guard needed else {
+            processRetry?.cancel()
+            processRetry = nil
+            return
+        }
+        guard processRetry == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 2, repeating: 2, leeway: .milliseconds(250))
+        timer.setEventHandler { [weak self] in
+            guard let self, self.queueState.active, self.queueState.usesProcessList else { return }
+            self.syncProcesses()
+            self.publish()
+        }
+        processRetry = timer
+        timer.resume()
     }
 
     @available(macOS 14.2, *)
-    private func syncProcesses() {
-        guard let processes = Self.audioProcesses() else { return }
+    private func refreshSignal(
+        _ signal: inout ProcessSignal, process: AudioObjectID, selector: AudioObjectPropertySelector
+    ) {
+        signal.refresh(
+            register: {
+                addAudioListener(object: process, selector: selector) { [weak self] in
+                    guard let self, self.queueState.active, var entry = self.processMap[process] else { return }
+                    let running = Self.readUInt32(process, selector).map { $0 == 1 }
+                    if running == nil { self.setProcessRetry(true) }
+                    if selector == kAudioProcessPropertyIsRunningInput {
+                        guard entry.input.running != running else { return }
+                        entry.input.running = running
+                    } else {
+                        let oldBundle = entry.bundleID
+                        if running == true && oldBundle == nil { entry.bundleID = Self.bundleID(for: process) }
+                        guard entry.output.running != running || oldBundle != entry.bundleID else { return }
+                        entry.output.running = running
+                    }
+                    self.processMap[process] = entry
+                    self.publish()
+                }
+            }, read: { Self.readUInt32(process, selector) })
+    }
+
+    @available(macOS 14.2, *)
+    private func syncProcesses(_ initialList: [AudioObjectID]? = nil) {
+        guard let processes = initialList ?? Self.audioProcesses() else {
+            setProcessRetry(true)
+            return
+        }
         let activeSet = Set(processes)
         for stale in processMap.keys where !activeSet.contains(stale) {
             if let entry = processMap.removeValue(forKey: stale) {
                 removeAudioListener(
-                    object: stale, selector: kAudioProcessPropertyIsRunningInput, id: entry.inputListenerID)
+                    object: stale, selector: kAudioProcessPropertyIsRunningInput, id: entry.input.listenerID)
                 removeAudioListener(
-                    object: stale, selector: kAudioProcessPropertyIsRunningOutput, id: entry.outputListenerID)
+                    object: stale, selector: kAudioProcessPropertyIsRunningOutput, id: entry.output.listenerID)
             }
         }
-        for process in processes where processMap[process] == nil {
-            let bundle = Self.bundleID(for: process)
-            let inputListenerID = queueState.meetings ? addProcessInputListener(for: process) : nil
-            let inputRunning = queueState.meetings && Self.readUInt32(process, kAudioProcessPropertyIsRunningInput) == 1
-            let outputListenerID = addAudioListener(
-                object: process,
-                selector: kAudioProcessPropertyIsRunningOutput,
-                handler: { [weak self] in
-                    guard let self, self.queueState.active, var entry = self.processMap[process] else { return }
-                    let running = Self.readUInt32(process, kAudioProcessPropertyIsRunningOutput) == 1
-                    var changed = entry.outputRunning != running
-                    entry.outputRunning = running
-                    if running && entry.bundleID == nil, let resolvedBundle = Self.bundleID(for: process) {
-                        entry.bundleID = resolvedBundle
-                        changed = true
-                    }
-                    if changed {
-                        self.processMap[process] = entry
-                        self.publish()
-                    }
-                }
-            )
-            let outputRunning = Self.readUInt32(process, kAudioProcessPropertyIsRunningOutput) == 1
-            processMap[process] = ProcessEntry(
-                bundleID: bundle,
-                inputRunning: inputRunning,
-                outputRunning: outputRunning,
-                inputListenerID: inputListenerID,
-                outputListenerID: outputListenerID
-            )
-        }
-    }
-
-    @available(macOS 14.2, *)
-    private func syncProcessInputListeners() {
-        for (process, var entry) in processMap {
+        var needsRetry = false
+        for process in processes {
+            var entry = processMap[process] ?? ProcessEntry()
+            let updateInput =
+                queueState.meetings
+                ? entry.input.needsRetry : entry.input.listenerID != nil || entry.input.running != nil
+            guard updateInput || entry.output.needsRetry else { continue }
             if queueState.meetings {
-                if entry.inputListenerID == nil {
-                    entry.inputListenerID = addProcessInputListener(for: process)
-                }
-                entry.inputRunning = Self.readUInt32(process, kAudioProcessPropertyIsRunningInput) == 1
+                refreshSignal(&entry.input, process: process, selector: kAudioProcessPropertyIsRunningInput)
             } else {
                 removeAudioListener(
-                    object: process, selector: kAudioProcessPropertyIsRunningInput, id: entry.inputListenerID)
-                entry.inputListenerID = nil
-                entry.inputRunning = false
+                    object: process, selector: kAudioProcessPropertyIsRunningInput, id: entry.input.listenerID)
+                entry.input = ProcessSignal()
+            }
+            refreshSignal(&entry.output, process: process, selector: kAudioProcessPropertyIsRunningOutput)
+            if entry.output.running == true && entry.bundleID == nil {
+                entry.bundleID = Self.bundleID(for: process)
+            }
+            if entry.output.needsRetry || (queueState.meetings && entry.input.needsRetry) {
+                needsRetry = true
             }
             processMap[process] = entry
         }
+        setProcessRetry(needsRetry)
     }
 
     private func syncFallbackDevices() {
@@ -838,10 +858,10 @@ private final class MediaSensor: @unchecked Sendable {
             next.cameraRunning = queueState.meetings && cameraMap.values.contains { $0.isRunning }
             if queueState.usesProcessList {
                 for entry in processMap.values {
-                    if queueState.meetings && entry.inputRunning {
+                    if queueState.meetings && entry.input.running == true {
                         next.microphoneRunning = true
                     }
-                    if entry.outputRunning, let bundleID = entry.bundleID {
+                    if entry.output.running == true, let bundleID = entry.bundleID {
                         next.outputBundleIDs.insert(bundleID)
                     }
                 }
@@ -864,6 +884,43 @@ private final class MediaSensor: @unchecked Sendable {
         }
         if let callback {
             Task { @MainActor in callback(next) }
+        }
+    }
+
+    static func smokeCheckProcessRetry() -> Bool {
+        guard #available(macOS 14.2, *) else { return true }
+        var input = ProcessSignal()
+        var output = ProcessSignal()
+        var registrations = 0
+        func register() -> Int? {
+            registrations += 1
+            return registrations < 3 ? nil : registrations
+        }
+        // Input registration fails twice. The call ends before registration recovers.
+        input.refresh(register: register, read: { 1 })
+        output.refresh(register: { 10 }, read: { 1 })
+        guard input.running == true, input.needsRetry, !output.needsRetry else { return false }
+        input.refresh(register: register, read: { 0 })
+        output.refresh(register: register, read: { 0 })
+        guard input.running == false, input.needsRetry, output.running == true, registrations == 2 else {
+            return false
+        }
+        // A failed read after subscribing must only retry the read.
+        input.refresh(register: register, read: { nil })
+        guard input.listenerID == 3, input.needsRetry else { return false }
+        input.refresh(register: register, read: { 1 })
+        guard !input.needsRetry, input.running == true, registrations == 3 else { return false }
+
+        let sensor = MediaSensor()
+        return sensor.queue.sync {
+            sensor.setProcessRetry(true)
+            guard let timer = sensor.processRetry else { return false }
+            sensor.setProcessRetry(true)
+            sensor.syncProcesses([])
+            guard timer.isCancelled, sensor.processRetry == nil else { return false }
+            sensor.setProcessRetry(true)
+            sensor.tearDownAudio()
+            return sensor.processRetry == nil
         }
     }
 
@@ -1442,6 +1499,7 @@ final class ActivityMonitor {
                 CGRect(x: 0, y: 24, width: 1920, height: 1056),
                 display: CGRect(x: 0, y: 0, width: 1920, height: 1080))
             && FrontmostAppCache.smokeCheck()
+            && MediaSensor.smokeCheckProcessRetry()
             && MediaSensor.smokeCheckGenerationFence()
             && MediaSensor.smokeCheckListenerRemoval()
             && AVCaptureDevice.authorizationStatus(for: .video) == cameraPermission

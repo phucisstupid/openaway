@@ -46,7 +46,8 @@ run loop's `.common` mode:
   browser heartbeat, or screen-time sample).
 - **1 Hz second-aligned countdown ticks** (with coalescing tolerance) only during
   active breaks or while the menu bar countdown is enabled or the visible General
-  page is showing the overview.
+  page, open menu, hover tooltip or VoiceOver needs live time. An ordinary wellness
+  overlay keeps those ticks running until its separately scheduled expiry.
 - **Short-interval ticks** (0.25–0.5 s) only during the five-second warning or
   three-second idle gate, and a 1.5-second idle-return check while waiting for
   input after an idle pause.
@@ -60,7 +61,8 @@ clock, and workspace notifications. Day or calendar changes still refresh
 Activity while paused. It converts system conditions into pause reasons,
 with system/display sleep, screen lock, an explicit stop, a manual pause, and
 weekly work hours taking priority over activity-based pauses and idle detection.
-Idle detection is disabled during rest. During focus, the app remembers idle
+Idle detection and idle-reset checks stay disabled during rest, including a
+paused rest. A timed pause still wakes at its resume deadline. During focus, the app remembers idle
 time even when a meeting or screen lock takes priority. System and display sleep
 also count as away when idle pausing is enabled. An interrupted break resumes
 with its remaining time.
@@ -142,6 +144,9 @@ holdover without requesting microphone or camera permission), and caches the
 current/previous foreground application (`FrontmostAppCache`) and display geometry
 (`DisplayBoundsCache`) from workspace activation, termination, display, and Space
 notifications to avoid repeated LaunchServices XPC and Quartz queries on timer ticks.
+On macOS 14.2 and later, a failed process listener or property read arms one
+shared two-second retry timer on the media queue. Retries refresh missing signals
+and leave healthy subscriptions in place. Recovery or teardown cancels the timer.
 Games are recognized using the foreground app's bundle
 category (memoized per app URL). Each selected app can pause breaks whenever it is in front, or only
 while its visible window fills a display. The full-screen check uses Quartz
@@ -218,6 +223,9 @@ recent records for the selected local day, including records restored out of ord
 Focused screen time is opt-in and uses the same idle timing metadata as the timer. It counts
 focus and the advance warning while recent input activity is present, and pauses
 during previews, breaks, automatic or manual pauses, and when reminders are off.
+If a sample crosses 120 seconds of inactivity, only the portion ending at that
+cutoff counts, even when the callback arrives after midnight. The first sample
+on return never fills in time spent away.
 App names and durations are collected only when explicitly enabled, with
 `FrontmostAppCache` attributing elapsed time to the outgoing app on application
 switches. The tracker mutates `ScreenTimeLog` days in place,
@@ -230,7 +238,9 @@ existing snapshot fails, ordinary saves leave the file untouched until the user
 explicitly clears history. Older unmarked buckets without time-zone metadata
 map to the nearest UTC midnight with collisions merged, and older hourly records
 combine into day totals. App and website totals carry forward. Reset to Defaults
-preserves screen time and break records. The confirmed Clear History action deletes both sets of records.
+preserves screen time and break records. Clear History closes the pending interval
+before deleting both sets of records, preserving wellness timers and preventing
+the next sample or application exit from restoring time before confirmation.
 
 ## Native presentation
 
@@ -500,6 +510,9 @@ of the active tab in a focused regular browser window (falling back to
 with a `changedAt` timestamp so multiple profiles resolve to the latest focused
 change. Wink matches the report
 to the current foreground browser and aggregates eligible focused time per domain.
+After a directory change, Wink indexes report files for all browsers in one pass,
+sharing the scan with periodic cleanup. It decodes reports only for the requested
+browser and rechecks the three-second freshness limit on every lookup.
 It stores no URLs, paths, page titles, or page content. Website totals follow the
 same retention and confirmed history deletion as other Activity data.
 
