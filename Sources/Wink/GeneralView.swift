@@ -6,14 +6,12 @@ struct GeneralView: View {
         let breakIntervalMinutes: Int
         let launchAtLogin: Bool
         let launchAtLoginError: String?
-        let settingsRevision: UInt64
 
         @MainActor init(_ model: AppModel) {
             breakDurationSeconds = model.settings.breakDurationSeconds
             breakIntervalMinutes = model.settings.breakIntervalMinutes
             launchAtLogin = model.settings.launchAtLogin
             launchAtLoginError = model.launchAtLoginError
-            settingsRevision = model.settingsRevision
         }
     }
 

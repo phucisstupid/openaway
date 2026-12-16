@@ -281,9 +281,10 @@ struct ScheduleUsage: Codable {
             handledPlans = pairs.values
         } else if let keyed = try? values.decodeIfPresent(LossyDictionary<Date>.self, forKey: .handledPlans) {
             handledPlans = Dictionary(
-                uniqueKeysWithValues: keyed.values.compactMap { key, value in
+                keyed.values.compactMap { key, value in
                     UUID(uuidString: key).map { ($0, value) }
-                })
+                },
+                uniquingKeysWith: max)
         }
     }
 
@@ -307,6 +308,20 @@ struct ScheduleUsage: Codable {
         let roundTripData = try? JSONEncoder().encode(decoded)
         guard let roundTripData, let restored = try? JSONDecoder().decode(ScheduleUsage.self, from: roundTripData),
             restored.daily?.snoozes == 2, restored.handledPlans[keptID] == decoded.handledPlans[keptID]
+        else { return false }
+        let legacyCaseJSON = """
+            {
+              "handledPlans": {
+                "\(keptID.uuidString.lowercased())": 1000,
+                "\(keptID.uuidString.uppercased())": 2000,
+                "not-a-uuid": 3000
+              }
+            }
+            """
+        guard
+            let legacy = try? JSONDecoder().decode(ScheduleUsage.self, from: Data(legacyCaseJSON.utf8)),
+            legacy.handledPlans.count == 1,
+            legacy.handledPlans[keptID] == Date(timeIntervalSinceReferenceDate: 2000)
         else { return false }
         return true
     }

@@ -16,7 +16,6 @@ struct ExperienceView: View {
         let breakTheme: String
         let breakImagePath: String?
         let breakImageName: String?
-        let breakImageBlurRadius: Double
         let hasBreakImage: Bool
         let breakImageError: String?
         let isPreviewing: Bool
@@ -34,7 +33,6 @@ struct ExperienceView: View {
             breakTheme = model.settings.breakTheme
             breakImagePath = model.settings.breakImagePath
             breakImageName = model.settings.breakImageName
-            breakImageBlurRadius = model.settings.breakImageBlurRadius
             hasBreakImage = model.breakImage != nil
             breakImageError = model.breakImageError
             isPreviewing = model.isPreviewing
@@ -95,7 +93,9 @@ struct ExperienceView: View {
             longMessageDraft = model.settings.breakPresentation.longBreakMessage
         }
         .onDisappear {
-            if let focusedMessage, model.settingsResetCount == lastResetCount { saveMessage(focusedMessage) }
+            if let active = focusedMessage ?? messageFocus, model.settingsResetCount == lastResetCount {
+                saveMessage(active)
+            }
         }
         .onChange(of: messageFocus) { current in
             if let focusedMessage, model.settingsResetCount == lastResetCount { saveMessage(focusedMessage) }
@@ -135,7 +135,9 @@ struct ExperienceView: View {
                     if model.isPreviewing {
                         model.closePreview()
                     } else {
-                        if let focusedMessage { saveMessage(focusedMessage) }
+                        if let active = focusedMessage ?? messageFocus, model.settingsResetCount == lastResetCount {
+                            saveMessage(active)
+                        }
                         model.previewBreak(kind: previewKind)
                     }
                 } label: {
@@ -244,33 +246,52 @@ struct ExperienceView: View {
                 Text(error).font(.caption).foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            LabeledContent("Image blur") {
-                HStack {
-                    Text("None").font(.caption).foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
-                    Slider(value: model.settingsBinding(\.breakImageBlurRadius), in: 0...80)
-                        .accessibilityLabel("Image blur")
-                        .accessibilityValue(
-                            "\(state.breakImageBlurRadius.formatted(.number.precision(.fractionLength(0)))) points"
-                        )
-                    Text("Strong").font(.caption).foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
-                }
-                .frame(maxWidth: 220)
-            }
-            .accessibilityElement(children: .contain)
-            .disabled(!state.hasBreakImage)
+            BreakImageBlurControl(model: model)
+                .disabled(!state.hasBreakImage)
         }
         .disabled(!usesPicture)
     }
 
     private func saveMessage(_ kind: BreakKind) {
         if kind == .short {
+            guard messageDraft != model.settings.breakMessage else { return }
             model.settings.breakMessage = messageDraft
             messageDraft = model.settings.breakMessage
         } else {
+            guard longMessageDraft != model.settings.breakPresentation.longBreakMessage else { return }
             model.settings.breakPresentation.longBreakMessage = longMessageDraft
             longMessageDraft = model.settings.breakPresentation.longBreakMessage
         }
+    }
+}
+
+private struct BreakImageBlurControl: View {
+    let model: AppModel
+    @StateObject private var blurObserver: ModelSliceObserver<Double>
+
+    init(model: AppModel) {
+        self.model = model
+        _blurObserver = StateObject(wrappedValue: ModelSliceObserver(model) { $0.settings.breakImageBlurRadius })
+    }
+
+    var body: some View {
+        let blurRadius = blurObserver.state
+        LabeledContent("Image blur") {
+            HStack {
+                Text("None").font(.caption).foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                Slider(value: model.settingsBinding(\.breakImageBlurRadius), in: 0...80)
+                    .accessibilityLabel("Image blur")
+                    .accessibilityValue(
+                        blurRadius == 0
+                            ? "None"
+                            : "\(blurRadius.formatted(.number.precision(.fractionLength(0)))) points"
+                    )
+                Text("Strong").font(.caption).foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
+            .frame(maxWidth: 220)
+        }
+        .accessibilityElement(children: .contain)
     }
 }
