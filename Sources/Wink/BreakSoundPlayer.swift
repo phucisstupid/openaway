@@ -47,11 +47,22 @@ final class BreakSoundPlayer: NSObject, NSSoundDelegate {
     }
 
     nonisolated func sound(_ sound: NSSound, didFinishPlaying flag: Bool) {
-        MainActor.assumeIsolated {
-            if currentSound === sound {
-                sound.delegate = nil
-                currentSound = nil
+        let finishedID = ObjectIdentifier(sound)
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                clearFinishedSound(id: finishedID)
             }
+        } else {
+            Task { @MainActor [weak self] in
+                self?.clearFinishedSound(id: finishedID)
+            }
+        }
+    }
+
+    private func clearFinishedSound(id: ObjectIdentifier) {
+        if let current = currentSound, ObjectIdentifier(current) == id {
+            current.delegate = nil
+            currentSound = nil
         }
     }
 
@@ -119,7 +130,12 @@ final class BreakSoundPlayer: NSObject, NSSoundDelegate {
             player.play(.start, settings: silent)
             guard player.currentSound == nil else { return false }
             player.removeCustomSound(.start)
-            return player.loadCustomSound(.start) == nil
+            guard player.loadCustomSound(.start) == nil else { return false }
+            let symlinkSound = player.path(for: .end)
+            try FileManager.default.createSymbolicLink(at: symlinkSound, withDestinationURL: source)
+            let rejectsSymlink = player.loadCustomSound(.end) == nil
+            player.removeCustomSound(.end)
+            return rejectsSymlink
         } catch {
             return false
         }
@@ -127,8 +143,8 @@ final class BreakSoundPlayer: NSObject, NSSoundDelegate {
 
     private func loadCustomSound(_ stage: BreakSoundStage) -> NSSound? {
         let url = path(for: stage)
-        guard let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-            info.isRegularFile == true, let size = info.fileSize,
+        guard let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+            info.isRegularFile == true, info.isSymbolicLink != true, let size = info.fileSize,
             0 < size, size <= Self.maximumFileSize
         else { return nil }
         if let referenced = NSSound(contentsOf: url, byReference: true) {

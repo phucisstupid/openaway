@@ -99,7 +99,7 @@ struct ScheduleView: View {
             Toggle(
                 "Strict Lockout",
                 isOn: Binding {
-                    model.settings.breakPresentation.strictLockoutEnabled
+                    confirmingStrictLockout || model.settings.breakPresentation.strictLockoutEnabled
                 } set: { enabled in
                     if enabled {
                         confirmingStrictLockout = true

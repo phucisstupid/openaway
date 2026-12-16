@@ -19,7 +19,8 @@ public struct ScreenTimeLog: Codable, Sendable {
         public init(from decoder: Decoder) throws {
             let values = try decoder.container(keyedBy: CodingKeys.self)
             let id = try values.decode(String.self, forKey: .id)
-            let name = (try? values.decodeIfPresent(String.self, forKey: .name)) ?? id
+            let rawName = try? values.decodeIfPresent(String.self, forKey: .name)
+            let name = (rawName?.isEmpty == false) ? rawName! : id
             let seconds = (try? values.decodeIfPresent(TimeInterval.self, forKey: .seconds)) ?? 0
             self.init(id: id, name: name, seconds: seconds)
         }
@@ -64,20 +65,24 @@ public struct ScreenTimeLog: Codable, Sendable {
         }
 
         fileprivate mutating func record(
-            seconds: TimeInterval, application: (id: String, name: String)?, website: String?
+            seconds: TimeInterval,
+            application: (id: String, name: String)?,
+            website: (hostname: String, seconds: TimeInterval)?
         ) {
             total += seconds
             if let application {
                 if let index = applications.index(forKey: application.id) {
-                    applications.values[index].name = application.name
+                    if !application.name.isEmpty {
+                        applications.values[index].name = application.name
+                    }
                     applications.values[index].seconds += seconds
                 } else {
-                    applications[application.id] = Application(
-                        id: application.id, name: application.name, seconds: seconds)
+                    let name = application.name.isEmpty ? application.id : application.name
+                    applications[application.id] = Application(id: application.id, name: name, seconds: seconds)
                 }
             }
-            if let website {
-                recordWebsite(website, seconds: seconds)
+            if let website, website.seconds > 0 {
+                recordWebsite(website.hostname, seconds: website.seconds)
             }
         }
 
@@ -119,10 +124,13 @@ public struct ScreenTimeLog: Codable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        let decoded = (try? values.decodeIfPresent(LossyPairDictionary<Date, Day>.self, forKey: .days))?.values ?? [:]
-        let format = try? values.decodeIfPresent(String.self, forKey: .dayKeyFormat)
+        let decoded = try values.decode(LossyPairDictionary<Date, Day>.self, forKey: .days).values
+        let format = try values.decodeIfPresent(String.self, forKey: .dayKeyFormat)
         if format == Self.civilDayKeyFormat {
             days = decoded
+        } else if let format {
+            throw DecodingError.dataCorruptedError(
+                forKey: .dayKeyFormat, in: values, debugDescription: "Unsupported dayKeyFormat: \(format)")
         } else {
             days = decoded.sorted { $0.key < $1.key }.reduce(into: [:]) { migrated, entry in
                 guard let key = Self.legacyDayKey(for: entry.key) else { return }
@@ -145,17 +153,38 @@ public struct ScreenTimeLog: Codable, Sendable {
 
     public mutating func record(
         from start: Date, to end: Date, application: (id: String, name: String)?, website: String? = nil,
+        websiteSince: Date? = nil,
         calendar: Calendar
     ) {
-        guard start < end else { return }
-        let website = website.flatMap(BrowserDomain.normalize)
+        guard start < end,
+            start.timeIntervalSinceReferenceDate.isFinite,
+            end.timeIntervalSinceReferenceDate.isFinite
+        else { return }
+        let normalizedWebsite = website.flatMap(BrowserDomain.normalize)
+        let websiteStart: Date? =
+            if normalizedWebsite != nil {
+                if let websiteSince {
+                    websiteSince.timeIntervalSinceReferenceDate.isFinite && websiteSince < end
+                        ? max(start, websiteSince) : nil
+                } else {
+                    start
+                }
+            } else {
+                nil
+            }
         var cursor = start
         while cursor < end, let day = calendar.dateInterval(of: .day, for: cursor) {
             let stop = min(end, day.end)
             let seconds = stop.timeIntervalSince(cursor)
             guard seconds > 0 else { break }
             let key = Self.dayKey(for: day.start, calendar: calendar)
-            days[key, default: Day()].record(seconds: seconds, application: application, website: website)
+            let websiteChunk: (hostname: String, seconds: TimeInterval)? =
+                if let normalizedWebsite, let websiteStart, websiteStart < stop {
+                    (normalizedWebsite, stop.timeIntervalSince(max(cursor, websiteStart)))
+                } else {
+                    nil
+                }
+            days[key, default: Day()].record(seconds: seconds, application: application, website: websiteChunk)
             cursor = stop
         }
     }

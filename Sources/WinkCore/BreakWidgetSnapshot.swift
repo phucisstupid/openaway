@@ -22,7 +22,11 @@ public struct BreakWidgetSnapshot: Codable, Equatable, Sendable {
 
     public init(status: Status, deadline: Date? = nil) {
         self.status = status
-        self.deadline = status.showsCountdown ? deadline : nil
+        if status.showsCountdown, let deadline, deadline.timeIntervalSinceReferenceDate.isFinite {
+            self.deadline = deadline
+        } else {
+            self.deadline = nil
+        }
     }
 
     private enum CodingKeys: String, CodingKey {

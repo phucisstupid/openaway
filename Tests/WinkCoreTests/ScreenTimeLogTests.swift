@@ -316,4 +316,201 @@ final class ScreenTimeLogTests: XCTestCase {
             XCTAssertEqual(june16.websites, ["docs.example.org": 45])
         }
     }
+
+    func testInvalidDaysContainerOrUnsupportedFormatThrowsToPreserveDiskFile() throws {
+        let invalidPayloads = [
+            "{}",
+            #"{"days":null}"#,
+            #"{"days":"corrupt"}"#,
+            #"{"days":{}}"#,
+            #"{"dayKeyFormat":"futureV2","days":[]}"#,
+            #"{"dayKeyFormat":"","days":[]}"#,
+            #"{"dayKeyFormat":123,"days":[]}"#,
+        ]
+        for payload in invalidPayloads {
+            XCTAssertThrowsError(try JSONDecoder().decode(ScreenTimeLog.self, from: Data(payload.utf8)), payload)
+        }
+
+        let emptyCurrent = try JSONDecoder().decode(
+            ScreenTimeLog.self, from: Data(#"{"dayKeyFormat":"utcCalendarDay","days":[]}"#.utf8))
+        XCTAssertTrue(emptyCurrent.isEmpty)
+        let emptyLegacy = try JSONDecoder().decode(ScreenTimeLog.self, from: Data(#"{"days":[]}"#.utf8))
+        XCTAssertTrue(emptyLegacy.isEmpty)
+    }
+
+    func testRecordingEmptyApplicationNamePreservesSavedNameOrFallsBackToID() {
+        let start = dayDate(2026, 6, 15, hour: 9, in: calendar)
+        var log = ScreenTimeLog()
+        log.record(
+            from: start, to: start.addingTimeInterval(60),
+            application: ("org.example.Notes", "Notes"), calendar: calendar)
+        log.record(
+            from: start.addingTimeInterval(60), to: start.addingTimeInterval(90),
+            application: ("org.example.Notes", ""), calendar: calendar)
+        log.record(
+            from: start.addingTimeInterval(90), to: start.addingTimeInterval(135),
+            application: ("org.example.Unnamed", ""), calendar: calendar)
+
+        let day = log.day(containing: start, calendar: calendar)
+        XCTAssertEqual(day.applications["org.example.Notes"]?.name, "Notes")
+        XCTAssertEqual(day.applications["org.example.Notes"]?.seconds, 90)
+        XCTAssertEqual(day.applications["org.example.Unnamed"]?.name, "org.example.Unnamed")
+        XCTAssertEqual(day.applications["org.example.Unnamed"]?.seconds, 45)
+    }
+
+    func testMidnightDSTAndNonGregorianCalendarsBucketCivilDaysConsistently() throws {
+        let havana = makeCalendar(timeZone: try XCTUnwrap(TimeZone(identifier: "America/Havana")))
+        let march7Late = dayDate(2026, 3, 7, hour: 23, minute: 30, in: havana)
+        var havanaLog = ScreenTimeLog()
+        havanaLog.record(
+            from: march7Late, to: march7Late.addingTimeInterval(3_600), application: nil, calendar: havana)
+        XCTAssertEqual(havanaLog.day(containing: dayDate(2026, 3, 7, in: calendar), calendar: calendar).total, 1_800)
+        XCTAssertEqual(havanaLog.day(containing: dayDate(2026, 3, 8, in: calendar), calendar: calendar).total, 1_800)
+
+        let santiago = makeCalendar(timeZone: try XCTUnwrap(TimeZone(identifier: "America/Santiago")))
+        let apr4 = santiago.startOfDay(for: dayDate(2026, 4, 4, hour: 12, in: santiago))
+        let apr5 = santiago.startOfDay(for: dayDate(2026, 4, 5, hour: 12, in: santiago))
+        let expectedSantiagoSeconds = apr5.timeIntervalSince(apr4)
+        var santiagoLog = ScreenTimeLog()
+        santiagoLog.record(from: apr4, to: apr5, application: nil, calendar: santiago)
+        XCTAssertEqual(
+            santiagoLog.day(containing: dayDate(2026, 4, 4, in: calendar), calendar: calendar).total,
+            expectedSantiagoSeconds)
+        XCTAssertEqual(santiagoLog.day(containing: dayDate(2026, 4, 5, in: calendar), calendar: calendar).total, 0)
+
+        let nyZone = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+        let sampleStart = dayDate(2026, 6, 15, hour: 23, minute: 50, in: makeCalendar(timeZone: nyZone))
+        for identifier in [Calendar.Identifier.japanese, .hebrew, .chinese] {
+            var nonGregorian = Calendar(identifier: identifier)
+            nonGregorian.timeZone = nyZone
+            var log = ScreenTimeLog()
+            log.record(
+                from: sampleStart, to: sampleStart.addingTimeInterval(1_200), application: nil, calendar: nonGregorian)
+            XCTAssertEqual(log.day(containing: sampleStart, calendar: nonGregorian).total, 600)
+            XCTAssertEqual(
+                log.day(containing: sampleStart.addingTimeInterval(900), calendar: nonGregorian).total, 600)
+            XCTAssertEqual(log.day(containing: dayDate(2026, 6, 15, in: calendar), calendar: calendar).total, 600)
+            XCTAssertEqual(log.day(containing: dayDate(2026, 6, 16, in: calendar), calendar: calendar).total, 600)
+        }
+    }
+
+    func testWebsiteSinceAttributesOnlyOverlapWhilePreservingTotalAndAppTime() throws {
+        let base = dayDate(2026, 6, 15, hour: 10, in: calendar)
+        var log = ScreenTimeLog()
+
+        // 1. Delayed idle-cutoff sample [t-10, t-5], tab opened at t-6 -> 5s total+app, 1s website.
+        log.record(
+            from: base.addingTimeInterval(-10), to: base.addingTimeInterval(-5),
+            application: ("com.google.Chrome", "Google Chrome"), website: "delayed.example",
+            websiteSince: base.addingTimeInterval(-6), calendar: calendar)
+
+        // 2. Non-idle mid-sample switch [t, t+5], tab opened at t+2 -> 5s total+app, 3s website.
+        log.record(
+            from: base, to: base.addingTimeInterval(5),
+            application: ("com.google.Chrome", "Google Chrome"), website: "mid.example",
+            websiteSince: base.addingTimeInterval(2), calendar: calendar)
+
+        // 3. Tab opened before sample start [t+5, t+10], changedAt = t-20 -> full 5s website.
+        log.record(
+            from: base.addingTimeInterval(5), to: base.addingTimeInterval(10),
+            application: ("com.google.Chrome", "Google Chrome"), website: "earlier.example",
+            websiteSince: base.addingTimeInterval(-20), calendar: calendar)
+
+        // 4. Tab opened at or after end [t+10, t+15] -> 5s total+app, 0s website.
+        log.record(
+            from: base.addingTimeInterval(10), to: base.addingTimeInterval(15),
+            application: ("com.google.Chrome", "Google Chrome"), website: "at-end.example",
+            websiteSince: base.addingTimeInterval(15), calendar: calendar)
+        log.record(
+            from: base.addingTimeInterval(15), to: base.addingTimeInterval(20),
+            application: ("com.google.Chrome", "Google Chrome"), website: "after-end.example",
+            websiteSince: base.addingTimeInterval(25), calendar: calendar)
+
+        // 5. Legacy nil websiteSince attributes the full interval.
+        log.record(
+            from: base.addingTimeInterval(20), to: base.addingTimeInterval(25),
+            application: ("com.google.Chrome", "Google Chrome"), website: "legacy.example",
+            websiteSince: nil, calendar: calendar)
+
+        // 6. Non-finite websiteSince drops website without corrupting total or app seconds.
+        log.record(
+            from: base.addingTimeInterval(25), to: base.addingTimeInterval(30),
+            application: ("com.google.Chrome", "Google Chrome"), website: "nan.example",
+            websiteSince: Date(timeIntervalSinceReferenceDate: .nan), calendar: calendar)
+
+        let day = log.day(containing: base, calendar: calendar)
+        XCTAssertEqual(day.total, 35, accuracy: 0.001)
+        XCTAssertEqual(day.applications["com.google.Chrome"]?.seconds ?? 0, 35, accuracy: 0.001)
+        XCTAssertEqual(day.websites["delayed.example"] ?? 0, 1, accuracy: 0.001)
+        XCTAssertEqual(day.websites["mid.example"] ?? 0, 3, accuracy: 0.001)
+        XCTAssertEqual(day.websites["earlier.example"] ?? 0, 5, accuracy: 0.001)
+        XCTAssertNil(day.websites["at-end.example"])
+        XCTAssertNil(day.websites["after-end.example"])
+        XCTAssertEqual(day.websites["legacy.example"] ?? 0, 5, accuracy: 0.001)
+        XCTAssertNil(day.websites["nan.example"])
+    }
+
+    func testWebsiteSinceSplitsAcrossMidnightAndOmitsEmptyWebsiteMap() throws {
+        let midnight = dayDate(2026, 6, 16, hour: 0, in: calendar)
+
+        // Case A: websiteSince before midnight (M-3 in [M-10, M+10]).
+        var beforeMidnightLog = ScreenTimeLog()
+        beforeMidnightLog.record(
+            from: midnight.addingTimeInterval(-10), to: midnight.addingTimeInterval(10),
+            application: ("com.google.Chrome", "Google Chrome"), website: "cross.example",
+            websiteSince: midnight.addingTimeInterval(-3), calendar: calendar)
+        let d1A = beforeMidnightLog.day(containing: midnight.addingTimeInterval(-1), calendar: calendar)
+        let d2A = beforeMidnightLog.day(containing: midnight, calendar: calendar)
+        XCTAssertEqual(d1A.total, 10, accuracy: 0.001)
+        XCTAssertEqual(d1A.applications["com.google.Chrome"]?.seconds ?? 0, 10, accuracy: 0.001)
+        XCTAssertEqual(d1A.websites["cross.example"] ?? 0, 3, accuracy: 0.001)
+        XCTAssertEqual(d2A.total, 10, accuracy: 0.001)
+        XCTAssertEqual(d2A.websites["cross.example"] ?? 0, 10, accuracy: 0.001)
+
+        // Case B: websiteSince at exact midnight (M in [M-10, M+10]) -> Day 1 has no websiteSeconds key.
+        var atMidnightLog = ScreenTimeLog()
+        atMidnightLog.record(
+            from: midnight.addingTimeInterval(-10), to: midnight.addingTimeInterval(10),
+            application: ("com.google.Chrome", "Google Chrome"), website: "exact.example",
+            websiteSince: midnight, calendar: calendar)
+        let d1B = atMidnightLog.day(containing: midnight.addingTimeInterval(-1), calendar: calendar)
+        let d2B = atMidnightLog.day(containing: midnight, calendar: calendar)
+        XCTAssertEqual(d1B.total, 10, accuracy: 0.001)
+        XCTAssertTrue(d1B.websites.isEmpty)
+        XCTAssertEqual(d2B.total, 10, accuracy: 0.001)
+        XCTAssertEqual(d2B.websites["exact.example"] ?? 0, 10, accuracy: 0.001)
+
+        // Case C: websiteSince after midnight (M+4 in [M-10, M+10]) -> Day 1 has 0s website, Day 2 has 6s.
+        var afterMidnightLog = ScreenTimeLog()
+        afterMidnightLog.record(
+            from: midnight.addingTimeInterval(-10), to: midnight.addingTimeInterval(10),
+            application: ("com.google.Chrome", "Google Chrome"), website: "after.example",
+            websiteSince: midnight.addingTimeInterval(4), calendar: calendar)
+        let d1C = afterMidnightLog.day(containing: midnight.addingTimeInterval(-1), calendar: calendar)
+        let d2C = afterMidnightLog.day(containing: midnight, calendar: calendar)
+        XCTAssertEqual(d1C.total, 10, accuracy: 0.001)
+        XCTAssertTrue(d1C.websites.isEmpty)
+        XCTAssertEqual(d2C.total, 10, accuracy: 0.001)
+        XCTAssertEqual(d2C.websites["after.example"] ?? 0, 6, accuracy: 0.001)
+
+        // Case D: websiteSince >= end leaves websiteSeconds omitted from encoded JSON.
+        var noSiteLog = ScreenTimeLog()
+        noSiteLog.record(
+            from: midnight, to: midnight.addingTimeInterval(10),
+            application: nil, website: "ignored.example",
+            websiteSince: midnight.addingTimeInterval(10), calendar: calendar)
+        let encoded = String(decoding: try JSONEncoder().encode(noSiteLog), as: UTF8.self)
+        XCTAssertFalse(encoded.contains("websiteSeconds"))
+    }
+
+    func testDecodingApplicationWithEmptyNameFallsBackToID() throws {
+        let start = Date(timeIntervalSinceReferenceDate: 0)
+        let data = Data(
+            #"{"dayKeyFormat":"utcCalendarDay","days":[0,{"total":30,"applications":{"org.example.Blank":{"id":"org.example.Blank","name":"","seconds":30}}}]}"#
+                .utf8)
+        let decoded = try JSONDecoder().decode(ScreenTimeLog.self, from: data)
+        let app = decoded.day(containing: start, calendar: calendar).applications["org.example.Blank"]
+        XCTAssertEqual(app?.name, "org.example.Blank")
+        XCTAssertEqual(app?.seconds, 30)
+    }
 }

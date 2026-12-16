@@ -7,23 +7,30 @@ struct WellnessView: View {
         let blinkIntervalMinutes: Int
         let postureReminderEnabled: Bool
         let postureIntervalMinutes: Int
-        let wellnessPresentation: WellnessPresentationSettings
+        let followsPointer: Bool
+        let blinkAppearance: WellnessReminderAppearance
+        let postureAppearance: WellnessReminderAppearance
+        let blinkTone: CustomWellnessReminder.Tone
+        let postureTone: CustomWellnessReminder.Tone
         let keepWellnessReminders: Bool
         let hasCustomWellnessSound: Bool
         let previewUnavailable: Bool
-        let settingsRevision: UInt64
 
         @MainActor init(_ model: AppModel) {
             let settings = model.settings
+            let presentation = settings.wellnessPresentation
             blinkReminderEnabled = settings.blinkReminderEnabled
             blinkIntervalMinutes = settings.blinkIntervalMinutes
             postureReminderEnabled = settings.postureReminderEnabled
             postureIntervalMinutes = settings.postureIntervalMinutes
-            wellnessPresentation = settings.wellnessPresentation
+            followsPointer = presentation.followsPointer
+            blinkAppearance = presentation.blink
+            postureAppearance = presentation.posture
+            blinkTone = presentation.blinkTone
+            postureTone = presentation.postureTone
             keepWellnessReminders = settings.adaptivePause.keepWellnessReminders
             hasCustomWellnessSound = settings.customWellnessReminders.contains { $0.tone != .none }
             previewUnavailable = model.isQuietForRecording || model.isPreviewing || model.engine.phase == .resting
-            settingsRevision = model.settingsRevision
         }
     }
 
@@ -37,7 +44,7 @@ struct WellnessView: View {
 
     var body: some View {
         let state = observer.state
-        let followsPointer = state.wellnessPresentation.followsPointer
+        let followsPointer = state.followsPointer
         Form {
             Section {
                 Toggle("Follow pointer", isOn: model.settingsBinding(\.wellnessPresentation.followsPointer))
@@ -67,19 +74,36 @@ struct WellnessView: View {
                 Toggle(
                     "Keep reminders on during automatic pauses",
                     isOn: model.settingsBinding(\.adaptivePause.keepWellnessReminders))
-                VolumePreference(
-                    title: "Sound volume", accessibilityLabel: "Wellness reminder volume",
-                    value: model.settingsBinding(\.wellnessPresentation.volume)
-                )
-                .disabled(!hasWellnessSound)
+                WellnessVolumeRow(model: model)
+                    .disabled(!hasWellnessSound)
             }
         }
     }
 
     private var hasWellnessSound: Bool {
         let state = observer.state
-        return state.wellnessPresentation.blinkTone != .none || state.wellnessPresentation.postureTone != .none
-            || state.hasCustomWellnessSound
+        return state.blinkTone != .none || state.postureTone != .none || state.hasCustomWellnessSound
+    }
+}
+
+private struct WellnessVolumeRow: View {
+    let model: AppModel
+    @StateObject private var volumeObserver: ModelSliceObserver<Double>
+
+    init(model: AppModel) {
+        self.model = model
+        _volumeObserver = StateObject(
+            wrappedValue: ModelSliceObserver(model) { $0.settings.wellnessPresentation.volume })
+    }
+
+    var body: some View {
+        let _ = volumeObserver.state
+        VolumePreference(
+            title: "Sound volume", accessibilityLabel: "Wellness reminder volume",
+            value: model.settingsBinding(\.wellnessPresentation.volume),
+            onEditingChanged: { model.setSliderEditing($0) }
+        )
+        .onDisappear { model.setSliderEditing(false) }
     }
 }
 

@@ -3,6 +3,10 @@ import Carbon
 import SwiftUI
 import WinkCore
 
+extension Notification.Name {
+    static let winkCommitDashboardEditing = Notification.Name("org.wink.Wink.commitDashboardEditing")
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
     private struct StatusWidthKey: Hashable {
@@ -13,6 +17,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private(set) var model: AppModel!
     private var statusItem: NSStatusItem?
     private var statusSymbol: String?
+    private var statusSymbolImages: [String: NSImage] = [:]
     private var statusMenuIsOpen = false
     private var openMenuStatusTitle: String?
     private var statusTrackingArea: NSTrackingArea?
@@ -41,6 +46,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private var reminderPresented = false
     private var reminderFadeTimer: Timer?
     private var reminderPointerTimer: Timer?
+    private var lastTrackedPointer: NSPoint?
+    private var lastTrackedReminderSize: NSSize?
     private var reminderPointerLocation: () -> NSPoint = { NSEvent.mouseLocation }
     private var reminderLayoutKind: ReminderKind?
     private var reminderLayoutHeadsUpTitle: String?
@@ -51,10 +58,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         width: ViewSpacing.standardDistance(along: .horizontal),
         height: ViewSpacing.standardDistance(along: .vertical))
     private var isRecordingShortcut = false
+    private var lastKnownCalendarAccess = false
     private lazy var globalShortcuts = GlobalShortcuts { [weak self] in self?.performShortcut($0) }
     private static let strictPresentationOptions: NSApplication.PresentationOptions = [
         .hideDock, .hideMenuBar, .disableProcessSwitching, .disableHideApplication,
     ]
+    static let dashboardDefaultWidth: CGFloat = 740
+    static let dashboardDefaultHeight: CGFloat = 780
+    static let dashboardMinHeight: CGFloat = 500
+    static let dashboardFrameAutosaveName = "WinkDashboardExpanded"
 
     var isStatusMenuOpen: Bool { statusMenuIsOpen }
     var hasLoadedDashboardContent: Bool { dashboard?.contentViewController != nil }
@@ -81,6 +93,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         refreshGlobalShortcuts()
         installObservers()
         applyAppearance()
+        lastKnownCalendarAccess = CalendarPauseMonitor.hasAccess
         model.begin()
         if interactiveSmoke {
             model.selectedPage = "general"
@@ -105,6 +118,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     func applicationDidBecomeActive(_ notification: Notification) {
         model?.refreshBrowserBridge()
+        let hasCalendarAccess = CalendarPauseMonitor.hasAccess
+        let calendarAccessChanged = hasCalendarAccess != lastKnownCalendarAccess
+        lastKnownCalendarAccess = hasCalendarAccess
+        if calendarAccessChanged, model?.settings.adaptivePause.pauseForCalendar == true {
+            model?.handleMonitorChange()
+        }
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -155,16 +174,121 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     func endDashboardEditing() {
+        NotificationCenter.default.post(name: .winkCommitDashboardEditing, object: nil)
+        model?.setSliderEditing(false)
         dashboard?.endFieldEditing()
+    }
+
+    static func parseSavedWindowFrame(_ descriptor: String?) -> NSRect? {
+        guard let descriptor else { return nil }
+        let parts = descriptor.split(whereSeparator: \.isWhitespace)
+        guard parts.count >= 4,
+            let x = Double(parts[0]), let y = Double(parts[1]),
+            let width = Double(parts[2]), let height = Double(parts[3]),
+            x.isFinite, y.isFinite, width.isFinite, height.isFinite,
+            width > 0, height > 0
+        else { return nil }
+        return NSRect(x: x, y: y, width: width, height: height)
+    }
+
+    private static func normalizedSavedDashboardFrame(_ descriptor: String?) -> NSRect? {
+        guard let saved = parseSavedWindowFrame(descriptor) else { return nil }
+        return NSRect(
+            x: saved.origin.x,
+            y: saved.origin.y,
+            width: max(dashboardDefaultWidth, saved.width),
+            height: max(dashboardMinHeight, saved.height))
+    }
+
+    static func centeredDashboardFrame(
+        preferredSize: NSSize,
+        in visibleFrame: NSRect,
+        spacing: NSSize? = nil
+    ) -> NSRect {
+        let spacing = spacing ?? windowSpacing
+        let insetX = min(spacing.width, max(0, visibleFrame.width / 4))
+        let insetY = min(spacing.height, max(0, visibleFrame.height / 4))
+        let available = visibleFrame.insetBy(dx: insetX, dy: insetY)
+        let size = NSSize(
+            width: min(preferredSize.width, available.width),
+            height: min(preferredSize.height, available.height))
+        return NSRect(
+            x: visibleFrame.midX - size.width / 2,
+            y: visibleFrame.midY - size.height / 2,
+            width: size.width,
+            height: size.height)
+    }
+
+    static func resolvedDashboardFrame(
+        existingFrame: NSRect?,
+        savedFrameDescriptor: String?,
+        visibleFrames: [NSRect],
+        preferredVisibleFrame: NSRect?,
+        spacing: NSSize? = nil
+    ) -> NSRect {
+        let fallbackVisible =
+            preferredVisibleFrame ?? visibleFrames.first ?? NSRect(x: 0, y: 0, width: 1440, height: 960)
+        if let existingFrame {
+            if visibleFrames.isEmpty || visibleFrames.contains(where: { $0.intersects(existingFrame) }) {
+                return existingFrame
+            }
+            return centeredDashboardFrame(preferredSize: existingFrame.size, in: fallbackVisible, spacing: spacing)
+        }
+        if let restored = normalizedSavedDashboardFrame(savedFrameDescriptor) {
+            if visibleFrames.isEmpty || visibleFrames.contains(where: { $0.intersects(restored) }) {
+                return restored
+            }
+            return centeredDashboardFrame(preferredSize: restored.size, in: fallbackVisible, spacing: spacing)
+        }
+        return centeredDashboardFrame(
+            preferredSize: NSSize(width: dashboardDefaultWidth, height: dashboardDefaultHeight),
+            in: fallbackVisible,
+            spacing: spacing)
+    }
+
+    static func shouldSuppressDashboard(
+        isStrictBreak: Bool,
+        breakWindowFrames: [NSRect],
+        screenCount: Int,
+        resolvedDashboardFrame: NSRect
+    ) -> Bool {
+        if isStrictBreak { return true }
+        guard !breakWindowFrames.isEmpty else { return false }
+        let coversAll = screenCount > 0 && breakWindowFrames.count >= screenCount
+        if coversAll { return true }
+        return breakWindowFrames.contains { $0.intersects(resolvedDashboardFrame) }
     }
 
     func showDashboard(page: String? = nil) {
         guard !model.engine.isStrictBreak else { return }
+        if model.isPreviewing {
+            model.closePreview()
+        }
+        let screens = NSScreen.screens
+        let visibleFrames = screens.map(\.visibleFrame)
+        let preferredVisibleFrame = (dashboard?.screen ?? NSScreen.main ?? screens.first)?.visibleFrame
+        let savedFrameDescriptor =
+            dashboard == nil && !smokeTesting
+            ? UserDefaults.standard.string(forKey: "NSWindow Frame \(Self.dashboardFrameAutosaveName)")
+            : nil
+        let targetFrame = Self.resolvedDashboardFrame(
+            existingFrame: dashboard?.frame,
+            savedFrameDescriptor: savedFrameDescriptor,
+            visibleFrames: visibleFrames,
+            preferredVisibleFrame: preferredVisibleFrame)
+        if Self.shouldSuppressDashboard(
+            isStrictBreak: model.engine.isStrictBreak,
+            breakWindowFrames: breakWindows.map(\.frame),
+            screenCount: screens.count,
+            resolvedDashboardFrame: targetFrame)
+        {
+            return
+        }
         if let page { model.selectedPage = page }
         model.invalidateBrowserRegistrationCache()
         model.ensureBreakImageLoaded()
         if dashboard == nil {
-            let width: CGFloat = 740
+            let width = Self.dashboardDefaultWidth
             let window = DashboardWindow(
                 contentRect: NSRect(x: 0, y: 0, width: width, height: 750),
                 styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -174,44 +298,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             window.titlebarAppearsTransparent = true
             window.titlebarSeparatorStyle = .none
             window.isMovableByWindowBackground = false
-            window.minSize = NSSize(width: width, height: 500)
+            window.minSize = NSSize(width: width, height: Self.dashboardMinHeight)
             window.isReleasedWhenClosed = false
-            let frameName = smokeTesting ? "WinkDashboardSmoke-\(UUID().uuidString)" : "WinkDashboardExpanded"
             installDashboardContent(in: window)
             window.delegate = self
-            if !window.setFrameUsingName(frameName) {
-                let visible =
-                    (window.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 960)
-                let available = visible.insetBy(dx: Self.windowSpacing.width, dy: Self.windowSpacing.height)
-                let size = NSSize(width: min(width, available.width), height: min(780, available.height))
-                window.setFrame(
-                    NSRect(
-                        x: visible.midX - size.width / 2, y: visible.midY - size.height / 2,
-                        width: size.width, height: size.height), display: false)
+            let restoredSavedFrame: Bool
+            if !smokeTesting, let savedFrame = Self.normalizedSavedDashboardFrame(savedFrameDescriptor),
+                visibleFrames.isEmpty || visibleFrames.contains(where: { $0.intersects(savedFrame) })
+            {
+                restoredSavedFrame = window.setFrameUsingName(Self.dashboardFrameAutosaveName)
+            } else {
+                restoredSavedFrame = false
             }
-            window.setFrameAutosaveName(frameName)
-            if smokeTesting {
-                window.setFrameAutosaveName("")
-                NSWindow.removeFrame(usingName: frameName)
+            let restoredInvalid =
+                !restoredSavedFrame
+                || (!visibleFrames.isEmpty && !visibleFrames.contains(where: { $0.intersects(window.frame) }))
+                || breakWindows.contains { $0.frame.intersects(window.frame) }
+            if restoredInvalid {
+                window.setFrame(targetFrame, display: false)
+            }
+            if !smokeTesting {
+                window.setFrameAutosaveName(Self.dashboardFrameAutosaveName)
             }
             dashboard = window
         }
-        if let window = dashboard, window.contentViewController == nil {
-            var frame = window.frame
-            if !NSScreen.screens.contains(where: { $0.visibleFrame.intersects(frame) }),
-                let visible = (window.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
-            {
-                let available = visible.insetBy(dx: Self.windowSpacing.width, dy: Self.windowSpacing.height)
-                let size = NSSize(width: min(frame.width, available.width), height: min(frame.height, available.height))
-                frame = NSRect(
-                    x: visible.midX - size.width / 2, y: visible.midY - size.height / 2,
-                    width: size.width, height: size.height)
+        if let window = dashboard {
+            let needsRelayout = window.contentViewController == nil
+            let isOffScreen =
+                !visibleFrames.isEmpty && !visibleFrames.contains(where: { $0.intersects(window.frame) })
+            if needsRelayout {
+                installDashboardContent(in: window)
             }
-            installDashboardContent(in: window)
-            window.setFrame(frame, display: false)
+            if window.isMiniaturized {
+                window.deminiaturize(nil)
+            }
+            if needsRelayout || isOffScreen {
+                window.setFrame(targetFrame, display: false)
+            }
+            window.makeKeyAndOrderFront(nil)
         }
-        if dashboard?.isMiniaturized == true { dashboard?.deminiaturize(nil) }
-        dashboard?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         model.refreshForUI()
     }
@@ -371,8 +496,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         strictControlsActive = active
         if active {
             statusItem?.menu?.cancelTracking()
-            dashboardWasVisible = dashboard?.isVisible == true
-            dashboard?.orderOut(nil)
+            if let dashboard, dashboard.isVisible {
+                dashboardWasVisible = true
+                dashboard.orderOut(nil)
+            } else {
+                dashboardWasVisible = false
+            }
             if NSApp.modalWindow != nil { NSApp.abortModal() }
         }
         refreshGlobalShortcuts()
@@ -422,8 +551,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             window.close()
         }
         if !preserveStrictPresentation, let previousPresentationOptions {
-            if let previousActivationPolicy { NSApp.setActivationPolicy(previousActivationPolicy) }
             NSApp.presentationOptions = previousPresentationOptions
+            if let previousActivationPolicy { NSApp.setActivationPolicy(previousActivationPolicy) }
             self.previousActivationPolicy = nil
             self.previousPresentationOptions = nil
         }
@@ -507,7 +636,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             panel.isFloatingPanel = true
             panel.hidesOnDeactivate = false
             panel.level = .floating
-            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
             panel.isOpaque = false
             panel.backgroundColor = .clear
             panel.hasShadow = true
@@ -597,16 +726,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             return
         }
         guard reminderPointerTimer == nil else { return }
+        lastTrackedPointer = nil
+        lastTrackedReminderSize = nil
         let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self, weak panel] timer in
             let id = ObjectIdentifier(timer)
             let keepRunning = MainActor.assumeIsolated { () -> Bool in
                 guard let self, self.reminderPointerTimer.map(ObjectIdentifier.init) == id else { return false }
                 guard let panel, panel.isVisible else {
                     self.reminderPointerTimer = nil
+                    self.lastTrackedPointer = nil
+                    self.lastTrackedReminderSize = nil
                     return false
                 }
+                let pointer = self.reminderPointerLocation()
+                let size = panel.frame.size
+                if pointer == self.lastTrackedPointer && size == self.lastTrackedReminderSize {
+                    return true
+                }
+                self.lastTrackedPointer = pointer
+                self.lastTrackedReminderSize = size
                 // Position changes stay independent from the opacity transition.
-                if let origin = self.reminderOrigin(for: panel), panel.frame.origin != origin {
+                if let origin = self.reminderOrigin(for: panel, pointer: pointer), panel.frame.origin != origin {
                     panel.setFrameOrigin(origin)
                 }
                 return true
@@ -620,6 +760,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private func stopReminderPointerTracking() {
         reminderPointerTimer?.invalidate()
         reminderPointerTimer = nil
+        lastTrackedPointer = nil
+        lastTrackedReminderSize = nil
     }
 
     private func hideReminderPanel() {
@@ -673,9 +815,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if let origin = reminderOrigin(for: panel) { panel.setFrameOrigin(origin) }
     }
 
-    private func reminderOrigin(for panel: NSPanel) -> NSPoint? {
+    private func reminderOrigin(for panel: NSPanel, pointer: NSPoint? = nil) -> NSPoint? {
         if reminderLayoutFollowsPointer {
-            let pointer = reminderPointerLocation()
+            let pointer = pointer ?? reminderPointerLocation()
             return NSScreen.display(containing: pointer).map {
                 Self.pointerReminderOrigin(at: pointer, size: panel.frame.size, in: $0.visibleFrame)
             }
@@ -744,8 +886,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     func updateStatusItem(_ status: TimerStatus, fastTick: Bool = false) {
         guard let item = statusItem, let button = item.button else { return }
         if statusSymbol != status.symbol {
-            let image = NSImage(systemSymbolName: status.symbol, accessibilityDescription: nil)
-            image?.isTemplate = true
+            let image: NSImage?
+            if let cached = statusSymbolImages[status.symbol] {
+                image = cached
+            } else {
+                let loaded = NSImage(systemSymbolName: status.symbol, accessibilityDescription: nil)
+                loaded?.isTemplate = true
+                if let loaded { statusSymbolImages[status.symbol] = loaded }
+                image = loaded
+            }
             button.image = image
             statusSymbol = status.symbol
         }
@@ -771,7 +920,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             if item.length != length { item.length = length }
             statusWidthKey = widthKey
         }
-        let voiceOverEnabled = NSWorkspace.shared.isVoiceOverEnabled
         if !fastTick {
             let toolTip = "Wink — \(status.summary)"
             if button.toolTip != toolTip {
@@ -780,7 +928,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 button.setAccessibilityValue(spoken)
                 lastStatusAccessibilityValue = spoken
             }
-        } else if voiceOverEnabled {
+        } else if NSWorkspace.shared.isVoiceOverEnabled {
             let spoken = status.spokenSummary
             if lastStatusAccessibilityValue != spoken {
                 button.setAccessibilityValue(spoken)
@@ -907,7 +1055,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         edit.submenu = NSMenu(title: "Edit")
         for (title, selector, key, modifiers) in [
             ("Undo", Selector(("undo:")), "z", NSEvent.ModifierFlags.command),
-            ("Redo", Selector(("redo:")), "z", NSEvent.ModifierFlags([.command, .shift])),
+            ("Redo", Selector(("redo:")), isRecordingShortcut ? "" : "z", NSEvent.ModifierFlags([.command, .shift])),
             ("Cut", #selector(NSText.cut(_:)), "x", NSEvent.ModifierFlags.command),
             ("Copy", #selector(NSText.copy(_:)), "c", NSEvent.ModifierFlags.command),
             ("Paste", #selector(NSText.paste(_:)), "v", NSEvent.ModifierFlags.command),
@@ -987,23 +1135,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         workspaceObservers.append(
             center.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) {
                 [weak self] _ in
-                Task { @MainActor [weak self] in self?.model.activeApplicationChanged() }
+                MainActor.assumeIsolated { self?.model.activeApplicationChanged() }
             })
         workspaceObservers.append(
             center.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) {
                 [weak self] _ in
-                Task { @MainActor [weak self] in self?.model.activeApplicationChanged() }
+                MainActor.assumeIsolated { self?.model.activeApplicationChanged() }
             })
         workspaceObservers.append(
             center.addObserver(
                 forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main
             ) { [weak self] _ in
-                Task { @MainActor [weak self] in self?.invalidateStatusItemWidthCache() }
+                MainActor.assumeIsolated { self?.invalidateStatusItemWidthCache() }
             })
         for (name, asleep) in [(NSWorkspace.willSleepNotification, true), (NSWorkspace.didWakeNotification, false)] {
             workspaceObservers.append(
                 center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                    Task { @MainActor [weak self] in
+                    MainActor.assumeIsolated {
                         guard let self else { return }
                         if asleep { self.isStatusItemHovered = false }
                         self.model.setSleeping(asleep)
@@ -1015,7 +1163,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         ] {
             workspaceObservers.append(
                 center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                    Task { @MainActor [weak self] in
+                    MainActor.assumeIsolated {
                         guard let self else { return }
                         if asleep { self.isStatusItemHovered = false }
                         self.model.setDisplaySleeping(asleep)
@@ -1026,7 +1174,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             NotificationCenter.default.addObserver(
                 forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
             ) { [weak self] _ in
-                Task { @MainActor [weak self] in
+                MainActor.assumeIsolated {
                     guard let self else { return }
                     self.model.refreshDisplayMirroring()
                     self.synchronizeBreakWindows()
@@ -1044,7 +1192,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         ] {
             localObservers.append(
                 NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                    Task { @MainActor [weak self] in self?.model.handleClockOrCalendarChange() }
+                    MainActor.assumeIsolated { self?.model.handleClockOrCalendarChange() }
                 })
         }
         for (name, locked) in [("com.apple.screenIsLocked", true), ("com.apple.screenIsUnlocked", false)] {
@@ -1052,7 +1200,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 DistributedNotificationCenter.default().addObserver(
                     forName: Notification.Name(name), object: nil, queue: .main
                 ) { [weak self] _ in
-                    Task { @MainActor [weak self] in
+                    MainActor.assumeIsolated {
                         guard let self else { return }
                         if locked { self.isStatusItemHovered = false }
                         self.model.setLocked(locked)
@@ -1201,8 +1349,191 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
     }
 
+    static func backgroundSmokeTestFailures() -> [String] {
+        var failures: [String] = []
+        func check(_ value: Bool, _ label: String) { if !value { failures.append(label) } }
+
+        // Saved frame parsing
+        check(
+            parseSavedWindowFrame("1569 -233 740 780 0 0 1440 900 ")
+                == NSRect(x: 1569, y: -233, width: 740, height: 780)
+                && parseSavedWindowFrame("100 200 800 600") == NSRect(x: 100, y: 200, width: 800, height: 600)
+                && parseSavedWindowFrame(nil) == nil
+                && parseSavedWindowFrame("bad data") == nil
+                && parseSavedWindowFrame("10 20 0 500") == nil
+                && parseSavedWindowFrame("nan 20 740 500") == nil,
+            "saved dashboard frame descriptor parsing validates coordinates and bounds")
+
+        // Multi-display frame resolution and single-display break suppression
+        let mainFull = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let mainVisible = NSRect(x: 0, y: 0, width: 1440, height: 875)
+        let externalFull = NSRect(x: 1440, y: 0, width: 1920, height: 1080)
+        let externalVisible = NSRect(x: 1440, y: 0, width: 1920, height: 1055)
+        let visibleFrames = [mainVisible, externalVisible]
+        let spacing = NSSize(width: 8, height: 8)
+
+        // 1. Fresh dashboard (dashboard == nil, no saved frame) opens centered on main;
+        //    single-display break on external display does not suppress it, break on main does.
+        let freshFrame = resolvedDashboardFrame(
+            existingFrame: nil, savedFrameDescriptor: nil, visibleFrames: visibleFrames,
+            preferredVisibleFrame: mainVisible, spacing: spacing)
+        check(
+            abs(freshFrame.midX - mainVisible.midX) < 1 && abs(freshFrame.midY - mainVisible.midY) < 1
+                && freshFrame.width == dashboardDefaultWidth && freshFrame.height == dashboardDefaultHeight,
+            "fresh dashboard resolves centered on main display")
+        check(
+            !shouldSuppressDashboard(
+                isStrictBreak: false, breakWindowFrames: [externalFull], screenCount: 2,
+                resolvedDashboardFrame: freshFrame),
+            "single-display break on external display allows opening fresh settings on main display")
+        check(
+            shouldSuppressDashboard(
+                isStrictBreak: false, breakWindowFrames: [mainFull], screenCount: 2,
+                resolvedDashboardFrame: freshFrame),
+            "single-display break on main display suppresses opening fresh settings on main display")
+
+        // 2. Saved frame on external display when dashboard == nil
+        let savedOnExternal = "1800 120 780 700 1440 0 1920 1080 "
+        let externalResolved = resolvedDashboardFrame(
+            existingFrame: nil, savedFrameDescriptor: savedOnExternal, visibleFrames: visibleFrames,
+            preferredVisibleFrame: mainVisible, spacing: spacing)
+        check(
+            externalResolved == NSRect(x: 1800, y: 120, width: 780, height: 700),
+            "saved dashboard frame on connected external display is preserved")
+        check(
+            !shouldSuppressDashboard(
+                isStrictBreak: false, breakWindowFrames: [mainFull], screenCount: 2,
+                resolvedDashboardFrame: externalResolved),
+            "single-display break on main display allows opening saved settings on external display")
+        check(
+            shouldSuppressDashboard(
+                isStrictBreak: false, breakWindowFrames: [externalFull], screenCount: 2,
+                resolvedDashboardFrame: externalResolved),
+            "single-display break on external display suppresses opening saved settings on external display")
+
+        // 3. Saved frame on a disconnected 3rd display re-centers onto main display
+        let savedDisconnected = "4200 150 820 700 3840 0 1920 1080 "
+        let recenteredSaved = resolvedDashboardFrame(
+            existingFrame: nil, savedFrameDescriptor: savedDisconnected, visibleFrames: visibleFrames,
+            preferredVisibleFrame: mainVisible, spacing: spacing)
+        check(
+            abs(recenteredSaved.midX - mainVisible.midX) < 1 && abs(recenteredSaved.midY - mainVisible.midY) < 1
+                && recenteredSaved.size == NSSize(width: 820, height: 700),
+            "saved dashboard frame on disconnected display re-centers on main display")
+        check(
+            !shouldSuppressDashboard(
+                isStrictBreak: false, breakWindowFrames: [externalFull], screenCount: 2,
+                resolvedDashboardFrame: recenteredSaved)
+                && shouldSuppressDashboard(
+                    isStrictBreak: false, breakWindowFrames: [mainFull], screenCount: 2,
+                    resolvedDashboardFrame: recenteredSaved),
+            "re-centered saved dashboard frame is checked against active break display")
+
+        // 4. Existing closed/miniaturized dashboard moved off-screen after display disconnect re-centers on main
+        let offscreenExisting = NSRect(x: 4000, y: 100, width: 740, height: 720)
+        let recenteredExisting = resolvedDashboardFrame(
+            existingFrame: offscreenExisting, savedFrameDescriptor: nil, visibleFrames: visibleFrames,
+            preferredVisibleFrame: mainVisible, spacing: spacing)
+        check(
+            abs(recenteredExisting.midX - mainVisible.midX) < 1
+                && !shouldSuppressDashboard(
+                    isStrictBreak: false, breakWindowFrames: [externalFull], screenCount: 2,
+                    resolvedDashboardFrame: recenteredExisting)
+                && shouldSuppressDashboard(
+                    isStrictBreak: false, breakWindowFrames: [mainFull], screenCount: 2,
+                    resolvedDashboardFrame: recenteredExisting),
+            "off-screen existing dashboard re-centers onto main display before break suppression check")
+
+        // 5. Existing on-screen dashboard on external display is allowed while break covers main
+        let existingOnExternal = NSRect(x: 1600, y: 80, width: 740, height: 760)
+        let keptExternal = resolvedDashboardFrame(
+            existingFrame: existingOnExternal, savedFrameDescriptor: nil, visibleFrames: visibleFrames,
+            preferredVisibleFrame: mainVisible, spacing: spacing)
+        check(
+            keptExternal == existingOnExternal
+                && !shouldSuppressDashboard(
+                    isStrictBreak: false, breakWindowFrames: [mainFull], screenCount: 2,
+                    resolvedDashboardFrame: keptExternal),
+            "existing dashboard on external display opens while single-display break covers main")
+
+        // 6. Straddling, undersized minSize expansion, edge-touching, full-display, and strict lockout
+        let straddling = resolvedDashboardFrame(
+            existingFrame: nil, savedFrameDescriptor: "1300 100 740 700", visibleFrames: visibleFrames,
+            preferredVisibleFrame: mainVisible, spacing: spacing)
+        check(
+            shouldSuppressDashboard(
+                isStrictBreak: false, breakWindowFrames: [mainFull], screenCount: 2,
+                resolvedDashboardFrame: straddling)
+                && shouldSuppressDashboard(
+                    isStrictBreak: false, breakWindowFrames: [externalFull], screenCount: 2,
+                    resolvedDashboardFrame: straddling),
+            "dashboard straddling two displays is suppressed by a break on either display")
+
+        let expandedUndersized = resolvedDashboardFrame(
+            existingFrame: nil, savedFrameDescriptor: "750 100 600 400", visibleFrames: visibleFrames,
+            preferredVisibleFrame: mainVisible, spacing: spacing)
+        check(
+            expandedUndersized.width == dashboardDefaultWidth && expandedUndersized.height == dashboardMinHeight
+                && shouldSuppressDashboard(
+                    isStrictBreak: false, breakWindowFrames: [externalFull], screenCount: 2,
+                    resolvedDashboardFrame: expandedUndersized),
+            "undersized saved frame enforces minimum dimensions before break intersection check")
+
+        let edgeTouchingExternal = resolvedDashboardFrame(
+            existingFrame: nil, savedFrameDescriptor: "1440 100 740 700", visibleFrames: visibleFrames,
+            preferredVisibleFrame: mainVisible, spacing: spacing)
+        check(
+            !shouldSuppressDashboard(
+                isStrictBreak: false, breakWindowFrames: [mainFull], screenCount: 2,
+                resolvedDashboardFrame: edgeTouchingExternal),
+            "dashboard touching the shared display edge on external screen is not blocked by main break")
+
+        check(
+            shouldSuppressDashboard(
+                isStrictBreak: false, breakWindowFrames: [mainFull, externalFull], screenCount: 2,
+                resolvedDashboardFrame: externalResolved)
+                && shouldSuppressDashboard(
+                    isStrictBreak: true, breakWindowFrames: [], screenCount: 2,
+                    resolvedDashboardFrame: externalResolved),
+            "all-display breaks and strict lockout always suppress settings")
+
+        // Display edge lookup, pointer reminder flipping, and Activity date normalization
+        let sideBySide = [
+            NSRect(x: 0, y: 0, width: 1920, height: 1080),
+            NSRect(x: 1920, y: 0, width: 1920, height: 1080),
+        ]
+        check(
+            NSScreen.displayIndex(containing: NSPoint(x: 2500, y: 1080), in: sideBySide) == 1
+                && NSScreen.displayIndex(containing: NSPoint(x: 3840, y: 500), in: sideBySide) == 1
+                && NSScreen.displayIndex(containing: NSPoint(x: 1920, y: 500), in: sideBySide) == 1,
+            "display lookup includes outer top and right screen edges")
+
+        let sampleDisplay = NSRect(x: -1200, y: -800, width: 1000, height: 700)
+        let sampleCard = NSSize(width: 234, height: 76)
+        let gap = Self.windowSpacing
+        check(
+            Self.pointerReminderOrigin(at: NSPoint(x: -600, y: -400), size: sampleCard, in: sampleDisplay)
+                == NSPoint(x: -600 + gap.width, y: -400 - sampleCard.height - gap.height)
+                && Self.pointerReminderOrigin(at: NSPoint(x: -205, y: -795), size: sampleCard, in: sampleDisplay)
+                    == NSPoint(x: -205 - sampleCard.width - gap.width, y: -795 + gap.height),
+            "pointer cards stay beside the pointer and flip near screen edges on offset displays")
+
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: today) {
+            let shiftedYesterday = yesterday.addingTimeInterval(17 * 3600)
+            let shiftedToday = today.addingTimeInterval(3600)
+            check(
+                InsightsView.resolvedSelectedDate(shiftedYesterday, today: today, calendar: calendar) == yesterday
+                    && InsightsView.resolvedSelectedDate(shiftedToday, today: today, calendar: calendar) == today,
+                "Activity normalizes shifted selected dates to local start of day")
+        }
+
+        return failures
+    }
+
     private func runSmokeTest() {
-        var failures = AppModel.smokeTestFailures()
+        var failures = AppModel.smokeTestFailures() + Self.backgroundSmokeTestFailures()
         func check(_ value: Bool, _ label: String) { if !value { failures.append(label) } }
         check(dashboard?.isVisible == true, "dashboard visible")
         check(model.selectedPage == "general", "dashboard defaults to General")
@@ -1372,6 +1703,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let sampleDisplay = NSRect(x: -1200, y: -800, width: 1000, height: 700)
         let sampleCard = NSSize(width: 234, height: 76)
         let gap = Self.windowSpacing
+        let sideBySide = [
+            NSRect(x: 0, y: 0, width: 1920, height: 1080),
+            NSRect(x: 1920, y: 0, width: 1920, height: 1080),
+        ]
+        check(
+            NSScreen.displayIndex(containing: NSPoint(x: 2500, y: 1080), in: sideBySide) == 1
+                && NSScreen.displayIndex(containing: NSPoint(x: 3840, y: 500), in: sideBySide) == 1
+                && NSScreen.displayIndex(containing: NSPoint(x: 1920, y: 500), in: sideBySide) == 1,
+            "display lookup includes outer top and right screen edges")
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: today) {
+            let shiftedYesterday = yesterday.addingTimeInterval(17 * 3600)
+            let shiftedToday = today.addingTimeInterval(3600)
+            check(
+                InsightsView.resolvedSelectedDate(shiftedYesterday, today: today, calendar: calendar) == yesterday
+                    && InsightsView.resolvedSelectedDate(shiftedToday, today: today, calendar: calendar) == today,
+                "Activity normalizes shifted selected dates to local start of day")
+        }
         check(
             Self.pointerReminderOrigin(at: NSPoint(x: -600, y: -400), size: sampleCard, in: sampleDisplay)
                 == NSPoint(x: -600 + gap.width, y: -400 - sampleCard.height - gap.height)
@@ -1433,11 +1783,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             !model.isPreviewing && model.engine.remainingSeconds == before && model.records.isEmpty,
             "long-break preview preserves the live timer and history")
         model.settings.breakPresentation = BreakPresentationSettings()
+        model.previewBreak()
+        openSettings()
+        check(
+            !model.isPreviewing && breakWindows.isEmpty && dashboard?.isVisible == true,
+            "opening settings closes an active break preview")
         model.startBreak()
         check(
             model.engine.phase == .resting && !breakWindows.isEmpty
                 && breakWindows.map(\.frame) == NSScreen.screens.map(\.frame),
             "real break covers every display")
+        model.selectedPage = "about"
+        openSettings()
+        check(
+            model.selectedPage == "about" && NSApp.keyWindow !== dashboard && !breakWindows.isEmpty,
+            "opening settings during a full-screen break preserves break focus")
+        model.selectedPage = "general"
         let activeBreakStatus = model.timerStatus()
         menuNeedsUpdate(statusMenu)
         check(

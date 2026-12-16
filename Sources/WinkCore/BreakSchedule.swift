@@ -251,7 +251,7 @@ public enum BreakPlanner {
         in plans: [PlannedBreak], from start: Date, through end: Date, calendar: Calendar,
         handled: [UUID: Date] = [:]
     ) -> PlannedBreakOccurrence? {
-        guard plans.contains(where: \.isEnabled), start <= end else { return nil }
+        guard plans.contains(where: { $0.isEnabled && !$0.days.isEmpty }), start <= end else { return nil }
         var day = calendar.startOfDay(for: start)
         while day <= end {
             if let weekday = ScheduleDay(rawValue: calendar.component(.weekday, from: day)) {

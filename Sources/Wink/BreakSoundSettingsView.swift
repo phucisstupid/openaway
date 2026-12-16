@@ -4,12 +4,23 @@ import WinkCore
 struct BreakSoundSettingsView: View {
     private struct Slice: Equatable {
         let soundEnabled: Bool
-        let breakSounds: BreakSoundSettings
+        let pair: BreakSoundSettings.Pair
+        let playsStart: Bool
+        let playsEnd: Bool
+        let customStartName: String?
+        let customEndName: String?
+        let isQuietForRecording: Bool
         let settingsResetCount: Int
 
         @MainActor init(_ model: AppModel) {
+            let sounds = model.settings.breakSounds
             soundEnabled = model.settings.soundEnabled
-            breakSounds = model.settings.breakSounds
+            pair = sounds.pair
+            playsStart = sounds.playsStart
+            playsEnd = sounds.playsEnd
+            customStartName = sounds.customStartName
+            customEndName = sounds.customEndName
+            isQuietForRecording = model.isQuietForRecording
             settingsResetCount = model.settingsResetCount
         }
     }
@@ -33,9 +44,7 @@ struct BreakSoundSettingsView: View {
                         Text(pair.title).tag(pair)
                     }
                 }
-                VolumePreference(
-                    title: "Volume", accessibilityLabel: "Break sounds volume",
-                    value: model.settingsBinding(\.breakSounds.volume))
+                BreakSoundVolumeRow(model: model)
                 ForEach(BreakSoundStage.allCases) { stage in stageControls(stage) }
             }
             .disabled(!state.soundEnabled)
@@ -53,9 +62,10 @@ struct BreakSoundSettingsView: View {
     }
 
     private func stageControls(_ stage: BreakSoundStage) -> some View {
-        let sounds = observer.state.breakSounds
-        let name = sounds[keyPath: stage.customName]
-        let sound = name ?? sounds.pair.systemSound(for: stage)
+        let state = observer.state
+        let name = stage == .start ? state.customStartName : state.customEndName
+        let enabled = stage == .start ? state.playsStart : state.playsEnd
+        let sound = name ?? state.pair.systemSound(for: stage)
         return HStack {
             Text(stage.title)
             Spacer()
@@ -91,8 +101,9 @@ struct BreakSoundSettingsView: View {
                     }
                     .help("Play \(sound)")
                     .accessibilityLabel("Preview \(stage.title.lowercased()) sound")
+                    .disabled(state.isQuietForRecording)
                 }
-                .disabled(!sounds[keyPath: stage.enabled])
+                .disabled(!enabled)
                 Toggle(
                     "Play at \(stage.title.lowercased())",
                     isOn: Binding(
@@ -105,5 +116,25 @@ struct BreakSoundSettingsView: View {
             }
         }
         .accessibilityElement(children: .contain)
+    }
+}
+
+private struct BreakSoundVolumeRow: View {
+    let model: AppModel
+    @StateObject private var volumeObserver: ModelSliceObserver<Double>
+
+    init(model: AppModel) {
+        self.model = model
+        _volumeObserver = StateObject(wrappedValue: ModelSliceObserver(model) { $0.settings.breakSounds.volume })
+    }
+
+    var body: some View {
+        let _ = volumeObserver.state
+        VolumePreference(
+            title: "Volume", accessibilityLabel: "Break sounds volume",
+            value: model.settingsBinding(\.breakSounds.volume),
+            onEditingChanged: { model.setSliderEditing($0) }
+        )
+        .onDisappear { model.setSliderEditing(false) }
     }
 }

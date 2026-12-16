@@ -64,6 +64,7 @@ function fixture({ firefox = false, consent = false } = {}) {
       WINDOW_ID_NONE: -1,
       async getLastFocused() { return model.window; },
       onFocusChanged: event(),
+      onRemoved: event(),
     },
     tabs: {
       async query(info) {
@@ -112,6 +113,7 @@ function fixture({ firefox = false, consent = false } = {}) {
     ports,
     alarms,
     requests,
+    now,
     send(state = {}) {
       ports.at(-1).onMessage.emit({
         type: "state", tracking: false, blocking: false, domains: [], expiresAt: now() + 6_000, ...state,
@@ -320,7 +322,7 @@ test("a strict lease blocks top-level HTTP and HTTPS without domain blocking or 
 });
 
 test("a replayed strict heartbeat cannot extend its lease after a wall clock change", async () => {
-  const { model, send, shiftClock, advance } = fixture();
+  const { model, alarms, now, send, shiftClock, advance } = fixture();
   send({ blockAll: true, expiresAt: 101_000 });
   await settle();
   assert.ok(model.rule);
@@ -328,6 +330,7 @@ test("a replayed strict heartbeat cannot extend its lease after a wall clock cha
   shiftClock(-300);
   send({ blockAll: true, expiresAt: 101_000 });
   await settle();
+  assert.equal(alarms.get("wink-lease"), now() + 800);
   advance(800);
   await settle();
   assert.equal(model.rule, null);
@@ -405,4 +408,106 @@ test("windows.get returning unfocused falls back to getLastFocused, tabs.onRemov
   advance(6_000);
   await settle();
   assert.equal(model.rule, null);
+});
+
+test("cleanup retries after a disconnect or lease expiry if both attempts fail", async () => {
+  const { api, model, alarms, now, send, advance } = fixture();
+  send({ connected: true, blockAll: true });
+  await settle();
+  assert.ok(model.rule);
+
+  const originalUpdate = api.declarativeNetRequest.updateSessionRules;
+  let remainingFailures = 2;
+  api.declarativeNetRequest.updateSessionRules = async update => {
+    if (remainingFailures > 0) {
+      remainingFailures -= 1;
+      throw new Error("Transient DNR error");
+    }
+    return originalUpdate(update);
+  };
+
+  send({ connected: false, tracking: false, blocking: false, blockAll: false, domains: [], expiresAt: 0 });
+  await settle();
+  assert.equal(remainingFailures, 0);
+  assert.ok(model.rule);
+  assert.equal(alarms.get("wink-lease"), now() + 1_000);
+
+  advance(1_000);
+  await settle();
+  assert.equal(model.rule, null);
+  assert.equal(alarms.has("wink-lease"), false);
+
+  send({ connected: true, blockAll: true, expiresAt: now() + 2_000 });
+  await settle();
+  assert.ok(model.rule);
+
+  remainingFailures = 2;
+  advance(2_000);
+  await settle();
+  assert.equal(remainingFailures, 0);
+  assert.ok(model.rule);
+  assert.equal(alarms.get("wink-lease"), now() + 1_000);
+
+  api.alarms.onAlarm.emit({ name: "wink-lease" });
+  await settle();
+  assert.equal(model.rule, null);
+  assert.equal(alarms.has("wink-lease"), false);
+});
+
+test("Firefox ignores a closing tab or window when refreshing the active domain", async () => {
+  const { api, model, ports, send } = fixture({ firefox: true, consent: true });
+  await settle();
+  model.tab = { id: 19, url: "https://closing.example/page", incognito: false };
+  send({ tracking: true });
+  await settle();
+  assert.equal(ports[0].sent.at(-1).domain, "closing.example");
+
+  api.tabs.onRemoved.emit(19, { windowId: 17, isWindowClosing: false });
+  await settle();
+  assert.deepEqual(ports[0].sent.at(-1), { type: "activeDomain", domain: null });
+
+  model.tab = { id: 20, url: "https://window.example/page", incognito: false };
+  api.tabs.onActivated.emit({ tabId: 20, windowId: 17 });
+  await settle();
+  assert.equal(ports[0].sent.at(-1).domain, "window.example");
+
+  api.tabs.onRemoved.emit(20, { windowId: 17, isWindowClosing: true });
+  await settle();
+  assert.deepEqual(ports[0].sent.at(-1), { type: "activeDomain", domain: null });
+
+  api.windows.get = async id => ({ id, focused: true, type: "normal", incognito: false, state: "normal" });
+  model.tab = { id: 21, url: "https://last-window.example/doc", incognito: false };
+  api.windows.onFocusChanged.emit(17);
+  await settle();
+  assert.equal(ports[0].sent.at(-1).domain, "last-window.example");
+
+  api.windows.getLastFocused = async () => { throw new Error("No windows"); };
+  api.windows.onRemoved.emit(17);
+  await settle();
+  assert.deepEqual(ports[0].sent.at(-1), { type: "activeDomain", domain: null });
+});
+
+test("late completion of an old removal preserves the next lease alarm", async () => {
+  const { api, model, send, alarms, now } = fixture();
+  send({ blockAll: true });
+  await settle();
+
+  let resume;
+  const waiting = new Promise(resolve => { resume = resolve; });
+  const original = api.declarativeNetRequest.updateSessionRules;
+  api.declarativeNetRequest.updateSessionRules = async update => {
+    await waiting;
+    await original(update);
+  };
+  send({ connected: false });
+  await settle();
+  const expiresAt = now() + 14_000;
+  send({ blocking: true, domains: ["later.example"], expiresAt });
+  await settle();
+  assert.equal(alarms.get("wink-lease"), expiresAt);
+
+  resume();
+  await settle();
+  assert.deepEqual(model.rule?.condition.requestDomains, ["later.example"]);
+  assert.equal(alarms.get("wink-lease"), expiresAt);
 });

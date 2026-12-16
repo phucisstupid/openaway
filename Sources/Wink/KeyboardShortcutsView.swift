@@ -73,6 +73,7 @@ struct KeyboardShortcutsView: View {
                             .accessibilityLabel("Remove shortcut for \(action.title)")
                         } else {
                             Image(systemName: "xmark.circle").hidden()
+                                .accessibilityHidden(true)
                         }
                     }
                     if let message, message.action == action {
@@ -93,19 +94,22 @@ struct KeyboardShortcutsView: View {
         .onDisappear { model.coordinator?.setShortcutRecording(false) }
     }
 
-    private func save(_ key: ShortcutBinding, for action: ShortcutAction) {
+    private func save(_ key: ShortcutBinding, for action: ShortcutAction) -> String? {
         guard key.isValid else {
-            message = (action, "Use Control, Option, or Command and Shift with a key.")
-            return
+            let error = "Use Control, Option, or Command and Shift with a key."
+            message = (action, error)
+            return error
         }
         if let other = ShortcutAction.allCases.first(where: {
             $0 != action && model.settings.globalShortcuts[$0.rawValue]?.matches(key) == true
         }) {
-            message = (action, "\(key.label) is already assigned to \(other.title.lowercased()).")
-            return
+            let error = "\(key.label) is already assigned to \(other.title.lowercased())."
+            message = (action, error)
+            return error
         }
         model.settings.globalShortcuts[action.rawValue] = key
         message = nil
+        return nil
     }
 }
 
@@ -113,7 +117,7 @@ private struct ShortcutRecorder: NSViewRepresentable {
     var title: String
     var actionName: String
     var onRecording: (Bool) -> Void
-    var onKey: (ShortcutBinding) -> Void
+    var onKey: (ShortcutBinding) -> String?
 
     func makeNSView(context: Context) -> ShortcutRecorderButton { ShortcutRecorderButton() }
 
@@ -128,7 +132,7 @@ private struct ShortcutRecorder: NSViewRepresentable {
 
 private final class ShortcutRecorderButton: NSButton {
     var onRecording: ((Bool) -> Void)?
-    var onKey: ((ShortcutBinding) -> Void)?
+    var onKey: ((ShortcutBinding) -> String?)?
     var idleTitle = "" { didSet { if !recording { title = idleTitle } } }
     private var recording = false
     var isRecording: Bool { recording }
@@ -144,10 +148,15 @@ private final class ShortcutRecorderButton: NSButton {
 
     override var acceptsFirstResponder: Bool { true }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow !== window { finish() }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
     @objc private func begin() {
         if recording {
             finish()
-        } else if window?.makeFirstResponder(self) == true {
+        } else if let window, window.makeFirstResponder(self) {
             recording = true
             title = "Press shortcut…"
             let prompt = "Press shortcut, or Escape to cancel"
@@ -157,6 +166,9 @@ private final class ShortcutRecorderButton: NSButton {
                     element: self, notification: .announcementRequested,
                     userInfo: [.announcement: prompt])
             }
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(windowResignedKey(_:)), name: NSWindow.didResignKeyNotification,
+                object: window)
             onRecording?(true)
         }
     }
@@ -203,16 +215,32 @@ private final class ShortcutRecorderButton: NSButton {
             kVK_LeftArrow: "←", kVK_RightArrow: "→", kVK_UpArrow: "↑", kVK_DownArrow: "↓",
             kVK_F1: "F1", kVK_F2: "F2", kVK_F3: "F3", kVK_F4: "F4", kVK_F5: "F5", kVK_F6: "F6",
             kVK_F7: "F7", kVK_F8: "F8", kVK_F9: "F9", kVK_F10: "F10", kVK_F11: "F11", kVK_F12: "F12",
+            kVK_F13: "F13", kVK_F14: "F14", kVK_F15: "F15", kVK_F16: "F16", kVK_F17: "F17", kVK_F18: "F18",
+            kVK_F19: "F19", kVK_F20: "F20",
         ]
         let characters = event.charactersIgnoringModifiers?.uppercased() ?? ""
         let name = fixedNames[Int(event.keyCode)] ?? characters.trimmingCharacters(in: .controlCharacters)
         let key = ShortcutBinding(keyCode: UInt32(event.keyCode), modifiers: modifiers, keyName: name)
-        onKey?(key)
+        let error = onKey?(key)
+        if error == nil {
+            idleTitle = key.label
+        }
+        finish()
+        if NSWorkspace.shared.isVoiceOverEnabled {
+            let announcement = error ?? "Shortcut set to \(key.label)"
+            NSAccessibility.post(
+                element: self, notification: .announcementRequested,
+                userInfo: [.announcement: announcement])
+        }
+    }
+
+    @objc private func windowResignedKey(_ notification: Notification) {
         finish()
     }
 
     private func finish() {
         guard recording else { return }
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
         recording = false
         title = idleTitle
         setAccessibilityValue(idleTitle)

@@ -10,8 +10,12 @@ final class BreakWidgetPublisher {
     private var lastSnapshot: BreakWidgetSnapshot?
     private var pendingSnapshot: BreakWidgetSnapshot?
     private var retryAfter = Date.distantPast
+    private var retryAttempt = 0
+    private var retriesExhausted = false
+    private var retryGeneration: UInt64 = 0
     private var retryTask: Task<Void, Never>?
     private var directoryCreated = false
+    private static let retryDelays: [TimeInterval] = [2, 4, 8, 16]
 
     convenience init() {
         self.init(destination: Self.defaultDestination())
@@ -51,31 +55,54 @@ final class BreakWidgetPublisher {
 
     func stop() {
         clearPendingRetry()
-        write(BreakWidgetSnapshot(status: .unavailable), bypassBackoff: true)
+        write(BreakWidgetSnapshot(status: .unavailable), bypassBackoff: true, allowRetry: false)
+    }
+
+    private func cancelRetryTask() {
+        retryGeneration &+= 1
+        retryTask?.cancel()
+        retryTask = nil
     }
 
     private func clearPendingRetry() {
-        retryTask?.cancel()
-        retryTask = nil
+        cancelRetryTask()
         retryAfter = .distantPast
+        retryAttempt = 0
+        retriesExhausted = false
         pendingSnapshot = nil
     }
 
-    private func write(_ snapshot: BreakWidgetSnapshot, bypassBackoff: Bool = false) {
+    private var backoffWindow: TimeInterval {
+        Self.retryDelays[max(0, retryAttempt - 1)]
+    }
+
+    private func write(
+        _ snapshot: BreakWidgetSnapshot,
+        bypassBackoff: Bool = false,
+        allowRetry: Bool = true,
+        now: Date = Date()
+    ) {
         guard let destination else { return }
         if snapshot == lastSnapshot {
-            if pendingSnapshot != nil || retryTask != nil || retryAfter != .distantPast {
+            if pendingSnapshot != nil || retryTask != nil || retryAfter != .distantPast || retriesExhausted {
                 clearPendingRetry()
             }
             return
         }
-        let now = Date()
+        let snapshotChanged = pendingSnapshot.map { $0 != snapshot } ?? false
         let statusChanged = snapshot.status != (pendingSnapshot?.status ?? lastSnapshot?.status)
-        let backoffElapsed = now >= retryAfter || retryAfter > now.addingTimeInterval(2)
-        guard bypassBackoff || statusChanged || backoffElapsed else {
-            pendingSnapshot = snapshot
-            scheduleRetryIfNeeded()
-            return
+        if !bypassBackoff && !snapshotChanged && !statusChanged {
+            if retriesExhausted { return }
+            let backoffElapsed = now >= retryAfter || retryAfter > now.addingTimeInterval(backoffWindow)
+            guard backoffElapsed else {
+                pendingSnapshot = snapshot
+                return
+            }
+        }
+        cancelRetryTask()
+        if snapshotChanged || statusChanged {
+            retryAttempt = 0
+            retriesExhausted = false
         }
         do {
             let payload = try encoder.encode(snapshot)
@@ -97,11 +124,19 @@ final class BreakWidgetPublisher {
             clearPendingRetry()
             reloadTimelines()
         } catch {
-            // Retry shortly on transient write errors; critical phase transitions retry immediately.
+            // Retry failed writes with bounded backoff. Distinct snapshots get a fresh recovery opportunity.
             directoryCreated = false
             pendingSnapshot = snapshot
-            retryAfter = now.addingTimeInterval(2)
-            if !bypassBackoff { scheduleRetryIfNeeded() }
+            let shouldRetry = allowRetry && retryAttempt < Self.retryDelays.count
+            if shouldRetry {
+                retryAttempt += 1
+                retriesExhausted = false
+                retryAfter = now.addingTimeInterval(backoffWindow)
+                scheduleRetryIfNeeded(now: now)
+            } else {
+                retriesExhausted = true
+                retryAfter = now.addingTimeInterval(backoffWindow)
+            }
         }
     }
 
@@ -152,22 +187,124 @@ final class BreakWidgetPublisher {
         failing.retryAfter = pinnedRetry
         failing.publish(engine: focusing, stopped: false, scheduledDate: nil)
         guard failingReloads == 0, failing.retryAfter == pinnedRetry else { return false }
+        // A backward clock jump while retries remain recovers without waiting for the stale retryAfter.
+        try? FileManager.default.removeItem(at: blocker)
+        failing.retryAfter = Date().addingTimeInterval(30)
+        failing.publish(engine: focusing, stopped: false, scheduledDate: nil)
+        guard failingReloads == 1, failing.pendingSnapshot == nil, failing.retryAttempt == 0 else { return false }
+        // A phase transition also bypasses backoff immediately.
+        guard (try? FileManager.default.removeItem(at: blocker)) != nil,
+            (try? Data("x".utf8).write(to: blocker)) != nil
+        else { return false }
+        failing.publish(engine: focusing, stopped: false, scheduledDate: now.addingTimeInterval(300))
+        guard failingReloads == 1, failing.pendingSnapshot?.status == .focusing else { return false }
         try? FileManager.default.removeItem(at: blocker)
         failing.publish(engine: engine, stopped: false, scheduledDate: nil)
-        guard failingReloads == 1, failing.pendingSnapshot == nil else { return false }
+        guard failingReloads == 2, failing.pendingSnapshot == nil else { return false }
         failing.publish(engine: focusing, stopped: false, scheduledDate: nil)
-        guard failingReloads == 2 else { return false }
+        guard failingReloads == 3 else { return false }
         failing.retryAfter = Date().addingTimeInterval(30)
         failing.publish(engine: focusing, stopped: false, scheduledDate: now.addingTimeInterval(600))
-        return failingReloads == 3
+        guard failingReloads == 4 else { return false }
+
+        // Exhausting all 4 retries strictly bounds identical snapshots (no writes or retries even after backoff),
+        // while a distinct deadline for the same .focusing status recovers immediately once storage is healthy.
+        guard (try? FileManager.default.removeItem(at: blocker)) != nil,
+            (try? Data("x".utf8).write(to: blocker)) != nil
+        else { return false }
+        let failedFocus = BreakWidgetSnapshot(status: .focusing, deadline: now.addingTimeInterval(900))
+        failing.write(failedFocus, now: now)
+        guard failing.retryAttempt == 1, !failing.retriesExhausted, failing.retryTask != nil else { return false }
+        for expectedAttempt in 2...Self.retryDelays.count {
+            failing.write(failedFocus, bypassBackoff: true, now: now)
+            guard failing.retryAttempt == expectedAttempt, !failing.retriesExhausted, failing.retryTask != nil else {
+                return false
+            }
+        }
+        failing.write(failedFocus, bypassBackoff: true, now: now)
+        guard failing.retryAttempt == Self.retryDelays.count, failing.retriesExhausted, failing.retryTask == nil else {
+            return false
+        }
+        let exhaustedRetryAfter = failing.retryAfter
+        try? FileManager.default.removeItem(at: blocker)
+        // Identical snapshot must not trigger new writes or retries before backoff, after backoff, or on clock jump.
+        failing.write(failedFocus, now: now)
+        failing.write(failedFocus, now: exhaustedRetryAfter.addingTimeInterval(30))
+        failing.write(failedFocus, now: now.addingTimeInterval(-60))
+        guard failingReloads == 4, failing.retryTask == nil, failing.retriesExhausted,
+            failing.retryAfter == exhaustedRetryAfter
+        else { return false }
+
+        // Snooze/restart changes deadline while keeping .focusing status and active retryAfter: must publish now.
+        let snoozedDeadline = now.addingTimeInterval(1500)
+        failing.publish(engine: focusing, stopped: false, scheduledDate: snoozedDeadline)
+        guard failingReloads == 5, failing.retryAttempt == 0, !failing.retriesExhausted,
+            failing.pendingSnapshot == nil, failing.retryTask == nil,
+            let recoveredData = try? Data(contentsOf: blockedFile),
+            let recovered = try? JSONDecoder().decode(BreakWidgetSnapshot.self, from: recoveredData),
+            recovered == BreakWidgetSnapshot(status: .focusing, deadline: snoozedDeadline)
+        else { return false }
+
+        // A distinct deadline arriving while storage is still broken receives one fresh, strictly bounded retry budget.
+        guard (try? FileManager.default.removeItem(at: blocker)) != nil,
+            (try? Data("x".utf8).write(to: blocker)) != nil
+        else { return false }
+        let brokenFocus = BreakWidgetSnapshot(status: .focusing, deadline: now.addingTimeInterval(1800))
+        failing.write(brokenFocus, now: now)
+        for _ in 2...Self.retryDelays.count { failing.write(brokenFocus, bypassBackoff: true, now: now) }
+        failing.write(brokenFocus, bypassBackoff: true, now: now)
+        guard failing.retriesExhausted, failing.retryTask == nil else { return false }
+
+        let distinctBrokenFocus = BreakWidgetSnapshot(status: .focusing, deadline: now.addingTimeInterval(2100))
+        failing.write(distinctBrokenFocus, now: now)
+        guard failing.pendingSnapshot == distinctBrokenFocus, failing.retryAttempt == 1,
+            !failing.retriesExhausted, failing.retryTask != nil
+        else { return false }
+        for expectedAttempt in 2...Self.retryDelays.count {
+            failing.write(distinctBrokenFocus, bypassBackoff: true, now: now)
+            guard failing.retryAttempt == expectedAttempt, failing.retryTask != nil else { return false }
+        }
+        failing.write(distinctBrokenFocus, bypassBackoff: true, now: now)
+        guard failing.retryAttempt == Self.retryDelays.count, failing.retriesExhausted, failing.retryTask == nil else {
+            return false
+        }
+        failing.write(distinctBrokenFocus, now: failing.retryAfter.addingTimeInterval(60))
+        guard failing.retryTask == nil, failing.retriesExhausted else { return false }
+
+        // Reverting to the last published snapshot cancels pending retries; distinct snapshot mid-backoff recovers.
+        let revertedPending = BreakWidgetSnapshot(status: .paused)
+        failing.write(revertedPending, now: now)
+        guard failing.retryTask != nil else { return false }
+        failing.publish(engine: focusing, stopped: false, scheduledDate: snoozedDeadline)
+        guard failingReloads == 5, failing.pendingSnapshot == nil, failing.retryTask == nil,
+            failing.retryAttempt == 0, !failing.retriesExhausted
+        else { return false }
+
+        failing.write(revertedPending, now: now)
+        guard failing.retryTask != nil else { return false }
+        try? FileManager.default.removeItem(at: blocker)
+        let midBackoffFocus = BreakWidgetSnapshot(status: .focusing, deadline: now.addingTimeInterval(2400))
+        failing.write(midBackoffFocus, now: now)
+        guard failingReloads == 6, failing.pendingSnapshot == nil, failing.retryTask == nil else { return false }
+
+        // stop() cancels any pending retry task and never schedules a retry on failure.
+        guard (try? FileManager.default.removeItem(at: blocker)) != nil,
+            (try? Data("x".utf8).write(to: blocker)) != nil
+        else { return false }
+        failing.write(revertedPending, now: now)
+        guard failing.retryTask != nil else { return false }
+        failing.stop()
+        return failing.retryTask == nil && failing.retriesExhausted && failing.pendingSnapshot?.status == .unavailable
     }
 
-    private func scheduleRetryIfNeeded() {
+    private func scheduleRetryIfNeeded(now: Date = Date()) {
         guard retryTask == nil, destination != nil else { return }
-        let delay = min(2, max(0.25, retryAfter.timeIntervalSinceNow))
+        let delay = min(backoffWindow, max(0.25, retryAfter.timeIntervalSince(now)))
+        retryGeneration &+= 1
+        let generation = retryGeneration
         retryTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-            guard !Task.isCancelled, let self else { return }
+            guard !Task.isCancelled, let self, self.retryGeneration == generation else { return }
             self.retryTask = nil
             if let pending = self.pendingSnapshot {
                 self.write(pending, bypassBackoff: true)

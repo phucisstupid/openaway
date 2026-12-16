@@ -8,33 +8,109 @@ import WinkCore
 // backwards-compatible property wrapper on Command Line Tools without plugins.
 typealias ViewState<Value> = SwiftUI.State<Value>
 
+/// Shares one `objectWillChange` subscription and one `.common`-mode run-loop
+/// flush per `AppModel`, avoiding N separate `RunLoop.main.perform` wakes when
+/// multiple `ModelSliceObserver` views are mounted.
 @MainActor
-private final class PendingUpdateGate {
-    var isScheduled = false
-}
+private final class ModelUpdateHub {
+    private static var hubs: [ObjectIdentifier: ModelUpdateHub] = [:]
 
-/// Subscribes to `model.objectWillChange` and coalesces updates onto the next
-/// `.common` run-loop turn on the main actor.
-@MainActor
-func observeAppModel(_ model: AppModel, onUpdate: @escaping @MainActor () -> Void) -> AnyCancellable {
-    let gate = PendingUpdateGate()
-    return model.objectWillChange.sink { _ in
-        let schedule: @MainActor () -> Void = {
-            guard !gate.isScheduled else { return }
-            gate.isScheduled = true
-            RunLoop.main.perform(inModes: [.common]) {
+    private let modelID: ObjectIdentifier
+    private weak var model: AppModel?
+    private var subscription: AnyCancellable?
+    private var nextToken: UInt64 = 1
+    private var listeners: [UInt64: @MainActor () -> Void] = [:]
+    private var isScheduled = false
+
+    private init(model: AppModel) {
+        self.modelID = ObjectIdentifier(model)
+        self.model = model
+        self.subscription = model.objectWillChange.sink { [weak self] _ in
+            let schedule: @MainActor () -> Void = {
+                self?.scheduleFlush()
+            }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated(schedule)
+            } else {
+                Task { @MainActor in schedule() }
+            }
+        }
+    }
+
+    static func register(
+        model: AppModel,
+        onUpdate: @escaping @MainActor () -> Void
+    ) -> AnyCancellable {
+        let id = ObjectIdentifier(model)
+        let hub: ModelUpdateHub
+        if let existing = hubs[id], existing.model === model {
+            hub = existing
+        } else {
+            hubs[id]?.cleanup()
+            let created = ModelUpdateHub(model: model)
+            hubs[id] = created
+            hub = created
+        }
+        let token = hub.nextToken
+        hub.nextToken &+= 1
+        hub.listeners[token] = onUpdate
+        return AnyCancellable { [weak hub] in
+            if Thread.isMainThread {
                 MainActor.assumeIsolated {
-                    gate.isScheduled = false
-                    onUpdate()
+                    hub?.unregister(token)
+                }
+            } else {
+                Task { @MainActor in
+                    hub?.unregister(token)
                 }
             }
         }
-        if Thread.isMainThread {
-            MainActor.assumeIsolated(schedule)
-        } else {
-            Task { @MainActor in schedule() }
+    }
+
+    private func scheduleFlush() {
+        guard !isScheduled, !listeners.isEmpty else { return }
+        isScheduled = true
+        RunLoop.main.perform(inModes: [.common]) { [weak self] in
+            MainActor.assumeIsolated {
+                self?.flush()
+            }
         }
     }
+
+    private func flush() {
+        isScheduled = false
+        guard model != nil else {
+            cleanup()
+            return
+        }
+        let tokens = Array(listeners.keys)
+        for token in tokens {
+            listeners[token]?()
+        }
+    }
+
+    private func unregister(_ token: UInt64) {
+        listeners.removeValue(forKey: token)
+        if listeners.isEmpty {
+            cleanup()
+        }
+    }
+
+    private func cleanup() {
+        subscription?.cancel()
+        subscription = nil
+        listeners.removeAll()
+        if Self.hubs[modelID] === self {
+            Self.hubs.removeValue(forKey: modelID)
+        }
+    }
+}
+
+/// Subscribes to `model.objectWillChange` and coalesces updates onto the next
+/// `.common` run-loop turn on the main actor via a shared per-model hub.
+@MainActor
+func observeAppModel(_ model: AppModel, onUpdate: @escaping @MainActor () -> Void) -> AnyCancellable {
+    ModelUpdateHub.register(model: model, onUpdate: onUpdate)
 }
 
 /// Publishes updates to a view only when an `Equatable` slice derived from `AppModel` changes.
@@ -60,6 +136,36 @@ extension AppModel {
         Binding(
             get: { self.settings[keyPath: keyPath] },
             set: { self.settings[keyPath: keyPath] = $0 }
+        )
+    }
+
+    func settingsBinding<Value: Equatable>(
+        _ keyPath: WritableKeyPath<AppSettings, Value> & Sendable
+    ) -> Binding<Value> {
+        Binding(
+            get: { self.settings[keyPath: keyPath] },
+            set: { newValue in
+                guard self.settings[keyPath: keyPath] != newValue else { return }
+                self.settings[keyPath: keyPath] = newValue
+            }
+        )
+    }
+
+    func settingsBinding(_ keyPath: WritableKeyPath<AppSettings, Double> & Sendable) -> Binding<Double> {
+        let isSlider =
+            keyPath == \.breakImageBlurRadius
+            || keyPath == \.breakSounds.volume
+            || keyPath == \.wellnessPresentation.volume
+        return Binding(
+            get: { self.settings[keyPath: keyPath] },
+            set: { newValue in
+                if isSlider {
+                    self.updateSlider(keyPath, to: newValue)
+                } else {
+                    guard self.settings[keyPath: keyPath] != newValue else { return }
+                    self.settings[keyPath: keyPath] = newValue
+                }
+            }
         )
     }
 }
@@ -345,12 +451,13 @@ struct VolumePreference: View {
     let title: String
     let accessibilityLabel: String
     @Binding var value: Double
+    var onEditingChanged: (Bool) -> Void = { _ in }
 
     var body: some View {
         let percentage = value.formatted(.percent.precision(.fractionLength(0)))
         LabeledContent(title) {
             HStack {
-                Slider(value: $value)
+                Slider(value: $value, onEditingChanged: onEditingChanged)
                     .accessibilityLabel(accessibilityLabel)
                     .accessibilityValue(percentage)
                 Text(percentage)
@@ -420,6 +527,11 @@ private final class BreakBackgroundState: ObservableObject {
     }
 
     private static func thumbnail(for image: NSImage, path: String?, maxPixels: Int) -> NSImage {
+        if let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+            max(cgImage.width, cgImage.height) <= maxPixels
+        {
+            return image
+        }
         if let path, let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil) {
             let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
             let pixelWidth = (properties?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0

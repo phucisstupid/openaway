@@ -90,6 +90,7 @@ final class ScreenTimeTracker {
 
     func sample(
         now: Date,
+        recordedEnd: Date? = nil,
         elapsed: TimeInterval,
         tracking: Bool,
         perApp: Bool,
@@ -105,8 +106,9 @@ final class ScreenTimeTracker {
             prune(now: now, calendar: calendar)
             updateDayBounds(for: now, calendar: calendar)
         }
-        if tracking && elapsed > 0 {
-            let start = now.addingTimeInterval(-elapsed)
+        if tracking && elapsed.isFinite && elapsed > 0 {
+            let end = recordedEnd ?? now
+            let start = end.addingTimeInterval(-elapsed)
             let bundleID: String?
             let appName: String?
             if let appOverride {
@@ -129,8 +131,12 @@ final class ScreenTimeTracker {
                 } else {
                     nil
                 }
-            let website = bundleID.flatMap { browser?.activeDomain(bundleID: $0, now: now) }
-            log.record(from: start, to: now, application: app, website: website, calendar: calendar)
+            let website = bundleID.flatMap {
+                browser?.activeDomainSample(bundleID: $0, now: now, recordedEnd: recordedEnd)
+            }
+            log.record(
+                from: start, to: end, application: app, website: website?.hostname, websiteSince: website?.changedAt,
+                calendar: calendar)
             dirty = true
             revision &+= 1
         }

@@ -14,6 +14,9 @@ enum SupportedBrowser: String, CaseIterable, Identifiable {
         }
     }
 
+    static let byBundleIdentifier: [String: SupportedBrowser] = Dictionary(
+        uniqueKeysWithValues: allCases.map { ($0.bundleIdentifier, $0) })
+
     var bundleIdentifier: String {
         switch self {
         case .chrome: "com.google.Chrome"
@@ -100,9 +103,7 @@ enum BrowserConnection {
     }
 
     private static func wrapperExecutable(at wrapper: URL, browser: SupportedBrowser) -> String? {
-        guard let handle = try? FileHandle(forReadingFrom: wrapper) else { return nil }
-        defer { try? handle.close() }
-        guard let data = try? handle.read(upToCount: 4_097), data.count <= 4_096,
+        guard let data = BrowserBridgeFiles.readBoundedRegularData(at: wrapper, maxBytes: 4_096),
             let text = String(data: data, encoding: .utf8)
         else { return nil }
         let suffix = " --browser-bridge \(browser.rawValue)"
@@ -111,7 +112,10 @@ enum BrowserConnection {
             lines[1].hasPrefix("exec '"), lines[1].hasSuffix("'\(suffix)")
         else { return nil }
         let body = lines[1].dropFirst("exec '".count).dropLast("'\(suffix)".count)
-        return String(body).replacingOccurrences(of: "'\\''", with: "'")
+        let pieces = body.components(separatedBy: "'\\''")
+        guard pieces.allSatisfy({ !$0.contains("'") }) else { return nil }
+        let target = pieces.joined(separator: "'")
+        return target.isEmpty ? nil : target
     }
 
     static func register(
@@ -130,8 +134,7 @@ enum BrowserConnection {
         try files.prepare()
         let quotedExecutable = "'" + executable.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
         let command = "#!/bin/sh\nexec \(quotedExecutable) --browser-bridge \(browser.rawValue)\n"
-        try Data(command.utf8).write(to: wrapper, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: wrapper.path)
+        try BrowserBridgeFiles.writeDataAtomically(Data(command.utf8), to: wrapper, permissions: 0o700)
         try FileManager.default.createDirectory(
             at: destination.deletingLastPathComponent(),
             withIntermediateDirectories: true)
@@ -139,7 +142,7 @@ enum BrowserConnection {
             path: wrapper.path,
             allowedOrigins: browser == .firefox ? nil : ["chrome-extension://ondlkkgoojehpidcppniiegplknkaioa/"],
             allowedExtensions: browser == .firefox ? ["browser@wink.org"] : nil)
-        try BrowserBridgeFiles.write(manifest, at: destination)
+        try BrowserBridgeFiles.write(manifest, at: destination, permissions: 0o644)
         BrowserRegistrationTracker.shared.bump()
     }
 

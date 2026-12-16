@@ -1037,7 +1037,7 @@ final class BreakEngineTests: XCTestCase {
         XCTAssertEqual(engine.remainingSeconds, 59)
     }
 
-    func testStrictBreakRollbackWithoutStrictElapsedCapsRemainingAndLeavesNonStrictUnchanged() throws {
+    func testStrictAndRegularBreakRollbackPreserveRemainingTimeWithoutFreezing() throws {
         var strict = makeEngine()
         var settings = strict.settings
         settings.breakPresentation.strictLockoutEnabled = true
@@ -1056,9 +1056,13 @@ final class BreakEngineTests: XCTestCase {
         _ = regular.startBreak(now: origin)
         XCTAssertEqual(regular.tick(now: time(10)), [])
         XCTAssertEqual(regular.tick(now: time(-100)), [])
-        XCTAssertEqual(regular.remainingSeconds, 20)
-        XCTAssertEqual(regular.countdownDeadline, time(20))
-        XCTAssertEqual(regular.progress, 0)
+        XCTAssertEqual(regular.remainingSeconds, 10)
+        XCTAssertEqual(regular.countdownDeadline, time(-90))
+        XCTAssertEqual(regular.progress, 0.5, accuracy: 0.00001)
+        let regularFinished = try finishedRecord(regular.tick(now: time(-90)))
+        XCTAssertTrue(regularFinished.completed)
+        XCTAssertEqual(regularFinished.durationSeconds, 20)
+        XCTAssertEqual(regularFinished.date, time(-90))
     }
 
     func testStrictBreakForwardWallJumpUsesContinuousElapsed() throws {
@@ -1131,5 +1135,186 @@ final class BreakEngineTests: XCTestCase {
         XCTAssertTrue(finished.completed)
         XCTAssertEqual(finished.durationSeconds, 20)
         XCTAssertEqual(finished.date, jumped.addingTimeInterval(19))
+    }
+
+    func testPreparePlannedBreakBeyondHeadsUpPreservesCountdownPauseAndSnooze() {
+        var engine = makeEngine()
+        var plan = PlannedBreak()
+        plan.durationMinutes = 5
+        plan.title = "Standup"
+        let occurrence = PlannedBreakOccurrence(plan: plan, date: time(10))
+        XCTAssertEqual(engine.preparePlannedBreak(occurrence, now: origin), [.headsUp])
+        XCTAssertEqual(engine.phase, .preparing)
+        XCTAssertEqual(engine.remainingSeconds, 10)
+        XCTAssertEqual(engine.progress, 0, accuracy: 0.00001)
+        XCTAssertEqual(engine.tick(now: time(2)), [])
+        XCTAssertEqual(engine.remainingSeconds, 8)
+        XCTAssertEqual(engine.progress, 0.2, accuracy: 0.00001)
+
+        var paused = engine
+        _ = paused.pause(now: time(2))
+        XCTAssertEqual(paused.remainingSeconds, 8)
+        XCTAssertEqual(paused.resume(now: time(50)), [])
+        XCTAssertEqual(paused.remainingSeconds, 8)
+        XCTAssertEqual(paused.tick(now: time(57)), [])
+        XCTAssertEqual(paused.tick(now: time(58)), [.breakStarted(.short)])
+
+        XCTAssertEqual(engine.snooze(seconds: 60, now: time(2)), [])
+        XCTAssertEqual(engine.phase, .focusing)
+        XCTAssertEqual(engine.remainingSeconds, 68)
+    }
+
+    func testShorteningRestAtFractionalTimestampPreservesCompletedAndSnoozedDuration() throws {
+        let fractionalOrigin = Date(timeIntervalSince1970: 1_765_800_000.3)
+        var settings = makeEngine().settings
+        settings.breakDurationSeconds = 20
+        var started = BreakEngine(settings: settings, now: fractionalOrigin)
+        _ = started.startBreak(now: fractionalOrigin)
+        var shortened = settings
+        shortened.breakDurationSeconds = 5
+        let elapsedTime = fractionalOrigin.addingTimeInterval(15.0)
+        started.updateSettings(shortened, now: elapsedTime)
+
+        var completedEngine = started
+        let completed = try finishedRecord(completedEngine.tick(now: elapsedTime))
+        XCTAssertTrue(completed.completed)
+        XCTAssertEqual(completed.durationSeconds, 15)
+
+        var skippedEngine = started
+        let skipped = try finishedRecord(skippedEngine.skipBreak(now: elapsedTime))
+        XCTAssertFalse(skipped.completed)
+        XCTAssertEqual(skipped.durationSeconds, 15)
+
+        var snoozedEngine = started
+        let snoozed = try finishedRecord(snoozedEngine.snooze(minutes: 1, now: elapsedTime))
+        XCTAssertFalse(snoozed.completed)
+        XCTAssertEqual(snoozed.durationSeconds, 15)
+        XCTAssertEqual(snoozedEngine.snoozedDurationSeconds, 15)
+    }
+
+    func testResettingPausedHeldCompletedBreakRecordsCompletionAndAdvancesCadence() throws {
+        var engine = makeEngine()
+        var settings = engine.settings
+        settings.breakPresentation.holdUntilEnded = true
+        engine.updateSettings(settings, now: origin)
+
+        _ = engine.startBreak(now: origin)
+        XCTAssertEqual(engine.tick(now: time(20)), [])
+        XCTAssertTrue(engine.isHoldingCompletedBreak)
+        _ = engine.endHeldBreak(now: time(25))
+        XCTAssertEqual(engine.completedBreaks, 1)
+        XCTAssertEqual(engine.currentBreakKind, .short)
+
+        _ = engine.startBreak(now: time(30))
+        XCTAssertEqual(engine.tick(now: time(50)), [])
+        XCTAssertTrue(engine.isHoldingCompletedBreak)
+        _ = engine.pause(now: time(55))
+        XCTAssertTrue(engine.isHoldingCompletedBreak)
+        let record = try finishedRecord(engine.resume(now: time(100), reset: true))
+        XCTAssertTrue(record.completed)
+        XCTAssertEqual(record.durationSeconds, 20)
+        XCTAssertEqual(engine.completedBreaks, 2)
+        XCTAssertEqual(engine.phase, .focusing)
+        XCTAssertEqual(engine.currentBreakKind, .long)
+    }
+
+    func testBackwardClockJumpRebasesFocusWarningWaitingAndHeldBreak() throws {
+        // Active focus timer rebases deadline instead of freezing for the rollback duration.
+        var focus = makeEngine()
+        XCTAssertEqual(focus.tick(now: time(20)), [])
+        XCTAssertEqual(focus.remainingSeconds, 40)
+        let rolledFocus = time(20 - 3_600)
+        XCTAssertEqual(focus.tick(now: rolledFocus), [])
+        XCTAssertEqual(focus.remainingSeconds, 40)
+        XCTAssertEqual(focus.countdownDeadline, rolledFocus.addingTimeInterval(40))
+        XCTAssertEqual(focus.progress, 20.0 / 60.0, accuracy: 0.00001)
+        XCTAssertEqual(focus.tick(now: rolledFocus.addingTimeInterval(1)), [])
+        XCTAssertEqual(focus.remainingSeconds, 39)
+
+        // Active five-second warning preserves remaining warning seconds instead of inflating.
+        var warning = makeEngine()
+        XCTAssertEqual(warning.tick(now: time(55)), [.headsUp])
+        XCTAssertEqual(warning.tick(now: time(57)), [])
+        XCTAssertEqual(warning.remainingSeconds, 3)
+        let rolledWarning = time(57 - 300)
+        XCTAssertEqual(warning.tick(now: rolledWarning), [])
+        XCTAssertEqual(warning.phase, .preparing)
+        XCTAssertEqual(warning.remainingSeconds, 3)
+        XCTAssertEqual(warning.countdownDeadline, rolledWarning.addingTimeInterval(3))
+        XCTAssertEqual(warning.tick(now: rolledWarning.addingTimeInterval(3)), [.breakStarted(.short)])
+
+        // Waiting at zero keeps zero remaining across both small and large rollbacks.
+        var waiting = makeEngine()
+        XCTAssertEqual(waiting.tick(now: time(55), allowAutomaticBreak: false), [.headsUp])
+        XCTAssertEqual(waiting.tick(now: time(120), allowAutomaticBreak: false), [])
+        XCTAssertEqual(waiting.focusDeadline, time(60))
+        XCTAssertEqual(waiting.tick(now: time(90), allowAutomaticBreak: false), [])
+        XCTAssertEqual(waiting.remainingSeconds, 0)
+        XCTAssertEqual(waiting.focusDeadline, time(60))
+        XCTAssertEqual(waiting.tick(now: time(30), allowAutomaticBreak: false), [])
+        XCTAssertEqual(waiting.remainingSeconds, 0)
+        XCTAssertEqual(waiting.focusDeadline, time(30))
+        XCTAssertNil(waiting.countdownDeadline)
+
+        // Held completed break stays completed across a rollback and ends cleanly.
+        var held = makeEngine()
+        var settings = held.settings
+        settings.breakPresentation.holdUntilEnded = true
+        held.updateSettings(settings, now: origin)
+        _ = held.startBreak(now: origin)
+        XCTAssertEqual(held.tick(now: time(25)), [])
+        XCTAssertTrue(held.isHoldingCompletedBreak)
+        let rolledHeld = time(-3_600)
+        XCTAssertEqual(held.tick(now: rolledHeld), [])
+        XCTAssertTrue(held.isHoldingCompletedBreak)
+        let completed = try finishedRecord(held.endHeldBreak(now: rolledHeld.addingTimeInterval(-60)))
+        XCTAssertTrue(completed.completed)
+        XCTAssertEqual(completed.durationSeconds, 20)
+
+        // Direct pause/skip/snooze immediately after a rollback preserve prior elapsed/remaining time.
+        var directPause = makeEngine()
+        _ = directPause.tick(now: time(25))
+        _ = directPause.pause(now: time(-100))
+        XCTAssertEqual(directPause.remainingSeconds, 35)
+
+        var directSkip = makeEngine()
+        _ = directSkip.startBreak(now: origin)
+        _ = directSkip.tick(now: time(8))
+        let partial = try finishedRecord(directSkip.skipBreak(now: time(-100)))
+        XCTAssertFalse(partial.completed)
+        XCTAssertEqual(partial.durationSeconds, 8)
+    }
+
+    func testShorteningIntervalWhileWaitingPreservesFocusDeadlineAndUnrelatedEditKeepsPreparing() {
+        var settings = makeEngine().settings
+        settings.breakIntervalMinutes = 2
+        var waiting = BreakEngine(settings: settings, now: origin)
+        XCTAssertEqual(waiting.tick(now: time(115), allowAutomaticBreak: false), [.headsUp])
+        XCTAssertEqual(waiting.tick(now: time(180), allowAutomaticBreak: false), [])
+        XCTAssertEqual(waiting.phase, .preparing)
+        XCTAssertEqual(waiting.remainingSeconds, 0)
+        XCTAssertEqual(waiting.focusDeadline, time(120))
+
+        // Shortening breakIntervalMinutes while waiting at zero must not shift focusDeadline forward.
+        settings.breakIntervalMinutes = 1
+        waiting.updateSettings(settings, now: time(180))
+        XCTAssertEqual(waiting.phase, .preparing)
+        XCTAssertEqual(waiting.remainingSeconds, 0)
+        XCTAssertEqual(waiting.focusDeadline, time(120))
+
+        // An unrelated settings edit must not drop a beyond-heads-up prepared plan back to focusing.
+        var planned = makeEngine()
+        var plan = PlannedBreak()
+        plan.durationMinutes = 5
+        plan.title = "Standup"
+        let occurrence = PlannedBreakOccurrence(plan: plan, date: time(10))
+        XCTAssertEqual(planned.preparePlannedBreak(occurrence, now: origin), [.headsUp])
+        var unrelated = planned.settings
+        unrelated.breakTheme = "blurImage"
+        planned.updateSettings(unrelated, now: time(1))
+        XCTAssertEqual(planned.phase, .preparing)
+        XCTAssertEqual(planned.remainingSeconds, 9)
+        XCTAssertEqual(planned.tick(now: time(5)), [])
+        XCTAssertEqual(planned.tick(now: time(10)), [.breakStarted(.short)])
     }
 }

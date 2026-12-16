@@ -15,7 +15,7 @@ enum WinkEntry {
             && !arguments.contains("--interactive")
         {
             // Run before installing the app delegate or starting the reminder timer.
-            let failures = AppModel.smokeTestFailures()
+            let failures = AppModel.smokeTestFailures() + AppDelegate.backgroundSmokeTestFailures()
             guard failures.isEmpty else {
                 fputs("Wink background smoke test failed: \(failures.joined(separator: ", ")).\n", stderr)
                 exit(EXIT_FAILURE)

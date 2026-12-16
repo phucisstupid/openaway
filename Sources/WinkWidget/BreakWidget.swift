@@ -30,35 +30,57 @@ private struct BreakStatusProvider: TimelineProvider {
         if snapshot.status.showsCountdown, let deadline = snapshot.deadline, deadline > now {
             entries.append(BreakStatusEntry(date: deadline, snapshot: snapshot.display(at: deadline)))
         }
-        let policy: TimelineReloadPolicy =
-            if let deadline = snapshot.deadline {
-                .after(deadline)
-            } else {
-                // Keep a conservative hourly reload so WidgetKit self-heals if a background reload is throttled.
-                .after(now.addingTimeInterval(3600))
-            }
+        let hourly = now.addingTimeInterval(3600)
+        // Recover from a throttled update even when the next countdown spans several hours.
+        let policy = TimelineReloadPolicy.after(min(snapshot.deadline ?? hourly, hourly))
         completion(Timeline(entries: entries, policy: policy))
     }
 
     private func readSnapshot() -> BreakWidgetSnapshot {
-        var user = passwd()
-        var result: UnsafeMutablePointer<passwd>?
-        var buffer = [CChar](repeating: 0, count: 16_384)
-        // Foundation's home path in a sandbox points at the extension container.
-        let home = buffer.withUnsafeMutableBufferPointer { bytes -> URL? in
-            guard getpwuid_r(getuid(), &user, bytes.baseAddress, bytes.count, &result) == 0,
-                result != nil, let path = user.pw_dir
-            else { return nil }
-            return URL(fileURLWithPath: String(cString: path), isDirectory: true)
+        guard let file = Self.homeDirectory()?.appendingPathComponent(BreakWidgetSnapshot.relativePath) else {
+            return BreakWidgetSnapshot(status: .unavailable)
         }
-        guard let file = home?.appendingPathComponent(BreakWidgetSnapshot.relativePath),
-            let handle = try? FileHandle(forReadingFrom: file)
+        var fd: Int32 = -1
+        repeat {
+            fd = Darwin.open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        } while fd < 0 && errno == EINTR
+        guard fd >= 0 else { return BreakWidgetSnapshot(status: .unavailable) }
+        defer { _ = Darwin.close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0,
+            (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+            info.st_size >= 0 && info.st_size <= 65_536
         else { return BreakWidgetSnapshot(status: .unavailable) }
-        defer { try? handle.close() }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
         guard let data = try? handle.read(upToCount: 65_537), data.count <= 65_536,
             let snapshot = try? JSONDecoder().decode(BreakWidgetSnapshot.self, from: data)
         else { return BreakWidgetSnapshot(status: .unavailable) }
         return snapshot
+    }
+
+    private static func homeDirectory() -> URL? {
+        // Foundation's home path in a sandbox points at the extension container.
+        let suggested = sysconf(_SC_GETPW_R_SIZE_MAX)
+        var size = suggested > 0 ? min(max(Int(suggested), 4_096), 16_384) : 4_096
+        let uid = getuid()
+        while size <= 262_144 {
+            var user = passwd()
+            var result: UnsafeMutablePointer<passwd>?
+            var buffer = [CChar](repeating: 0, count: size)
+            let lookup: (status: Int32, home: URL?) = buffer.withUnsafeMutableBufferPointer { bytes in
+                let status = getpwuid_r(uid, &user, bytes.baseAddress, bytes.count, &result)
+                guard status == 0, result != nil, let path = user.pw_dir else {
+                    return (status, nil)
+                }
+                return (0, URL(fileURLWithPath: String(cString: path), isDirectory: true))
+            }
+            if lookup.status == 0 {
+                return lookup.home
+            }
+            guard lookup.status == ERANGE else { return nil }
+            size *= 2
+        }
+        return nil
     }
 }
 
@@ -91,6 +113,7 @@ private struct BreakStatusView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
         .accessibilityHint("Opens Wink")
         .widgetURL(BreakWidgetSnapshot.launchURL)
     }

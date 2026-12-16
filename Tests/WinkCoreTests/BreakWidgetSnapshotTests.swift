@@ -66,4 +66,36 @@ final class BreakWidgetSnapshotTests: XCTestCase {
         XCTAssertTrue(engine.isHoldingCompletedBreak)
         XCTAssertNil(engine.countdownDeadline)
     }
+
+    func testCorruptOrUnknownSnapshotJSONThrows() {
+        let invalidPayloads = [
+            "{}",
+            #"{"status":"unknownFuture"}"#,
+            #"{"status":"focusing","deadline":"bad"}"#,
+            #"{"status":null}"#,
+        ]
+        for payload in invalidPayloads {
+            XCTAssertThrowsError(
+                try JSONDecoder().decode(BreakWidgetSnapshot.self, from: Data(payload.utf8)), payload)
+        }
+    }
+
+    func testNonFiniteDeadlinesSanitizeAndDistinctCountdownDeadlinesAreNotEqual() throws {
+        let now = Date(timeIntervalSince1970: 1_000)
+        for badInterval in [Double.nan, .infinity, -.infinity] {
+            let badDate = Date(timeIntervalSinceReferenceDate: badInterval)
+            let snapshot = BreakWidgetSnapshot(status: .focusing, deadline: badDate)
+            XCTAssertNil(snapshot.deadline)
+            XCTAssertEqual(snapshot.display(at: now), BreakWidgetSnapshot(status: .unavailable))
+            let encoded = try JSONEncoder().encode(snapshot)
+            XCTAssertEqual(try JSONDecoder().decode(BreakWidgetSnapshot.self, from: encoded), snapshot)
+        }
+
+        let first = BreakWidgetSnapshot(status: .focusing, deadline: now.addingTimeInterval(600))
+        let snoozed = BreakWidgetSnapshot(status: .focusing, deadline: now.addingTimeInterval(900))
+        XCTAssertNotEqual(first, snoozed)
+        XCTAssertEqual(
+            BreakWidgetSnapshot(status: .paused, deadline: now.addingTimeInterval(600)),
+            BreakWidgetSnapshot(status: .paused, deadline: now.addingTimeInterval(900)))
+    }
 }

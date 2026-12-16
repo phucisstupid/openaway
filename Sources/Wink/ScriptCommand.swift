@@ -143,8 +143,17 @@ final class WinkScriptCommand: NSScriptCommand {
         let turnOff: OSType = 0x4f66_665f
         let turnOn: OSType = 0x4f6e_5f5f
         let restart: OSType = 0x5273_6574
+        let showSettings: OSType = 0x5365_7473
 
-        guard succeeded(pause, arguments: ["duration": 60]), testModel.engine.phase == .paused,
+        Self.model = nil
+        guard rejected(pause) else { return false }
+        Self.model = testModel
+
+        guard rejected(pause, arguments: ["duration": 0]),
+            rejected(pause, arguments: ["duration": 86_401]),
+            succeeded(pause), testModel.engine.phase == .paused,
+            succeeded(resume), testModel.engine.phase != .paused,
+            succeeded(pause, arguments: ["duration": 60]), testModel.engine.phase == .paused,
             rejected(restart),
             succeeded(resume), testModel.engine.phase != .paused
         else { return false }
@@ -162,13 +171,20 @@ final class WinkScriptCommand: NSScriptCommand {
         else { return false }
 
         guard rejected(custom, arguments: ["duration": 4]),
+            rejected(custom, arguments: ["duration": 7_201]),
             rejected(delay, arguments: ["duration": 0]),
+            rejected(delay, arguments: ["duration": 10_801]),
             succeeded(turnOff), testModel.isStopped,
             rejected(pause, arguments: ["duration": 60]), !testModel.isManuallyPaused,
             rejected(delay, arguments: ["duration": 120]),
             rejected(skip),
-            succeeded(turnOn), !testModel.isStopped
+            // One-off breaks while reminders are off can still be started and paused.
+            succeeded(next), testModel.engine.hasActiveBreak,
+            succeeded(pause, arguments: ["duration": 60]), testModel.engine.phase == .paused,
+            succeeded(resume), testModel.engine.hasActiveBreak
         else { return false }
+        testModel.skipBreak()
+        guard succeeded(turnOn), !testModel.isStopped else { return false }
 
         testModel.previewBreak()
         guard rejected(restart), rejected(delay, arguments: ["duration": 120]), rejected(skip), testModel.isPreviewing
@@ -191,6 +207,7 @@ final class WinkScriptCommand: NSScriptCommand {
             rejected(delay, arguments: ["duration": 120]),
             rejected(turnOff),
             rejected(restart),
+            rejected(showSettings),
             succeeded(beginRecording, arguments: ["sessionName": "Smoke test"]), testModel.isQuietForRecording,
             succeeded(endRecording, arguments: ["sessionName": "Smoke test"]), !testModel.isQuietForRecording
         else { return false }
