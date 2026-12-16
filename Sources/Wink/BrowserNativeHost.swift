@@ -156,7 +156,7 @@ enum BrowserNativeHost {
         ) {
             lock.withLock {
                 guard source == nil else { return }
-                let fd: Int32 = directory.withUnsafeFileSystemRepresentation { path in
+                let fd: Int32 = BrowserBridgeFiles.withFileSystemPath(of: directory) { path in
                     guard let path else { return -1 }
                     return Darwin.open(path, O_EVTONLY | O_CLOEXEC)
                 }
@@ -274,13 +274,19 @@ enum BrowserNativeHost {
             let inputDecoder = JSONDecoder()
             defer { inbox.close() }
             let handle = FileHandle.standardInput
-            while let payload = try? BrowserNativeMessage.read(from: handle) {
-                guard let input = try? inputDecoder.decode(Input.self, from: payload) else { continue }
-                if input.type == "hello" {
-                    inbox.requestSync()
-                } else if input.type == "activeDomain" {
-                    inbox.setDomain(input.domain.flatMap(BrowserDomain.normalize), at: Date())
+            while true {
+                let keepReading: Bool = autoreleasepool {
+                    guard let payload = try? BrowserNativeMessage.read(from: handle) else { return false }
+                    if let input = try? inputDecoder.decode(Input.self, from: payload) {
+                        if input.type == "hello" {
+                            inbox.requestSync()
+                        } else if input.type == "activeDomain" {
+                            inbox.setDomain(input.domain.flatMap(BrowserDomain.normalize), at: Date())
+                        }
+                    }
+                    return true
                 }
+                if !keepReading { break }
             }
         }
 
@@ -293,99 +299,104 @@ enum BrowserNativeHost {
         var lastReportWrite = Date.distantPast
         var reportWritten = false
         while inbox.isOpen && isExecutableFile(at: wrapper) {
-            inbox.clearWakeup()
-            watcher.startIfNeeded(
-                directory: files.directory,
-                stateURL: files.state,
-                hostURL: files.host,
-                wrapperURL: wrapper
-            ) {
-                inbox.signalWakeup()
-            }
-            let stamp = HostFilesStamp.capture(state: files.state, host: files.host, wrapper: wrapper)
-            watcher.recordStamp(stamp)
-            let now = Date()
-            let publishedState: BrowserBridgeState?
-            if let stateStamp = stamp.state {
-                if let cached = cachedState, cached.stamp == stateStamp {
-                    publishedState = cached.value
-                } else if let readResult = BrowserBridgeFiles.readBoundedRegularDataWithStamp(
-                    at: files.state, maxBytes: 65_536)
-                {
-                    let decoded = try? decoder.decode(BrowserBridgeState.self, from: readResult.data)
-                    cachedState = (readResult.stamp, decoded)
-                    publishedState = decoded
+            let keepRunning: Bool = autoreleasepool {
+                inbox.clearWakeup()
+                watcher.startIfNeeded(
+                    directory: files.directory,
+                    stateURL: files.state,
+                    hostURL: files.host,
+                    wrapperURL: wrapper
+                ) {
+                    inbox.signalWakeup()
+                }
+                let stamp = HostFilesStamp.capture(state: files.state, host: files.host, wrapper: wrapper)
+                watcher.recordStamp(stamp)
+                let now = Date()
+                let publishedState: BrowserBridgeState?
+                if let stateStamp = stamp.state {
+                    if let cached = cachedState, cached.stamp == stateStamp {
+                        publishedState = cached.value
+                    } else if let readResult = BrowserBridgeFiles.readBoundedRegularDataWithStamp(
+                        at: files.state, maxBytes: 65_536)
+                    {
+                        let decoded = try? decoder.decode(BrowserBridgeState.self, from: readResult.data)
+                        cachedState = (readResult.stamp, decoded)
+                        publishedState = decoded
+                    } else {
+                        cachedState = nil
+                        publishedState = nil
+                    }
                 } else {
                     cachedState = nil
                     publishedState = nil
                 }
-            } else {
-                cachedState = nil
-                publishedState = nil
-            }
-            let state: BrowserBridgeState
-            if let publishedState, publishedState.isCurrent(at: now) {
-                state = publishedState
-            } else {
-                let hostHeartbeat: BrowserHostHeartbeat?
-                if let hostStamp = stamp.host {
-                    if let cached = cachedHost, cached.stamp == hostStamp {
-                        hostHeartbeat = cached.value
-                    } else if let readResult = BrowserBridgeFiles.readBoundedRegularDataWithStamp(
-                        at: files.host, maxBytes: 65_536)
-                    {
-                        let decoded = try? decoder.decode(BrowserHostHeartbeat.self, from: readResult.data)
-                        cachedHost = (readResult.stamp, decoded)
-                        hostHeartbeat = decoded
+                let state: BrowserBridgeState
+                if let publishedState, publishedState.isCurrent(at: now) {
+                    state = publishedState
+                } else {
+                    let hostHeartbeat: BrowserHostHeartbeat?
+                    if let hostStamp = stamp.host {
+                        if let cached = cachedHost, cached.stamp == hostStamp {
+                            hostHeartbeat = cached.value
+                        } else if let readResult = BrowserBridgeFiles.readBoundedRegularDataWithStamp(
+                            at: files.host, maxBytes: 65_536)
+                        {
+                            let decoded = try? decoder.decode(BrowserHostHeartbeat.self, from: readResult.data)
+                            cachedHost = (readResult.stamp, decoded)
+                            hostHeartbeat = decoded
+                        } else {
+                            cachedHost = nil
+                            hostHeartbeat = nil
+                        }
                     } else {
                         cachedHost = nil
                         hostHeartbeat = nil
                     }
-                } else {
-                    cachedHost = nil
-                    hostHeartbeat = nil
-                }
-                if let hostHeartbeat, hostHeartbeat.isCurrent(at: now) {
-                    state = BrowserBridgeState(
-                        connected: true, tracking: false, blocking: false, blockAll: false, domains: [],
-                        expiresAt: hostHeartbeat.expiresAt)
-                } else {
-                    state = BrowserBridgeState(
-                        connected: false, tracking: false, blocking: false, blockAll: false, domains: [], expiresAt: 0)
-                }
-            }
-            let (domain, changedAt, forceSend) = inbox.snapshot(tracking: state.tracking)
-            if shouldForwardState(state, lastSent: lastSentState, forceSend: forceSend) {
-                do {
-                    try FileHandle.standardOutput.write(
-                        contentsOf: BrowserNativeMessage.frame(state, encoder: encoder))
-                    lastSentState = state
-                } catch {
-                    return
-                }
-            }
-            if let domain {
-                if domain != lastWrittenDomain || abs(now.timeIntervalSince(lastReportWrite)) >= 1.5 {
-                    lastReportWrite = now
-                    if (try? BrowserBridgeFiles.write(
-                        BrowserDomainReport(date: now, hostname: domain, changedAt: changedAt ?? now),
-                        at: report,
-                        encoder: encoder)) != nil
-                    {
-                        lastWrittenDomain = domain
-                        reportWritten = true
+                    if let hostHeartbeat, hostHeartbeat.isCurrent(at: now) {
+                        state = BrowserBridgeState(
+                            connected: true, tracking: false, blocking: false, blockAll: false, domains: [],
+                            expiresAt: hostHeartbeat.expiresAt)
+                    } else {
+                        state = BrowserBridgeState(
+                            connected: false, tracking: false, blocking: false, blockAll: false, domains: [],
+                            expiresAt: 0)
                     }
                 }
-            } else if reportWritten || lastWrittenDomain != nil {
-                BrowserBridgeFiles.unlinkIfPresent(report)
-                lastWrittenDomain = nil
-                lastReportWrite = .distantPast
-                reportWritten = false
+                let (domain, changedAt, forceSend) = inbox.snapshot(tracking: state.tracking)
+                if shouldForwardState(state, lastSent: lastSentState, forceSend: forceSend) {
+                    do {
+                        try FileHandle.standardOutput.write(
+                            contentsOf: BrowserNativeMessage.frame(state, encoder: encoder))
+                        lastSentState = state
+                    } catch {
+                        return false
+                    }
+                }
+                if let domain {
+                    if domain != lastWrittenDomain || abs(now.timeIntervalSince(lastReportWrite)) >= 1.5 {
+                        lastReportWrite = now
+                        if (try? BrowserBridgeFiles.write(
+                            BrowserDomainReport(date: now, hostname: domain, changedAt: changedAt ?? now),
+                            at: report,
+                            encoder: encoder)) != nil
+                        {
+                            lastWrittenDomain = domain
+                            reportWritten = true
+                        }
+                    }
+                } else if reportWritten || lastWrittenDomain != nil {
+                    BrowserBridgeFiles.unlinkIfPresent(report)
+                    lastWrittenDomain = nil
+                    lastReportWrite = .distantPast
+                    reportWritten = false
+                }
+                let waitSeconds = nextWaitSeconds(
+                    state: state, lastSent: lastSentState, domain: domain,
+                    lastReportWrite: lastReportWrite, isWatching: watcher.isWatching, now: now)
+                inbox.wait(timeout: .milliseconds(Int(ceil(waitSeconds * 1_000))))
+                return true
             }
-            let waitSeconds = nextWaitSeconds(
-                state: state, lastSent: lastSentState, domain: domain,
-                lastReportWrite: lastReportWrite, isWatching: watcher.isWatching, now: now)
-            inbox.wait(timeout: .milliseconds(Int(ceil(waitSeconds * 1_000))))
+            if !keepRunning { return }
         }
     }
 }

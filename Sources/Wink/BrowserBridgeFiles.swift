@@ -73,7 +73,7 @@ struct BrowserFileStamp: Equatable, Sendable {
     }
 
     static func captureRegular(at url: URL) -> BrowserFileStamp? {
-        url.withUnsafeFileSystemRepresentation { path in
+        BrowserBridgeFiles.withFileSystemPath(of: url) { path in
             guard let path else { return nil }
             var info = stat()
             guard lstat(path, &info) == 0,
@@ -101,15 +101,28 @@ struct BrowserBridgeFiles {
     static let applicationSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
 
     let directory: URL
-    var state: URL { directory.appendingPathComponent("state.json") }
-    var host: URL { directory.appendingPathComponent("host.json") }
+    let state: URL
+    let host: URL
 
     init(applicationSupport: URL = Self.applicationSupport) {
         self.init(dataDirectory: applicationSupport.appendingPathComponent("org.wink.Wink", isDirectory: true))
     }
 
     init(dataDirectory: URL) {
-        directory = dataDirectory.appendingPathComponent("browser", isDirectory: true)
+        let dir = dataDirectory.appendingPathComponent("browser", isDirectory: true)
+        directory = dir
+        state = dir.appendingPathComponent("state.json", isDirectory: false)
+        host = dir.appendingPathComponent("host.json", isDirectory: false)
+    }
+
+    static func withFileSystemPath<T>(of url: URL, _ body: (UnsafePointer<CChar>?) throws -> T) rethrows -> T {
+        let path = url.path(percentEncoded: false)
+        if !path.isEmpty, path.utf8.allSatisfy({ $0 < 0x80 }) {
+            return try path.withCString { try body($0) }
+        }
+        return try autoreleasepool {
+            try url.withUnsafeFileSystemRepresentation { try body($0) }
+        }
     }
 
     func prepare() throws {
@@ -129,7 +142,7 @@ struct BrowserBridgeFiles {
     }
 
     static func isExecutableRegularFile(at url: URL) -> Bool {
-        url.withUnsafeFileSystemRepresentation { path in
+        withFileSystemPath(of: url) { path in
             guard let path else { return false }
             var info = stat()
             guard lstat(path, &info) == 0,
@@ -144,7 +157,7 @@ struct BrowserBridgeFiles {
     }
 
     func reports() -> [(browser: SupportedBrowser, url: URL)] {
-        let dirFD: Int32 = directory.withUnsafeFileSystemRepresentation { path in
+        let dirFD: Int32 = Self.withFileSystemPath(of: directory) { path in
             guard let path else { return -1 }
             return Darwin.open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         }
@@ -224,7 +237,7 @@ struct BrowserBridgeFiles {
     }
 
     func directoryModTime() -> (sec: Int, nsec: Int)? {
-        directory.withUnsafeFileSystemRepresentation { path in
+        Self.withFileSystemPath(of: directory) { path in
             guard let path else { return nil }
             var info = stat()
             guard stat(path, &info) == 0 else { return nil }
@@ -233,81 +246,78 @@ struct BrowserBridgeFiles {
     }
 
     static func unlinkIfPresent(_ url: URL) {
-        url.withUnsafeFileSystemRepresentation { path in
+        withFileSystemPath(of: url) { path in
             guard let path else { return }
             _ = Darwin.unlink(path)
         }
     }
 
     static func writeDataAtomically(_ data: Data, to url: URL, permissions: mode_t = 0o600) throws {
-        let dir = url.deletingLastPathComponent()
-        let name = url.lastPathComponent
-        let tempURL = dir.appendingPathComponent(
-            ".\(name).tmp.\(getpid()).\(AtomicTempCounter.shared.next())", isDirectory: false)
-        let fd: Int32 = tempURL.withUnsafeFileSystemRepresentation { tempPath in
-            guard let tempPath else {
-                errno = EINVAL
-                return -1
+        try withFileSystemPath(of: url) { destPath in
+            guard let destPath else {
+                throw POSIXError(.EINVAL)
             }
-            return Darwin.open(tempPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, permissions)
-        }
-        guard fd >= 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
-        var closed = false
-        func cleanup() {
-            if !closed {
-                Darwin.close(fd)
-                closed = true
+            let destString = String(cString: destPath)
+            let tempString: String
+            if let slash = destString.lastIndex(of: "/") {
+                let dir = destString[...slash]
+                let name = destString[destString.index(after: slash)...]
+                tempString = "\(dir).\(name).tmp.\(getpid()).\(AtomicTempCounter.shared.next())"
+            } else {
+                tempString = ".\(destString).tmp.\(getpid()).\(AtomicTempCounter.shared.next())"
             }
-            unlinkIfPresent(tempURL)
-        }
-        if fchmod(fd, permissions) != 0 {
-            let err = errno
-            cleanup()
-            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
-        }
-        if !data.isEmpty {
-            let writeErrno: Int32 = data.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { return 0 }
-                var written = 0
-                while written < raw.count {
-                    let count = Darwin.write(fd, base.advanced(by: written), raw.count - written)
-                    if count > 0 {
-                        written += count
-                    } else if count < 0, errno == EINTR {
-                        continue
-                    } else {
-                        return count < 0 ? errno : EIO
+            try tempString.withCString { tempPath in
+                let fd = Darwin.open(tempPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, permissions)
+                guard fd >= 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                var closed = false
+                func cleanup() {
+                    if !closed {
+                        Darwin.close(fd)
+                        closed = true
+                    }
+                    _ = Darwin.unlink(tempPath)
+                }
+                if fchmod(fd, permissions) != 0 {
+                    let err = errno
+                    cleanup()
+                    throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+                }
+                if !data.isEmpty {
+                    let writeErrno: Int32 = data.withUnsafeBytes { raw in
+                        guard let base = raw.baseAddress else { return 0 }
+                        var written = 0
+                        while written < raw.count {
+                            let count = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                            if count > 0 {
+                                written += count
+                            } else if count < 0, errno == EINTR {
+                                continue
+                            } else {
+                                return count < 0 ? errno : EIO
+                            }
+                        }
+                        return 0
+                    }
+                    if writeErrno != 0 {
+                        cleanup()
+                        throw POSIXError(POSIXErrorCode(rawValue: writeErrno) ?? .EIO)
                     }
                 }
-                return 0
-            }
-            if writeErrno != 0 {
-                cleanup()
-                throw POSIXError(POSIXErrorCode(rawValue: writeErrno) ?? .EIO)
-            }
-        }
-        let closeResult = Darwin.close(fd)
-        closed = true
-        if closeResult != 0 {
-            let err = errno
-            unlinkIfPresent(tempURL)
-            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
-        }
-        let renamed = tempURL.withUnsafeFileSystemRepresentation { tempPath in
-            url.withUnsafeFileSystemRepresentation { destPath in
-                guard let tempPath, let destPath else {
-                    errno = EINVAL
-                    return false
+                let closeResult = Darwin.close(fd)
+                closed = true
+                if closeResult != 0 {
+                    let err = errno
+                    _ = Darwin.unlink(tempPath)
+                    throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
                 }
-                return Darwin.rename(tempPath, destPath) == 0
+                if Darwin.rename(tempPath, destPath) != 0 {
+                    let err = errno
+                    _ = Darwin.unlink(tempPath)
+                    throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+                }
             }
-        }
-        if !renamed {
-            let err = errno
-            unlinkIfPresent(tempURL)
-            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
         }
     }
 
@@ -320,7 +330,7 @@ struct BrowserBridgeFiles {
 
     static func readBoundedRegularDataWithStamp(at url: URL, maxBytes: Int) -> (data: Data, stamp: BrowserFileStamp)? {
         guard maxBytes >= 0, maxBytes < Int.max else { return nil }
-        let fd: Int32 = url.withUnsafeFileSystemRepresentation { path in
+        let fd: Int32 = withFileSystemPath(of: url) { path in
             guard let path else { return -1 }
             return Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         }
