@@ -106,7 +106,7 @@ final class ScreenTimeTracker {
             prune(now: now, calendar: calendar)
             updateDayBounds(for: now, calendar: calendar)
         }
-        if tracking && elapsed > 0 {
+        if tracking && elapsed.isFinite && elapsed > 0 {
             let end = recordedEnd ?? now
             let start = end.addingTimeInterval(-elapsed)
             let bundleID: String?
@@ -132,9 +132,11 @@ final class ScreenTimeTracker {
                     nil
                 }
             let website = bundleID.flatMap {
-                browser?.activeDomain(bundleID: $0, now: now, recordedEnd: recordedEnd)
+                browser?.activeDomainSample(bundleID: $0, now: now, recordedEnd: recordedEnd)
             }
-            log.record(from: start, to: end, application: app, website: website, calendar: calendar)
+            log.record(
+                from: start, to: end, application: app, website: website?.hostname, websiteSince: website?.changedAt,
+                calendar: calendar)
             dirty = true
             revision &+= 1
         }

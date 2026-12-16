@@ -50,6 +50,53 @@ struct BrowserDomainReport: Codable {
     let changedAt: Date?
 }
 
+struct ActiveBrowserDomain: Equatable {
+    let hostname: String
+    let changedAt: Date?
+}
+
+struct BrowserFileStamp: Equatable, Sendable {
+    let inode: UInt64
+    let mtimeSec: Int
+    let mtimeNsec: Int
+    let size: Int64
+
+    init(stat info: stat) {
+        inode = info.st_ino
+        mtimeSec = info.st_mtimespec.tv_sec
+        mtimeNsec = info.st_mtimespec.tv_nsec
+        size = info.st_size
+    }
+
+    var modificationDate: Date {
+        Date(timeIntervalSince1970: Double(mtimeSec) + Double(mtimeNsec) / 1_000_000_000)
+    }
+
+    static func captureRegular(at url: URL) -> BrowserFileStamp? {
+        url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return nil }
+            var info = stat()
+            guard lstat(path, &info) == 0,
+                (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG)
+            else { return nil }
+            return BrowserFileStamp(stat: info)
+        }
+    }
+}
+
+private final class AtomicTempCounter: @unchecked Sendable {
+    static let shared = AtomicTempCounter()
+    private let lock = NSLock()
+    private var counter: UInt64 = 0
+
+    func next() -> UInt64 {
+        lock.withLock {
+            counter &+= 1
+            return counter
+        }
+    }
+}
+
 struct BrowserBridgeFiles {
     static let applicationSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
 
@@ -75,9 +122,20 @@ struct BrowserBridgeFiles {
     }
 
     var hasRegisteredBrowser: Bool {
-        guard FileManager.default.fileExists(atPath: directory.path) else { return false }
+        guard directoryModTime() != nil else { return false }
         return SupportedBrowser.allCases.contains {
-            FileManager.default.isExecutableFile(atPath: wrapper(for: $0).path)
+            Self.isExecutableRegularFile(at: wrapper(for: $0))
+        }
+    }
+
+    static func isExecutableRegularFile(at url: URL) -> Bool {
+        url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return false }
+            var info = stat()
+            guard lstat(path, &info) == 0,
+                (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG)
+            else { return false }
+            return Darwin.access(path, X_OK) == 0
         }
     }
 
@@ -86,35 +144,186 @@ struct BrowserBridgeFiles {
     }
 
     func reports() -> [(browser: SupportedBrowser, url: URL)] {
-        let paths =
-            (try? FileManager.default.contentsOfDirectory(
-                at: directory,
-                includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles])) ?? []
-        return paths.compactMap { url in
-            let name = url.lastPathComponent
-            guard name.hasSuffix(".json"), let dash = name.firstIndex(of: "-"),
-                let browser = SupportedBrowser(rawValue: String(name[..<dash])),
-                UUID(uuidString: String(name[name.index(after: dash)...].dropLast(5))) != nil,
-                (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
-            else { return nil }
-            return (browser, url)
+        let dirFD: Int32 = directory.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return -1 }
+            return Darwin.open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         }
+        guard dirFD >= 0 else { return [] }
+        guard let dir = fdopendir(dirFD) else {
+            Darwin.close(dirFD)
+            return []
+        }
+        defer { closedir(dir) }
+
+        guard let nameOffset = MemoryLayout<dirent>.offset(of: \.d_name) else { return [] }
+        var results: [(browser: SupportedBrowser, url: URL)] = []
+        while let entry = readdir(dir) {
+            let fileType = Int32(entry.pointee.d_type)
+            guard fileType == DT_REG || fileType == DT_UNKNOWN else { continue }
+            let nameLen = Int(entry.pointee.d_namlen)
+            // Shortest valid name: "edge-" (5) + UUID (36) + ".json" (5) = 46; longest: "chromium-" (9) + 41 = 50.
+            guard nameLen >= 46, nameLen <= 50 else { continue }
+            let rawName = UnsafeRawPointer(entry).advanced(by: nameOffset)
+            let bytes = UnsafeBufferPointer(start: rawName.assumingMemoryBound(to: UInt8.self), count: nameLen)
+            guard let browser = Self.parseReportBrowser(bytes) else { continue }
+            let name = String(decoding: bytes, as: UTF8.self)
+            let url = directory.appendingPathComponent(name, isDirectory: false)
+            if fileType == DT_UNKNOWN, BrowserFileStamp.captureRegular(at: url) == nil {
+                continue
+            }
+            results.append((browser, url))
+        }
+        return results
+    }
+
+    private static func parseReportBrowser(_ bytes: UnsafeBufferPointer<UInt8>) -> SupportedBrowser? {
+        let len = bytes.count
+        // Must end with ".json"
+        guard bytes[len - 5] == 0x2E, bytes[len - 4] == 0x6A, bytes[len - 3] == 0x73,
+            bytes[len - 2] == 0x6F, bytes[len - 1] == 0x6E
+        else { return nil }
+        let uuidStart = len - 41
+        guard bytes[uuidStart - 1] == 0x2D else { return nil }
+        let prefixLen = uuidStart - 1
+        let browser: SupportedBrowser
+        switch prefixLen {
+        case 4 where bytes[0] == 0x65 && bytes[1] == 0x64 && bytes[2] == 0x67 && bytes[3] == 0x65:
+            browser = .edge
+        case 5
+        where bytes[0] == 0x62 && bytes[1] == 0x72 && bytes[2] == 0x61 && bytes[3] == 0x76 && bytes[4] == 0x65:
+            browser = .brave
+        case 6
+        where bytes[0] == 0x63 && bytes[1] == 0x68 && bytes[2] == 0x72 && bytes[3] == 0x6F && bytes[4] == 0x6D
+            && bytes[5] == 0x65:
+            browser = .chrome
+        case 7
+        where bytes[0] == 0x66 && bytes[1] == 0x69 && bytes[2] == 0x72 && bytes[3] == 0x65 && bytes[4] == 0x66
+            && bytes[5] == 0x6F && bytes[6] == 0x78:
+            browser = .firefox
+        case 8
+        where bytes[0] == 0x63 && bytes[1] == 0x68 && bytes[2] == 0x72 && bytes[3] == 0x6F && bytes[4] == 0x6D
+            && bytes[5] == 0x69 && bytes[6] == 0x75 && bytes[7] == 0x6D:
+            browser = .chromium
+        default:
+            return nil
+        }
+        // Validate 36-char ASCII UUID: 8-4-4-4-12
+        for index in 0..<36 {
+            let byte = bytes[uuidStart + index]
+            if index == 8 || index == 13 || index == 18 || index == 23 {
+                guard byte == 0x2D else { return nil }
+            } else {
+                let isHex =
+                    (byte >= 0x30 && byte <= 0x39)
+                    || (byte >= 0x41 && byte <= 0x46)
+                    || (byte >= 0x61 && byte <= 0x66)
+                guard isHex else { return nil }
+            }
+        }
+        return browser
     }
 
     func directoryModTime() -> (sec: Int, nsec: Int)? {
-        var info = stat()
-        guard stat(directory.path, &info) == 0 else { return nil }
-        return (info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec)
+        directory.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return nil }
+            var info = stat()
+            guard stat(path, &info) == 0 else { return nil }
+            return (info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec)
+        }
     }
 
-    static func write<T: Encodable>(_ payload: T, at url: URL, encoder: JSONEncoder? = nil) throws {
+    static func unlinkIfPresent(_ url: URL) {
+        url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return }
+            _ = Darwin.unlink(path)
+        }
+    }
+
+    static func writeDataAtomically(_ data: Data, to url: URL, permissions: mode_t = 0o600) throws {
+        let dir = url.deletingLastPathComponent()
+        let name = url.lastPathComponent
+        let tempURL = dir.appendingPathComponent(
+            ".\(name).tmp.\(getpid()).\(AtomicTempCounter.shared.next())", isDirectory: false)
+        let fd: Int32 = tempURL.withUnsafeFileSystemRepresentation { tempPath in
+            guard let tempPath else {
+                errno = EINVAL
+                return -1
+            }
+            return Darwin.open(tempPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, permissions)
+        }
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        var closed = false
+        func cleanup() {
+            if !closed {
+                Darwin.close(fd)
+                closed = true
+            }
+            unlinkIfPresent(tempURL)
+        }
+        if fchmod(fd, permissions) != 0 {
+            let err = errno
+            cleanup()
+            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+        }
+        if !data.isEmpty {
+            let writeErrno: Int32 = data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return 0 }
+                var written = 0
+                while written < raw.count {
+                    let count = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                    if count > 0 {
+                        written += count
+                    } else if count < 0, errno == EINTR {
+                        continue
+                    } else {
+                        return count < 0 ? errno : EIO
+                    }
+                }
+                return 0
+            }
+            if writeErrno != 0 {
+                cleanup()
+                throw POSIXError(POSIXErrorCode(rawValue: writeErrno) ?? .EIO)
+            }
+        }
+        let closeResult = Darwin.close(fd)
+        closed = true
+        if closeResult != 0 {
+            let err = errno
+            unlinkIfPresent(tempURL)
+            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+        }
+        let renamed = tempURL.withUnsafeFileSystemRepresentation { tempPath in
+            url.withUnsafeFileSystemRepresentation { destPath in
+                guard let tempPath, let destPath else {
+                    errno = EINVAL
+                    return false
+                }
+                return Darwin.rename(tempPath, destPath) == 0
+            }
+        }
+        if !renamed {
+            let err = errno
+            unlinkIfPresent(tempURL)
+            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+        }
+    }
+
+    static func write<T: Encodable>(
+        _ payload: T, at url: URL, encoder: JSONEncoder? = nil, permissions: mode_t = 0o600
+    ) throws {
         let data = try (encoder ?? JSONEncoder()).encode(payload)
-        try data.write(to: url, options: .atomic)
+        try writeDataAtomically(data, to: url, permissions: permissions)
     }
 
-    static func readBoundedRegularData(at url: URL, maxBytes: Int) -> Data? {
+    static func readBoundedRegularDataWithStamp(at url: URL, maxBytes: Int) -> (data: Data, stamp: BrowserFileStamp)? {
         guard maxBytes >= 0, maxBytes < Int.max else { return nil }
-        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        let fd: Int32 = url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return -1 }
+            return Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        }
         guard fd >= 0 else { return nil }
         defer { Darwin.close(fd) }
         var info = stat()
@@ -123,11 +332,36 @@ struct BrowserBridgeFiles {
             info.st_size >= 0,
             info.st_size <= Int64(maxBytes)
         else { return nil }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-        guard let payload = try? handle.read(upToCount: maxBytes + 1), payload.count <= maxBytes else {
-            return nil
+        let stamp = BrowserFileStamp(stat: info)
+        let expectedSize = Int(info.st_size)
+        var data = Data(count: min(expectedSize + 1, maxBytes + 1))
+        var totalRead = 0
+        while true {
+            if totalRead == data.count {
+                let nextSize = min(maxBytes + 1, max(data.count * 2, 256))
+                if nextSize <= data.count { return nil }
+                data.count = nextSize
+            }
+            let count = data.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.read(fd, base.advanced(by: totalRead), raw.count - totalRead)
+            }
+            if count > 0 {
+                totalRead += count
+                if totalRead > maxBytes { return nil }
+            } else if count == 0 {
+                data.count = totalRead
+                return (data, stamp)
+            } else if errno == EINTR {
+                continue
+            } else {
+                return nil
+            }
         }
-        return payload
+    }
+
+    static func readBoundedRegularData(at url: URL, maxBytes: Int) -> Data? {
+        readBoundedRegularDataWithStamp(at: url, maxBytes: maxBytes)?.data
     }
 
     static func read<T: Decodable>(_ type: T.Type, at url: URL, decoder: JSONDecoder? = nil) -> T? {
@@ -175,7 +409,7 @@ private final class BrowserDirectoryWatcher: @unchecked Sendable {
     func start(path: String, onDeleteOrRename: @escaping @Sendable () -> Void) {
         lock.withLock {
             guard source == nil else { return }
-            let fd = Darwin.open(path, O_EVTONLY)
+            let fd = Darwin.open(path, O_EVTONLY | O_CLOEXEC)
             guard fd >= 0 else { return }
             generation &+= 1
             let currentGeneration = generation
@@ -245,11 +479,26 @@ final class BrowserBridge {
     private var lastCleanup = Date.distantPast
     private var checkedInactiveState = false
     private var directoryPrepared = false
+    private var hostFileMayExist = true
     private var cachedRegistration: (hasRegistered: Bool, generation: UInt64)?
+
+    private struct DecodedReport {
+        let date: Date
+        let hostname: String
+        let changedAt: Date?
+        let fileName: String
+    }
+
+    private struct CachedReportFile {
+        let stamp: BrowserFileStamp
+        let report: DecodedReport?
+    }
+
     private struct DomainCache {
         var mtime: (sec: Int, nsec: Int)?
         var urls: [SupportedBrowser: [URL]] = [:]
-        var reports: [SupportedBrowser: [BrowserDomainReport]] = [:]
+        var reports: [SupportedBrowser: [DecodedReport]] = [:]
+        var files: [URL: CachedReportFile] = [:]
     }
     private var domainCache = DomainCache()
 
@@ -328,14 +577,15 @@ final class BrowserBridge {
         guard let files else { return }
         guard checkHasRegisteredBrowser() else {
             if lastState != nil || lastHostWrite != .distantPast || !checkedInactiveState {
-                try? FileManager.default.removeItem(at: files.state)
-                try? FileManager.default.removeItem(at: files.host)
+                BrowserBridgeFiles.unlinkIfPresent(files.state)
+                BrowserBridgeFiles.unlinkIfPresent(files.host)
                 lastState = nil
                 lastWrite = .distantPast
                 lastHostWrite = .distantPast
                 lastHostAttempt = .distantPast
                 checkedInactiveState = true
                 directoryPrepared = false
+                hostFileMayExist = false
                 clearReports()
             }
             return
@@ -346,18 +596,20 @@ final class BrowserBridge {
         let blockAll = resting && strict && (strictDeadline.map { $0 > now } ?? true)
         guard tracking || blocking || blockAll else {
             let hadState = lastState != nil || !checkedInactiveState
-            if hadState || abs(now.timeIntervalSince(lastHostWrite)) >= Self.heartbeatInterval {
+            let lastHostActivity = lastHostWrite != .distantPast ? lastHostWrite : lastHostAttempt
+            if hadState || abs(now.timeIntervalSince(lastHostActivity)) >= Self.heartbeatInterval {
                 let heartbeat = BrowserHostHeartbeat(expiresAt: now.addingTimeInterval(6).timeIntervalSince1970 * 1_000)
                 lastHostAttempt = now
                 if writeFile(heartbeat, to: files.host, files: files) {
                     lastHostWrite = now
+                    hostFileMayExist = true
                 } else {
                     lastHostWrite = .distantPast
                 }
             }
             if hadState {
                 let shouldClearReports = lastState?.tracking != false || !checkedInactiveState
-                try? FileManager.default.removeItem(at: files.state)
+                BrowserBridgeFiles.unlinkIfPresent(files.state)
                 lastState = nil
                 lastWrite = .distantPast
                 checkedInactiveState = true
@@ -377,8 +629,9 @@ final class BrowserBridge {
             tracking: tracking, blocking: blocking, blockAll: blockAll, domains: domains, expiresAt: expiresAt)
         let shouldClearReports = !tracking && lastState?.tracking != false
         if writeFile(state, to: files.state, files: files) {
-            if lastHostWrite != .distantPast || FileManager.default.fileExists(atPath: files.host.path) {
-                try? FileManager.default.removeItem(at: files.host)
+            if hostFileMayExist || lastHostWrite != .distantPast {
+                BrowserBridgeFiles.unlinkIfPresent(files.host)
+                hostFileMayExist = false
             }
             lastState = state
             checkedInactiveState = false
@@ -386,7 +639,7 @@ final class BrowserBridge {
             lastHostAttempt = .distantPast
             if shouldClearReports { clearReports() }
         } else if changed {
-            try? FileManager.default.removeItem(at: files.state)
+            BrowserBridgeFiles.unlinkIfPresent(files.state)
             lastState = nil
             lastHostWrite = .distantPast
             lastHostAttempt = now
@@ -395,64 +648,133 @@ final class BrowserBridge {
         lastWrite = now
     }
 
-    func activeDomain(bundleID: String, now: Date, recordedEnd: Date? = nil) -> String? {
-        guard let files, let browser = SupportedBrowser.allCases.first(where: { $0.bundleIdentifier == bundleID })
-        else {
+    func activeDomainSample(bundleID: String, now: Date, recordedEnd: Date? = nil) -> ActiveBrowserDomain? {
+        guard let files, let browser = SupportedBrowser.byBundleIdentifier[bundleID] else {
+            return nil
+        }
+        guard let initialMTime = files.directoryModTime() else {
+            if domainCache.mtime != nil || !domainCache.files.isEmpty || !domainCache.urls.isEmpty {
+                domainCache = DomainCache()
+            }
             return nil
         }
         let cleanup = abs(now.timeIntervalSince(lastCleanup)) >= 60
-        let currentMTime = files.directoryModTime()
         let sameMTime: Bool =
-            if let currentMTime, let cachedMTime = domainCache.mtime {
-                currentMTime == cachedMTime
+            if let cachedMTime = domainCache.mtime {
+                initialMTime == cachedMTime
             } else {
                 false
             }
         if cleanup || !sameMTime || watcher.isDirty || !watcher.isWatching {
             watcher.clearDirty()
             if cleanup { lastCleanup = now }
+            let previousFiles = domainCache.files
+            var retainedFiles: [URL: CachedReportFile] = [:]
+            var nextURLs: [SupportedBrowser: [URL]] = [:]
+            var removedExpired = false
             // Share one directory listing across browsers and the periodic cleanup.
-            domainCache = DomainCache(mtime: currentMTime)
             for (candidate, url) in files.reports() {
                 if cleanup,
-                    let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey])
-                        .contentModificationDate, now.timeIntervalSince(modified) > 60
+                    let stamp = BrowserFileStamp.captureRegular(at: url),
+                    now.timeIntervalSince(stamp.modificationDate) > 60
                 {
-                    try? FileManager.default.removeItem(at: url)
+                    BrowserBridgeFiles.unlinkIfPresent(url)
+                    removedExpired = true
                     continue
                 }
-                domainCache.urls[candidate, default: []].append(url)
+                nextURLs[candidate, default: []].append(url)
+                if let cached = previousFiles[url] {
+                    retainedFiles[url] = cached
+                }
             }
+            let effectiveMTime = removedExpired ? (files.directoryModTime() ?? initialMTime) : initialMTime
+            domainCache = DomainCache(mtime: effectiveMTime, urls: nextURLs, files: retainedFiles)
         }
         // Other browsers' reports are often replaced before they ever become foreground.
         if domainCache.reports[browser] == nil {
-            domainCache.reports[browser] = domainCache.urls.removeValue(forKey: browser)?.compactMap {
-                BrowserBridgeFiles.read(BrowserDomainReport.self, at: $0, decoder: decoder)
+            let urls = domainCache.urls.removeValue(forKey: browser) ?? []
+            var decodedReports: [DecodedReport] = []
+            decodedReports.reserveCapacity(urls.count)
+            for url in urls {
+                guard let stamp = BrowserFileStamp.captureRegular(at: url) else {
+                    domainCache.files.removeValue(forKey: url)
+                    continue
+                }
+                if let cached = domainCache.files[url], cached.stamp == stamp {
+                    if let report = cached.report {
+                        decodedReports.append(report)
+                    }
+                    continue
+                }
+                if let readResult = BrowserBridgeFiles.readBoundedRegularDataWithStamp(at: url, maxBytes: 65_536) {
+                    let decoded: DecodedReport?
+                    if let raw = try? decoder.decode(BrowserDomainReport.self, from: readResult.data),
+                        raw.date.timeIntervalSinceReferenceDate.isFinite,
+                        raw.changedAt?.timeIntervalSinceReferenceDate.isFinite ?? true,
+                        let hostname = BrowserDomain.normalize(raw.hostname)
+                    {
+                        decoded = DecodedReport(
+                            date: raw.date, hostname: hostname, changedAt: raw.changedAt,
+                            fileName: url.lastPathComponent)
+                    } else {
+                        decoded = nil
+                    }
+                    domainCache.files[url] = CachedReportFile(stamp: readResult.stamp, report: decoded)
+                    if let decoded {
+                        decodedReports.append(decoded)
+                    }
+                } else {
+                    domainCache.files.removeValue(forKey: url)
+                }
             }
+            domainCache.reports[browser] = decodedReports
         }
 
         let latest = (domainCache.reports[browser] ?? []).lazy
             .filter { abs(now.timeIntervalSince($0.date)) <= 3 }
-            .max { ($0.changedAt ?? $0.date) < ($1.changedAt ?? $1.date) }
+            .max(by: Self.isEarlierReport)
         guard let latest else { return nil }
-        // A fresh heartbeat can describe a tab opened after the idle cutoff.
-        if let recordedEnd, recordedEnd < now, (latest.changedAt ?? latest.date) > recordedEnd { return nil }
-        return BrowserDomain.normalize(latest.hostname)
+        // A fresh heartbeat can describe a tab opened at or after the idle cutoff.
+        if let recordedEnd, recordedEnd < now {
+            if let changedAt = latest.changedAt {
+                if changedAt >= recordedEnd { return nil }
+            } else if latest.date > recordedEnd {
+                return nil
+            }
+        }
+        return ActiveBrowserDomain(hostname: latest.hostname, changedAt: latest.changedAt)
+    }
+
+    func activeDomain(bundleID: String, now: Date, recordedEnd: Date? = nil) -> String? {
+        activeDomainSample(bundleID: bundleID, now: now, recordedEnd: recordedEnd)?.hostname
+    }
+
+    private static func isEarlierReport(_ lhs: DecodedReport, _ rhs: DecodedReport) -> Bool {
+        let lhsEffective = lhs.changedAt ?? lhs.date
+        let rhsEffective = rhs.changedAt ?? rhs.date
+        if lhsEffective != rhsEffective { return lhsEffective < rhsEffective }
+        if lhs.date != rhs.date { return lhs.date < rhs.date }
+        let lhsHasChangedAt = lhs.changedAt != nil
+        let rhsHasChangedAt = rhs.changedAt != nil
+        if lhsHasChangedAt != rhsHasChangedAt { return !lhsHasChangedAt && rhsHasChangedAt }
+        if lhs.hostname != rhs.hostname { return lhs.hostname < rhs.hostname }
+        return lhs.fileName < rhs.fileName
     }
 
     func clearReports() {
         domainCache = DomainCache()
         guard let files else { return }
-        for report in files.reports() { try? FileManager.default.removeItem(at: report.url) }
+        for report in files.reports() { BrowserBridgeFiles.unlinkIfPresent(report.url) }
     }
 
     func stop() {
         watcher.stop()
         cachedRegistration = nil
         directoryPrepared = false
+        hostFileMayExist = true
         if let files {
-            try? FileManager.default.removeItem(at: files.state)
-            try? FileManager.default.removeItem(at: files.host)
+            BrowserBridgeFiles.unlinkIfPresent(files.state)
+            BrowserBridgeFiles.unlinkIfPresent(files.host)
         }
         lastState = nil
         lastWrite = .distantPast
@@ -562,6 +884,148 @@ final class BrowserBridge {
             try FileManager.default.createSymbolicLink(at: symlinkReport, withDestinationURL: activeProfile)
             guard BrowserBridgeFiles.read(BrowserDomainReport.self, at: symlinkReport) == nil else { return false }
             try FileManager.default.removeItem(at: symlinkReport)
+            // A symlink with a valid report filename is excluded from directory scans and activeDomain.
+            let symlinkNamedReport = files.report(for: .edge, connection: UUID())
+            try FileManager.default.createSymbolicLink(at: symlinkNamedReport, withDestinationURL: activeProfile)
+            guard !files.reports().contains(where: { $0.url == symlinkNamedReport }),
+                bridge.activeDomain(bundleID: SupportedBrowser.edge.bundleIdentifier, now: now) == nil
+            else { return false }
+            try FileManager.default.removeItem(at: symlinkNamedReport)
+            // Oversized files are rejected by readBoundedRegularData.
+            let oversized = files.directory.appendingPathComponent("oversized.bin")
+            try Data(repeating: 0x41, count: 65_537).write(to: oversized)
+            guard BrowserBridgeFiles.readBoundedRegularData(at: oversized, maxBytes: 65_536) == nil else {
+                return false
+            }
+            try FileManager.default.removeItem(at: oversized)
+            // Multi-profile tie-breaking is deterministic and ignores corrupt hostnames.
+            let corruptProfile = files.report(for: .brave, connection: UUID())
+            let tieEarlierHeartbeat = files.report(for: .brave, connection: UUID())
+            let tieFresherHeartbeat = files.report(for: .brave, connection: UUID())
+            let tieChangedAt = now.addingTimeInterval(-2)
+            try BrowserBridgeFiles.write(
+                BrowserDomainReport(date: now, hostname: "not valid/path", changedAt: now), at: corruptProfile)
+            try BrowserBridgeFiles.write(
+                BrowserDomainReport(
+                    date: now.addingTimeInterval(-1), hostname: "older-hb.example", changedAt: tieChangedAt),
+                at: tieEarlierHeartbeat)
+            try BrowserBridgeFiles.write(
+                BrowserDomainReport(
+                    date: now.addingTimeInterval(-0.2), hostname: "fresher-hb.example", changedAt: tieChangedAt),
+                at: tieFresherHeartbeat)
+            guard
+                bridge.activeDomainSample(bundleID: SupportedBrowser.brave.bundleIdentifier, now: now)
+                    == ActiveBrowserDomain(hostname: "fresher-hb.example", changedAt: tieChangedAt)
+            else { return false }
+            // Publishing state.json does not discard cached report stamps for unchanged files.
+            let stampBeforePublish = bridge.domainCache.files[tieFresherHeartbeat]?.stamp
+            bridge.publish(preferences: preferences, tracksScreenTime: true, resting: false, now: now)
+            guard
+                bridge.activeDomain(bundleID: SupportedBrowser.brave.bundleIdentifier, now: now)
+                    == "fresher-hb.example",
+                stampBeforePublish != nil,
+                bridge.domainCache.files[tieFresherHeartbeat]?.stamp == stampBeforePublish
+            else { return false }
+            // Website attribution uses actual overlap [max(start, changedAt), end] while preserving total+app time.
+            var utc = Calendar(identifier: .gregorian)
+            utc.timeZone = TimeZone(secondsFromGMT: 0)!
+            let utcHour = utc.component(.hour, from: now)
+            if utcHour == 0 || utcHour == 23 {
+                utc.timeZone = TimeZone(secondsFromGMT: 12 * 3_600)!
+            }
+            let tracker = ScreenTimeTracker(directory: nil)
+            let sampleNow = now
+            let sampleEnd = sampleNow.addingTimeInterval(-5)
+            // 1. Delayed idle sample (115-125s -> [t-10, t-5]), tab opened at t-6 -> 5s total/app, 1s website.
+            try BrowserBridgeFiles.write(
+                BrowserDomainReport(
+                    date: sampleNow, hostname: "delayed.example", changedAt: sampleNow.addingTimeInterval(-6)),
+                at: activeProfile)
+            tracker.sample(
+                now: sampleNow, recordedEnd: sampleEnd, elapsed: 5, tracking: true, perApp: true,
+                browser: bridge, calendar: utc,
+                appOverride: (SupportedBrowser.chrome.bundleIdentifier, "Google Chrome"))
+            let delayedDay = tracker.log.day(containing: sampleEnd, calendar: utc)
+            guard abs(delayedDay.total - 5) < 0.001,
+                abs((delayedDay.applications[SupportedBrowser.chrome.bundleIdentifier]?.seconds ?? 0) - 5) < 0.001,
+                abs((delayedDay.websites["delayed.example"] ?? 0) - 1) < 0.001
+            else { return false }
+            // 2. Tab opened at exact idle cutoff (changedAt == recordedEnd) -> 0s website.
+            try BrowserBridgeFiles.write(
+                BrowserDomainReport(date: sampleNow, hostname: "at-cutoff.example", changedAt: sampleEnd),
+                at: activeProfile)
+            guard
+                bridge.activeDomainSample(
+                    bundleID: SupportedBrowser.chrome.bundleIdentifier, now: sampleNow, recordedEnd: sampleEnd) == nil
+            else { return false }
+            // 3. Non-idle mid-sample tab switch ([t-5, t], changedAt = t-2) -> 5s total/app, 2s website.
+            try BrowserBridgeFiles.write(
+                BrowserDomainReport(
+                    date: sampleNow, hostname: "mid-sample.example", changedAt: sampleNow.addingTimeInterval(-2)),
+                at: activeProfile)
+            tracker.sample(
+                now: sampleNow, recordedEnd: sampleNow, elapsed: 5, tracking: true, perApp: true,
+                browser: bridge, calendar: utc,
+                appOverride: (SupportedBrowser.chrome.bundleIdentifier, "Google Chrome"))
+            let midDay = tracker.log.day(containing: sampleNow, calendar: utc)
+            guard abs(midDay.total - 10) < 0.001,
+                abs((midDay.websites["mid-sample.example"] ?? 0) - 2) < 0.001
+            else { return false }
+            // 4. Legacy report (changedAt == nil): excluded when heartbeat > idle cutoff, credited otherwise.
+            try BrowserBridgeFiles.write(
+                BrowserDomainReport(date: sampleNow, hostname: "legacy-after.example", changedAt: nil),
+                at: activeProfile)
+            guard
+                bridge.activeDomainSample(
+                    bundleID: SupportedBrowser.chrome.bundleIdentifier, now: sampleNow, recordedEnd: sampleEnd) == nil,
+                bridge.activeDomainSample(
+                    bundleID: SupportedBrowser.chrome.bundleIdentifier, now: sampleNow, recordedEnd: sampleNow)
+                    == ActiveBrowserDomain(hostname: "legacy-after.example", changedAt: nil)
+            else { return false }
+            try BrowserBridgeFiles.write(
+                BrowserDomainReport(
+                    date: sampleNow.addingTimeInterval(-2), hostname: "legacy-before.example", changedAt: nil),
+                at: activeProfile)
+            guard
+                bridge.activeDomainSample(
+                    bundleID: SupportedBrowser.chrome.bundleIdentifier, now: sampleNow,
+                    recordedEnd: sampleNow.addingTimeInterval(-1))
+                    == ActiveBrowserDomain(hostname: "legacy-before.example", changedAt: nil)
+            else { return false }
+            // Native host forwards refreshed leases immediately so extension leases never expire early.
+            let leaseT0 = BrowserBridgeState(
+                connected: true, tracking: true, blocking: true, blockAll: false, domains: ["example.com"],
+                expiresAt: sampleNow.addingTimeInterval(6).timeIntervalSince1970 * 1_000)
+            let leaseT1 = BrowserBridgeState(
+                connected: true, tracking: true, blocking: true, blockAll: false, domains: ["example.com"],
+                expiresAt: sampleNow.addingTimeInterval(10.8).timeIntervalSince1970 * 1_000)
+            guard BrowserNativeHost.shouldForwardState(leaseT1, lastSent: leaseT0, forceSend: false),
+                !BrowserNativeHost.shouldForwardState(leaseT0, lastSent: leaseT0, forceSend: false),
+                BrowserNativeHost.shouldForwardState(leaseT0, lastSent: leaseT0, forceSend: true),
+                BrowserNativeHost.nextWaitSeconds(
+                    state: leaseT1, lastSent: leaseT0, domain: nil, lastReportWrite: .distantPast,
+                    isWatching: true, now: sampleNow.addingTimeInterval(4.8)) <= 1.21
+            else { return false }
+            // Wrapper parser accepts paths with apostrophes and rejects unescaped single-quote tampering.
+            let apostropheDir = support.appendingPathComponent("O'Brien Apps", isDirectory: true)
+            try FileManager.default.createDirectory(at: apostropheDir, withIntermediateDirectories: true)
+            let apostropheExec = apostropheDir.appendingPathComponent("Wink")
+            try BrowserBridgeFiles.writeDataAtomically(Data("#!/bin/sh\n".utf8), to: apostropheExec, permissions: 0o700)
+            try BrowserConnection.register(.brave, applicationSupport: support, executable: apostropheExec)
+            guard
+                BrowserConnection.registrationStatus(.brave, applicationSupport: support, executable: apostropheExec)
+                    == .connected
+            else { return false }
+            let braveWrapper = files.wrapper(for: .brave)
+            try BrowserBridgeFiles.writeDataAtomically(
+                Data("#!/bin/sh\nexec '/tmp/a'; evil; ' --browser-bridge brave\n".utf8),
+                to: braveWrapper, permissions: 0o700)
+            guard
+                BrowserConnection.registrationStatus(.brave, applicationSupport: support, executable: apostropheExec)
+                    == .needsReconnect
+            else { return false }
+            try BrowserConnection.unregister(.brave, applicationSupport: support)
+
             let symlinkWrapper = files.wrapper(for: .edge)
             try FileManager.default.createSymbolicLink(
                 at: symlinkWrapper, withDestinationURL: files.wrapper(for: .chrome))
