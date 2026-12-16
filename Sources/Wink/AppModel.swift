@@ -3703,17 +3703,17 @@ final class AppModel: ObservableObject {
 
     func updateSlider(_ keyPath: WritableKeyPath<AppSettings, Double>, to value: Double) {
         let current = settings[keyPath: keyPath]
-        guard current != value else { return }
         let clamped: Double =
             if keyPath == \.breakImageBlurRadius {
                 value.isFinite ? min(max(value, 0), 80) : 0
+            } else if keyPath == \.wellnessPresentation.volume {
+                value.isFinite ? min(max(value, 0), 1) : 1
             } else {
                 value.isFinite ? min(max(value, 0), 1) : 0.5
             }
+        guard current != clamped else { return }
         synchronizingSettings = true
-        if settings[keyPath: keyPath] != clamped {
-            settings[keyPath: keyPath] = clamped
-        }
+        settings[keyPath: keyPath] = clamped
         settingsRevision &+= 1
         persistSliderSettings()
         synchronizingSettings = false
@@ -3769,7 +3769,7 @@ final class AppModel: ObservableObject {
                 settings.breakSounds.volume.isFinite ? min(max(settings.breakSounds.volume, 0), 1) : 0.5
             let clampedWellnessVolume =
                 settings.wellnessPresentation.volume.isFinite
-                ? min(max(settings.wellnessPresentation.volume, 0), 1) : 0.5
+                ? min(max(settings.wellnessPresentation.volume, 0), 1) : 1
             synchronizingSettings = true
             if settings.breakImageBlurRadius != clampedBlur {
                 settings.breakImageBlurRadius = clampedBlur
@@ -4752,6 +4752,14 @@ final class AppModel: ObservableObject {
         guard !model.hasPendingSliderPersistence, afterStopFlush.settings.breakSounds.volume == 0.4 else {
             return false
         }
+        // Non-finite wellness volume matches WellnessPresentationSettings.normalize() fallback (1.0),
+        // and out-of-range slider clamps onto the current value do not bump settingsRevision.
+        model.settings.wellnessPresentation.volume = .nan
+        guard model.settings.wellnessPresentation.volume == 1.0 else { return false }
+        model.updateSlider(\.breakImageBlurRadius, to: 80)
+        let revAtMaxBlur = model.settingsRevision
+        model.updateSlider(\.breakImageBlurRadius, to: 120)
+        guard model.settings.breakImageBlurRadius == 80, model.settingsRevision == revAtMaxBlur else { return false }
 
         // A late wake after midnight must keep the eligible prefix on the previous day.
         let midnight = calendar.startOfDay(for: base)
