@@ -1,22 +1,12 @@
 import SwiftUI
 
 struct AppearanceSection: View {
-    private struct Slice: Equatable {
-        let appearance: String
-        let showCountdownInMenuBar: Bool
-
-        @MainActor init(_ model: AppModel) {
-            appearance = model.settings.appearance
-            showCountdownInMenuBar = model.settings.showCountdownInMenuBar
-        }
-    }
-
     let model: AppModel
-    @StateObject private var observer: ModelSliceObserver<Slice>
+    @StateObject private var observer: ModelSliceObserver<String>
 
     init(model: AppModel) {
         self.model = model
-        _observer = StateObject(wrappedValue: ModelSliceObserver(model, select: Slice.init))
+        _observer = StateObject(wrappedValue: ModelSliceObserver(model) { $0.settings.appearance })
     }
 
     var body: some View {
@@ -32,7 +22,6 @@ struct AppearanceSection: View {
                 .pickerStyle(.segmented)
                 .frame(maxWidth: 220)
             }
-            Toggle("Show countdown in menu bar", isOn: model.settingsBinding(\.showCountdownInMenuBar))
         }
     }
 }

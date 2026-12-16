@@ -59,9 +59,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     var isStatusMenuOpen: Bool { statusMenuIsOpen }
     var hasLoadedDashboardContent: Bool { dashboard?.contentViewController != nil }
     var hasOpenBreakWindows: Bool { !breakWindows.isEmpty }
-    var isDashboardVisibleWithContent: Bool {
-        dashboard?.isVisible == true && dashboard?.contentViewController != nil
-    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -147,7 +144,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     @objc(mouseExited:)
     private func handleStatusItemMouseExited(_ event: NSEvent) {
         isStatusItemHovered = false
-        model.rescheduleTimer()
     }
 
     private func reconcileStatusItemHover() {
@@ -256,12 +252,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         window.contentViewController = nil
         window.contentView = nil
         model.evictBreakImageIfIdle()
-        model.rescheduleTimer()
-    }
-
-    func windowDidMiniaturize(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow, window === dashboard else { return }
-        model.rescheduleTimer()
     }
 
     func windowDidDeminiaturize(_ notification: Notification) {
@@ -759,7 +749,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             button.image = image
             statusSymbol = status.symbol
         }
-        let title = model.settings.showCountdownInMenuBar ? status.seconds.map(timeString) ?? "" : ""
+        let title = status.seconds.map(timeString) ?? ""
         let position: NSControl.ImagePosition = title.isEmpty ? .imageOnly : .imageLeading
         if button.imagePosition != position { button.imagePosition = position }
         if button.title != title { button.title = title }
@@ -816,7 +806,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         statusMenuIsOpen = false
         openMenuStatusTitle = nil
         reconcileStatusItemHover()
-        model.rescheduleTimer()
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -1300,17 +1289,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                     $0.action == #selector(openActivity) || $0.action == #selector(restartCycle)
                 },
             "status menu shows the countdown and groups less common break actions")
-        model.settings.showCountdownInMenuBar = false
         _ = applicationShouldHandleReopen(NSApp, hasVisibleWindows: true)
-        check(
-            statusItem?.isVisible == true && statusItem?.button?.title.isEmpty == true && dashboard?.isVisible == true,
-            "turning off the countdown keeps the menu bar icon available")
-        model.settings.showCountdownInMenuBar = true
         if let button = statusItem?.button {
             @MainActor final class KVOCounter { var count = 0 }
             let initialStatus = model.timerStatus()
             updateStatusItem(initialStatus)
             let title = button.title
+            check(
+                statusItem?.isVisible == true && dashboard?.isVisible == true
+                    && initialStatus.seconds.map(timeString) == title && !title.isEmpty,
+                "the menu bar shows the running countdown after reopening Settings")
             let toolTip = button.toolTip
             let titleUpdates = KVOCounter()
             let toolTipUpdates = KVOCounter()

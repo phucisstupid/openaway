@@ -269,11 +269,9 @@ final class AppModel: ObservableObject {
     }
 
     private func selectedPageDidChange(oldValue: String) {
-        guard oldValue != selectedPage else { return }
+        guard oldValue != selectedPage, selectedPage == "insights", isSchedulerRunning else { return }
         let now = nowProvider()
-        if selectedPage == "insights", isSchedulerRunning {
-            flushPreTransitionElapsed(now: now)
-        }
+        flushPreTransitionElapsed(now: now)
         rescheduleTimer(now: now)
     }
 
@@ -1151,7 +1149,7 @@ final class AppModel: ObservableObject {
     }
 
     private var canTickFocusCountdown: Bool {
-        engine.phase == .focusing && !isPreviewing && !isReminderPreview
+        engine.phase == .focusing && !isPreviewing
     }
 
     private func fastCountdownTick(now: Date? = nil) {
@@ -1195,19 +1193,13 @@ final class AppModel: ObservableObject {
 
     private func idleReturnTick(now: Date? = nil) {
         let now = now ?? nowProvider()
-        guard isSchedulerRunning, fullWakeDate.map({ now < $0 }) ?? true else {
+        guard isSchedulerRunning, engine.phase == .paused, engine.pauseReason == "Away from your Mac",
+            fullWakeDate.map({ now < $0 }) ?? true
+        else {
             pulse(now: now)
             return
         }
-        let threshold: TimeInterval
-        if engine.phase == .paused && engine.pauseReason == "Away from your Mac" {
-            threshold = activeIdleThreshold > 0 ? activeIdleThreshold : TimeInterval(settings.idleThresholdMinutes * 60)
-        } else if isWaitingForScreenTimeIdleReturn {
-            threshold = 120
-        } else {
-            pulse(now: now)
-            return
-        }
+        let threshold = activeIdleThreshold > 0 ? activeIdleThreshold : TimeInterval(settings.idleThresholdMinutes * 60)
         let idle = inputIdleSecondsProvider()
         if idle.isFinite && idle >= threshold {
             lastObservedIdle = idle
@@ -1372,9 +1364,8 @@ final class AppModel: ObservableObject {
                 cap(now.addingTimeInterval(2.0), tight: false)
             } else if wasIdleBeyondScreenTime && curIdle < 120 {
                 cap(now.addingTimeInterval(0.02), tight: true)
-            } else if curIdle >= 120 || wasIdleBeyondScreenTime {
-                idleReturn = true
-            } else {
+            } else if curIdle < 120 {
+                // After the cutoff, the live countdown tick already checks for returning input.
                 cap(now.addingTimeInterval(min(60.0, max(1.0, 120.0 - curIdle))), tight: false)
             }
         }
@@ -1392,18 +1383,15 @@ final class AppModel: ObservableObject {
         return (next, tight ? 0.05 : min(2.0, max(0.15, delay * 0.1)), idleReturn)
     }
 
-    func rescheduleTimer(now: Date? = nil, idle: TimeInterval? = nil, keepFullWake: Bool = false) {
+    private func rescheduleTimer(now: Date, idle: TimeInterval? = nil, keepFullWake: Bool = false) {
         guard isSchedulerRunning else { return }
-        let now = now ?? nowProvider()
         let fullDate: Date?
         let fullTol: TimeInterval
         let idleRet: Bool
         if keepFullWake {
             fullDate = fullWakeDate
             fullTol = fullWakeTolerance
-            idleRet =
-                (engine.phase == .paused && engine.pauseReason == "Away from your Mac")
-                || isWaitingForScreenTimeIdleReturn
+            idleRet = engine.phase == .paused && engine.pauseReason == "Away from your Mac"
         } else {
             let priorFullWake = fullWakeDate
             let needsLiveIdle =
@@ -1437,13 +1425,6 @@ final class AppModel: ObservableObject {
         var fireAt = fullDate
         var tolerance = fullTol
         var mode = WakeMode.full
-        let liveUI =
-            settings.showCountdownInMenuBar
-            || (coordinator != nil && NSWorkspace.shared.isVoiceOverEnabled)
-            || coordinator?.isStatusMenuOpen == true
-            || coordinator?.isStatusItemHovered == true
-            || (coordinator?.isDashboardVisibleWithContent == true && selectedPage == "general")
-
         let engine = self.engine
         if engine.phase == .resting && !engine.isHoldingCompletedBreak && !hidesStrictBreakWindows {
             let remaining = max(
@@ -1454,7 +1435,7 @@ final class AppModel: ObservableObject {
             fireAt = fullDate.map { min($0, secondDate) } ?? secondDate
             tolerance = 0.05
             mode = .full
-        } else if liveUI && canTickFocusCountdown,
+        } else if canTickFocusCountdown,
             let due =
                 (engine.plannedBreak == nil && !engine.settings.plannedBreaks.isEmpty
                     ? nextPlannedBreak(now: now, calendar: currentCalendar)?.date : nil)
@@ -3460,14 +3441,14 @@ final class AppModel: ObservableObject {
         let now = Date()
         let model = workflowModel(start: now) {
             $0.idlePauseEnabled = false
-            $0.showCountdownInMenuBar = false
         }
         model.begin()
         defer { model.stop() }
 
-        // Countdown hidden & idle off -> deep exact-deadline sleep (~19m55s to heads-up).
-        guard let focusWake = model.scheduledWakeDate, model.wakeMode == .full,
-            focusWake.timeIntervalSince(Date()) > 1000
+        // Even without Settings or an open menu, keep ticking while the full pulse waits for the warning.
+        guard let focusWake = model.fullWakeDate, focusWake.timeIntervalSince(now) > 1000,
+            model.wakeMode == .fastCountdown, let tick = model.scheduledWakeDate,
+            tick.timeIntervalSince(Date()) <= 1.2
         else { return false }
 
         // Backward wall-clock jump must clamp liveRemaining in timerStatus(at:).
@@ -3494,9 +3475,8 @@ final class AppModel: ObservableObject {
         model.dismissReminder()
         guard model.pulseTimer == nil else { return false }
 
-        // Resume + enable countdown -> 1.0 Hz aligned fastCountdown mode.
+        // Resuming restores the aligned menu bar countdown.
         model.resume()
-        model.settings.showCountdownInMenuBar = true
         guard model.pulseTimer != nil, model.wakeMode == .fastCountdown,
             let tickWake = model.scheduledWakeDate, tickWake.timeIntervalSince(Date()) <= 1.2
         else { return false }
@@ -3531,7 +3511,6 @@ final class AppModel: ObservableObject {
         lunch.title = "Lunch"
         let snoozedPlan = workflowModel(start: noon.addingTimeInterval(-600), plans: [lunch]) {
             $0.idlePauseEnabled = false
-            $0.showCountdownInMenuBar = false
         }
         snoozedPlan.isSchedulerRunning = true
         snoozedPlan.snooze(seconds: 1800, now: noon.addingTimeInterval(-600))
@@ -3542,7 +3521,6 @@ final class AppModel: ObservableObject {
 
         let overlappingPlan = workflowModel(start: noon.addingTimeInterval(-1440), plans: [lunch]) {
             $0.idlePauseEnabled = false
-            $0.showCountdownInMenuBar = false
         }
         overlappingPlan.isSchedulerRunning = true
         let overlapAt = noon.addingTimeInterval(-200)
@@ -3598,7 +3576,6 @@ final class AppModel: ObservableObject {
         // Rescheduling right after a work-hours open boundary wakes immediately instead of skipping hours ahead.
         let workBoundary = workflowModel(start: noon.addingTimeInterval(-60)) {
             $0.idlePauseEnabled = false
-            $0.showCountdownInMenuBar = false
             $0.workSchedule.isEnabled = true
             $0.workSchedule.days = [weekday]
             $0.workSchedule.sharedHours = WorkHours(startMinute: 12 * 60, endMinute: 17 * 60)
@@ -3630,7 +3607,6 @@ final class AppModel: ObservableObject {
             adaptivePauseReasonProvider: { meetingPaused ? "Meeting app audio" : nil },
             configure: {
                 $0.idlePauseEnabled = false
-                $0.showCountdownInMenuBar = false
                 $0.adaptivePause.resumeDelaySeconds = 15
             })
         resumeDelay.isSchedulerRunning = true
@@ -3665,7 +3641,6 @@ final class AppModel: ObservableObject {
             adaptivePauseReasonProvider: { "Meeting app audio" },
             configure: {
                 $0.idlePauseEnabled = false
-                $0.showCountdownInMenuBar = false
             })
         overdueCheck.isSchedulerRunning = true
         defer { overdueCheck.stop() }
@@ -3687,7 +3662,6 @@ final class AppModel: ObservableObject {
         clockModel.settings.pauseForVideo = false
         clockModel.settings.soundEnabled = false
         clockModel.settings.idlePauseEnabled = false
-        clockModel.settings.showCountdownInMenuBar = true
         clockModel.begin()
         defer { clockModel.stop() }
         clockNow = noon.addingTimeInterval(1)
@@ -3700,23 +3674,26 @@ final class AppModel: ObservableObject {
             return false
         }
 
-        // Run across four aligned seconds on the synthetic clock, independent of local midnight.
-        clockModel.showReminder(.custom(CustomWellnessReminder()), now: clockNow, duration: 4)
-        let expiry = clockNow.addingTimeInterval(4)
-        let initialSeconds = clockModel.engine.remainingSeconds
-        for second in 1...3 {
-            guard clockModel.wakeMode == .fastCountdown, clockModel.fullWakeDate == expiry,
-                let wake = clockModel.scheduledWakeDate, abs(wake.timeIntervalSince(clockNow) - Double(second)) < 0.1
-            else { return false }
-            clockModel.fastCountdownTick(now: wake)
-            guard clockModel.reminderText != nil, clockModel.engine.remainingSeconds == initialSeconds - second else {
-                return false
+        // Both wellness reminders and their previews keep the focus countdown running.
+        for preview in [false, true] {
+            clockModel.showReminder(.custom(CustomWellnessReminder()), now: clockNow, preview: preview, duration: 4)
+            let expiry = clockNow.addingTimeInterval(4)
+            let initialSeconds = clockModel.engine.remainingSeconds
+            for second in 1...3 {
+                guard clockModel.wakeMode == .fastCountdown, clockModel.fullWakeDate == expiry,
+                    let wake = clockModel.scheduledWakeDate,
+                    abs(wake.timeIntervalSince(clockNow) - Double(second)) < 0.1
+                else { return false }
+                clockModel.fastCountdownTick(now: wake)
+                guard clockModel.reminderText != nil, clockModel.engine.remainingSeconds == initialSeconds - second,
+                    clockModel.timerStatus(at: wake).seconds == initialSeconds - second
+                else { return false }
             }
+            guard clockModel.wakeMode == .full, clockModel.scheduledWakeDate == expiry else { return false }
+            clockNow = expiry
+            clockModel.pulse(now: clockNow, inputIdleSeconds: 0)
+            guard clockModel.reminderText == nil, clockModel.wakeMode == .fastCountdown else { return false }
         }
-        guard clockModel.wakeMode == .full, clockModel.scheduledWakeDate == expiry else { return false }
-        clockNow = expiry
-        clockModel.pulse(now: clockNow, inputIdleSeconds: 0)
-        guard clockModel.reminderText == nil, clockModel.wakeMode == .fastCountdown else { return false }
 
         // A paused rest cannot enter idle pause. A timed resume must still fire.
         clockModel.settings.idlePauseEnabled = true
@@ -3745,7 +3722,6 @@ final class AppModel: ObservableObject {
         wellnessModel.settings.soundEnabled = false
         wellnessModel.settings.idlePauseEnabled = false
         wellnessModel.settings.recordScreenTime = false
-        wellnessModel.settings.showCountdownInMenuBar = true
         wellnessModel.settings.blinkReminderEnabled = true
         wellnessModel.settings.blinkIntervalMinutes = 5
         wellnessModel.settings.postureReminderEnabled = true
@@ -3753,7 +3729,7 @@ final class AppModel: ObservableObject {
         wellnessModel.settings.customWellnessReminders = [customReminder]
         wellnessModel.begin()
         defer { wellnessModel.stop() }
-        // Advance 4 minutes without running a full pulse, then trigger rescheduleTimer() (as on sidebar tab switch).
+        // Reschedule after four minutes without a full pulse.
         wellnessNow = noon.addingTimeInterval(240)
         wellnessUptime += 240
         wellnessModel.rescheduleTimer(now: wellnessNow)
@@ -3812,7 +3788,6 @@ final class AppModel: ObservableObject {
         settings.pauseForVideo = false
         settings.soundEnabled = false
         settings.idlePauseEnabled = false
-        settings.showCountdownInMenuBar = false
         settings.recordScreenTime = true
         settings.recordAppUsage = false
         settings.blinkReminderEnabled = true
@@ -3939,8 +3914,7 @@ final class AppModel: ObservableObject {
         model.pulse(now: syntheticNow, inputIdleSeconds: 0)
         guard todayScreenTime() < 0.5, model.blinkElapsed < 0.5, model.reminderText == nil else { return false }
 
-        // 6. Returning from >= 120s idle when idlePauseEnabled == false wakes promptly, drops away-time,
-        //    and resumes recording active screen time in both hidden-countdown and live-countdown modes.
+        // 6. With idle pausing disabled, countdown ticks detect returning input without crediting time away.
         model.settings.blinkReminderEnabled = false
         model.clearHistory()
         syntheticNow = base.addingTimeInterval(2400)
@@ -3957,23 +3931,23 @@ final class AppModel: ObservableObject {
         syntheticNow = syntheticNow.addingTimeInterval(60)
         syntheticUptime += 60
         model.pulse(now: syntheticNow, inputIdleSeconds: 120)
-        guard model.wasIdleBeyondScreenTime, model.wakeMode == .idleReturn, model.pulseTimer != nil,
+        guard model.wasIdleBeyondScreenTime, model.wakeMode == .fastCountdown, model.pulseTimer != nil,
             abs(todayScreenTime() - 120) < 0.5
         else { return false }
-        // Still idle -> idleReturnTick stays on lightweight idleReturn without crediting time.
+        // Still idle. The countdown keeps ticking without crediting time.
         syntheticIdle = 180
         syntheticNow = syntheticNow.addingTimeInterval(60)
         syntheticUptime += 60
-        model.idleReturnTick(now: syntheticNow)
-        guard model.wasIdleBeyondScreenTime, model.wakeMode == .idleReturn, abs(todayScreenTime() - 120) < 0.5 else {
+        model.fastCountdownTick(now: syntheticNow)
+        guard model.wasIdleBeyondScreenTime, model.wakeMode == .fastCountdown, abs(todayScreenTime() - 120) < 0.5 else {
             return false
         }
-        // User returns -> idleReturnTick drops away-time, clears guard, and restores 60s screen-time wake.
+        // Returning input restores the 60-second screen-time sample.
         syntheticIdle = 0
         syntheticNow = syntheticNow.addingTimeInterval(2)
         syntheticUptime += 2
-        model.idleReturnTick(now: syntheticNow)
-        guard !model.wasIdleBeyondScreenTime, model.lastObservedIdle == 0, model.wakeMode == .full,
+        model.fastCountdownTick(now: syntheticNow)
+        guard !model.wasIdleBeyondScreenTime, model.lastObservedIdle == 0, model.wakeMode == .fastCountdown,
             let screenWake = model.fullWakeDate, screenWake.timeIntervalSince(syntheticNow) <= 61,
             abs(todayScreenTime() - 120) < 0.5
         else { return false }
@@ -3982,8 +3956,7 @@ final class AppModel: ObservableObject {
         model.pulse(now: syntheticNow, inputIdleSeconds: 0)
         guard abs(todayScreenTime() - 150) < 0.5 else { return false }
 
-        // With countdown visible, fastCountdownTick detects return from >= 120s idle without waiting for break.
-        model.settings.showCountdownInMenuBar = true
+        // A late sample still credits only the interval before the cutoff.
         syntheticIdle = 119
         syntheticNow = syntheticNow.addingTimeInterval(119)
         syntheticUptime += 119
@@ -4002,7 +3975,6 @@ final class AppModel: ObservableObject {
         guard !model.wasIdleBeyondScreenTime, model.lastObservedIdle == 0, abs(todayScreenTime() - 270) < 0.5 else {
             return false
         }
-        model.settings.showCountdownInMenuBar = false
 
         // Active app switch after returning from >= 120s idle with !idlePauseEnabled refreshes lastObservedIdle
         // so the 60s screen-time wake stays armed instead of going dark.
@@ -4033,18 +4005,18 @@ final class AppModel: ObservableObject {
         syntheticUptime += 150
         model.pulse(now: syntheticNow, inputIdleSeconds: 150)
         guard model.engine.phase == .resting, !model.wasIdleBeyondScreenTime else { return false }
-        // Natural completion while still away (idle == 300): arms idleReturn and resumes recording on return.
+        // After natural completion while away, the countdown detects returning input.
         syntheticIdle = 300
         syntheticNow = syntheticNow.addingTimeInterval(150)
         syntheticUptime += 150
         model.pulse(now: syntheticNow, inputIdleSeconds: 300)
-        guard model.engine.phase == .focusing, model.wasIdleBeyondScreenTime, model.wakeMode == .idleReturn,
+        guard model.engine.phase == .focusing, model.wasIdleBeyondScreenTime, model.wakeMode == .fastCountdown,
             abs(todayScreenTime()) < 0.01
         else { return false }
         syntheticIdle = 0
         syntheticNow = syntheticNow.addingTimeInterval(1.5)
         syntheticUptime += 1.5
-        model.idleReturnTick(now: syntheticNow)
+        model.fastCountdownTick(now: syntheticNow)
         guard !model.wasIdleBeyondScreenTime, model.lastObservedIdle == 0, abs(todayScreenTime()) < 0.01 else {
             return false
         }

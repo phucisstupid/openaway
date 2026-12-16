@@ -40,14 +40,13 @@ run loop's `.common` mode:
 
 - **0 Hz deep sleep** while stopped, manually paused indefinitely, screen-locked
   (evaluating idle-reset duration on unlock), or sleeping.
-- **Exact-deadline sleep** during focus when no live countdown is visible, waking
-  at the earliest upcoming boundary (warning deadline, work-hours transition via
-  `WorkSchedule.nextTransitionDate`, calendar event edge, wellness reminder,
-  browser heartbeat, or screen-time sample).
-- **1 Hz second-aligned countdown ticks** (with coalescing tolerance) only during
-  active breaks or while the menu bar countdown is enabled or the visible General
-  page, open menu, hover tooltip or VoiceOver needs live time. An ordinary wellness
-  overlay keeps those ticks running until its separately scheduled expiry.
+- **Full evaluations** during focus run at the earliest upcoming boundary
+  (warning deadline, work-hours transition via `WorkSchedule.nextTransitionDate`,
+  calendar event edge, wellness reminder, browser heartbeat, or screen-time sample).
+- **1 Hz second-aligned countdown ticks** (with coalescing tolerance) update
+  the menu bar during focus and active breaks. Between full evaluations, focus
+  ticks update the countdown and check for returning input after the screen-time
+  idle cutoff. Wellness reminders and their previews keep the countdown running.
 - **Short-interval ticks** (0.25–0.5 s) only during the five-second warning or
   three-second idle gate, and a 1.5-second idle-return check while waiting for
   input after an idle pause.
@@ -292,11 +291,13 @@ short-lived local rules and release them at the deadline.
 
 General, the menu bar, and the Get Wink Status action share a timer description.
 It accounts for planned breaks, snoozes, the idle wait, and timed pause deadlines.
-The menu bar uses a template SF Symbol and an optional countdown, caching a fixed
-`NSStatusItem` width per digit/symbol layout (invalidated on display and
-accessibility display changes) to avoid layout jitter and updating hover tooltips
-via `NSTrackingArea` callbacks. Its menu
-updates the summary while open. Break Options offers the other break durations,
+The menu bar always shows the remaining time beside a template SF Symbol while
+a countdown is running. Paused and stopped timers show only the symbol. Wink
+ignores the former icon-only preference and drops it on the next settings save.
+It caches a fixed `NSStatusItem` width per digit/symbol layout to avoid layout
+jitter and clears the cache on display and accessibility display changes.
+`NSTrackingArea` callbacks update hover tooltips. The menu updates the summary
+while open. Break Options offers the other break durations,
 advance skipping, and snoozing when available. In both General and the menu bar,
 Pause opens a choice of 5 minutes, 15 minutes, 1 hour, until tomorrow, or until
 manually resumed. Settings opens General.
@@ -389,8 +390,8 @@ are individually accessible to VoiceOver. Custom reminders have their own group.
 Follow pointer appears first and explains how to enable individual position
 pickers. Pause behavior and volume also apply across reminders.
 Numeric rows use native `LabeledContent` for label alignment.
-General's Appearance section shows system, light, and dark modes and the
-optional menu bar countdown. Break screen opens with an eye or long break sample
+General's Appearance section shows system, light, and dark modes.
+Break screen opens with an eye or long break sample
 drawn by the same SwiftUI view as the actual overlay. The grouped form doesn't
 expose its section shape, so the sample provides a rounded container based on
 system spacing for concentric clipping on macOS 26+. Background, image blur,

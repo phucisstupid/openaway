@@ -256,6 +256,16 @@ final class AppSettingsTests: XCTestCase {
         }
     }
 
+    func testLegacyMenuBarVisibilityIsIgnoredAndDroppedOnSave() throws {
+        let data = Data(#"{"showCountdownInMenuBar":false,"appearance":"dark","breakIntervalMinutes":35}"#.utf8)
+        let settings = try JSONDecoder().decode(AppSettings.self, from: data)
+        XCTAssertEqual(settings.appearance, "dark")
+        XCTAssertEqual(settings.breakIntervalMinutes, 35)
+        let encoded = try JSONEncoder().encode(settings)
+        let preferences = try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+        XCTAssertNil(preferences?["showCountdownInMenuBar"])
+    }
+
     func testLegacyBreakTimersAreDroppedWhenSettingsAreSaved() throws {
         for timer in ["hidden", "progress", "countdown", "unknown"] {
             let data = Data(
