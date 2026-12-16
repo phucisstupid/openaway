@@ -3501,42 +3501,6 @@ final class AppModel: ObservableObject {
             let tickWake = model.scheduledWakeDate, tickWake.timeIntervalSince(Date()) <= 1.2
         else { return false }
 
-        // A wellness overlay doesn't obscure the menu bar or General countdown.
-        let shownAt = Date()
-        model.engine = BreakEngine(settings: model.settings, now: shownAt)
-        model.showReminder(.custom(CustomWellnessReminder()), now: shownAt, duration: 4)
-        let expiry = shownAt.addingTimeInterval(4)
-        let initialSeconds = model.engine.remainingSeconds
-        for second in 1...3 {
-            guard model.wakeMode == .fastCountdown, model.fullWakeDate == expiry,
-                let wake = model.scheduledWakeDate, abs(wake.timeIntervalSince(shownAt) - Double(second)) < 0.1
-            else { return false }
-            model.fastCountdownTick(now: wake)
-            guard model.reminderText != nil, model.engine.remainingSeconds == initialSeconds - second else {
-                return false
-            }
-        }
-        guard model.wakeMode == .full, model.scheduledWakeDate == expiry else { return false }
-        model.pulse(now: expiry, inputIdleSeconds: 0)
-        guard model.reminderText == nil, model.wakeMode == .fastCountdown else { return false }
-
-        // A paused rest cannot enter idle pause. Only an explicit resume needs a timer.
-        let pausedRest = workflowModel(start: now) {
-            $0.idlePauseEnabled = true
-            $0.resetAfterIdle = true
-        }
-        pausedRest.begin()
-        defer { pausedRest.stop() }
-        pausedRest.startBreak(now: now)
-        pausedRest.pause(minutes: nil, now: now)
-        pausedRest.pulse(now: now.addingTimeInterval(180), inputIdleSeconds: 180)
-        guard pausedRest.engine.hasActiveBreak, pausedRest.engine.phase == .paused, pausedRest.pulseTimer == nil
-        else { return false }
-        let resume = now.addingTimeInterval(300)
-        pausedRest.pause(until: resume, now: now.addingTimeInterval(180))
-        guard pausedRest.computeFullWake(now: now.addingTimeInterval(180), idle: 180).date == resume
-        else { return false }
-
         // Screen lock -> 0 Hz deep sleep; short lock preserves timer; long lock triggers resetAfterIdle.
         model.settings.idlePauseEnabled = true
         model.settings.idleThresholdMinutes = 2
@@ -3735,6 +3699,36 @@ final class AppModel: ObservableObject {
         guard clockModel.lastPulseAt == anchorAfterClockChange, clockModel.wakeMode == .fastCountdown else {
             return false
         }
+
+        // Run across four aligned seconds on the synthetic clock, independent of local midnight.
+        clockModel.showReminder(.custom(CustomWellnessReminder()), now: clockNow, duration: 4)
+        let expiry = clockNow.addingTimeInterval(4)
+        let initialSeconds = clockModel.engine.remainingSeconds
+        for second in 1...3 {
+            guard clockModel.wakeMode == .fastCountdown, clockModel.fullWakeDate == expiry,
+                let wake = clockModel.scheduledWakeDate, abs(wake.timeIntervalSince(clockNow) - Double(second)) < 0.1
+            else { return false }
+            clockModel.fastCountdownTick(now: wake)
+            guard clockModel.reminderText != nil, clockModel.engine.remainingSeconds == initialSeconds - second else {
+                return false
+            }
+        }
+        guard clockModel.wakeMode == .full, clockModel.scheduledWakeDate == expiry else { return false }
+        clockNow = expiry
+        clockModel.pulse(now: clockNow, inputIdleSeconds: 0)
+        guard clockModel.reminderText == nil, clockModel.wakeMode == .fastCountdown else { return false }
+
+        // A paused rest cannot enter idle pause. A timed resume must still fire.
+        clockModel.settings.idlePauseEnabled = true
+        clockModel.startBreak(now: clockNow)
+        clockModel.pause(minutes: nil, now: clockNow)
+        clockNow = clockNow.addingTimeInterval(180)
+        clockModel.pulse(now: clockNow, inputIdleSeconds: 180)
+        guard clockModel.engine.hasActiveBreak, clockModel.engine.phase == .paused, clockModel.pulseTimer == nil
+        else { return false }
+        let resume = clockNow.addingTimeInterval(120)
+        clockModel.pause(until: resume, now: clockNow)
+        guard clockModel.computeFullWake(now: clockNow, idle: 180).date == resume else { return false }
 
         // Direct rescheduleTimer() preserves absolute blink, posture, and custom wellness deadlines across unflushed time.
         var wellnessNow = noon
