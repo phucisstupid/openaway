@@ -1,6 +1,6 @@
 # Wink
 
-https://github.com/user-attachments/assets/6c6902e1-1c5e-4e9e-8c2b-2daf3a58ad65
+https://github.com/user-attachments/assets/bfb9e98f-0120-4381-b3c5-2fd7b0d3c3ff
 
 A native, open-source break reminder for macOS.
 
