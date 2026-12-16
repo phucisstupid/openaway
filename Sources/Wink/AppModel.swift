@@ -108,6 +108,7 @@ final class AppModel: ObservableObject {
     private var manualPauseUntil: Date?
     private var pauseAfterBreak = false
     private var focusPausedAt: Date?
+    private var scheduledPausedAt: Date?
     private var schedulingUsage = ScheduleUsage()
     private var snoozesForCurrentBreak = 0
     private var pausedForIdle = false
@@ -407,6 +408,7 @@ final class AppModel: ObservableObject {
         isPreviewing = false
         pauseAfterBreak = manuallyPaused
         focusPausedAt = nil
+        scheduledPausedAt = nil
         clearIdlePause()
         dismissReminder(now: now)
         consume(start(&engine, now), now: now)
@@ -446,16 +448,18 @@ final class AppModel: ObservableObject {
         schedulingUsage.daily = today
         snoozesForCurrentBreak = 0
         if let planned = nextPlannedBreak(
-            now: now, calendar: calendar, pulseBaseline: wasPaused ? nil : previousPulse)
+            now: now, calendar: calendar, pulseBaseline: wasPaused ? now : previousPulse)
         {
             // Save the skipped occurrence and the daily allowance together.
             resolvePlannedBreak(planned, now: now)
             if engine.plannedBreak == planned {
                 consume(engine.skipBreak(now: now), now: now)
+                scheduledPausedAt = nil
             }
         } else {
             persistSchedulingUsage()
             consume(engine.skipBreak(now: now), now: now)
+            scheduledPausedAt = nil
         }
         synchronizePause(now: now, previousPulse: previousPulse)
         dismissReminder(now: now)
@@ -484,10 +488,11 @@ final class AppModel: ObservableObject {
         }
         let upcoming =
             engine.phase == .focusing || engine.phase == .paused
-            ? nextPlannedBreak(now: now, calendar: calendar) : nil
-        if engine.phase == .paused, upcoming != nil || engine.snoozedDurationSeconds != nil {
-            // Time spent paused before snoozing must not expire the targeted plan or retry on resume.
-            focusPausedAt = now
+            ? nextPlannedBreak(now: now, calendar: calendar, pulseBaseline: engine.phase == .paused ? now : nil) : nil
+        if !wasResting && engine.phase == .paused, upcoming != nil || engine.snoozedDurationSeconds != nil {
+            // Time spent paused before snoozing must not expire the targeted plan or retry on resume,
+            // while focusPausedAt retains the full pause duration for wellness reset and grace-period checks.
+            scheduledPausedAt = now
         }
         let used = snoozesForCurrentBreak
         consume(engine.snooze(seconds: seconds, now: now, upcomingPlan: upcoming), now: now)
@@ -605,6 +610,12 @@ final class AppModel: ObservableObject {
         isStopped = stopped
         if persists { defaults.set(isStopped, forKey: "remindersStopped.v1") }
         if !isStopped {
+            if !engine.hasActiveBreak {
+                manuallyPaused = false
+                manualPauseUntil = nil
+                manualPauseReasonCache = nil
+                pauseAfterBreak = false
+            }
             if settings.adaptivePause.pauseForDisplayMirroring {
                 refreshDisplayMirroring()
             }
@@ -614,6 +625,14 @@ final class AppModel: ObservableObject {
             manualPauseUntil = nil
             manualPauseReasonCache = nil
             pauseAfterBreak = false
+            if engine.hasActiveBreak && engine.phase == .paused {
+                // Turning reminders off during a paused break must not resume its overlay;
+                // end the suspended break cleanly so reminders enter the stopped state.
+                resetElapsedAnchor(now: now)
+                syncObservedIdle()
+                lastTrackedApp = currentFrontmostApp()
+                consume(engine.skipBreak(now: now), now: now)
+            }
             closePreview(now: now)
         }
         synchronizePause(now: now, previousPulse: previousPulse)
@@ -1109,7 +1128,7 @@ final class AppModel: ObservableObject {
             var updated = engine
             let events: [EngineEvent]
             let plan = nextPlannedBreak(
-                now: now, calendar: calendar, pulseBaseline: wasPaused ? nil : previousPulse)
+                now: now, calendar: calendar, pulseBaseline: wasPaused ? now : previousPulse)
             if let plan, updated.plannedBreak == nil,
                 plan.date.timeIntervalSince(now) <= TimeInterval(BreakEngine.headsUpSeconds)
             {
@@ -1536,7 +1555,7 @@ final class AppModel: ObservableObject {
         return max(0, Double(seconds) + Double(attoseconds) * 1e-18)
     }
 
-    private func advanceStrictBreak(now: Date) {
+    private func advanceStrictBreak(now: Date, idle: TimeInterval? = nil) {
         guard engine.isStrictBreak else { return }
         var updated = engine
         let events = updated.tick(now: now, strictElapsed: strictBreakElapsedSeconds)
@@ -1545,14 +1564,14 @@ final class AppModel: ObservableObject {
         {
             engine = updated
         }
-        consume(events, now: now)
+        consume(events, now: now, idle: idle)
     }
 
     private func synchronizePause(
         now: Date, inputIdleSeconds: TimeInterval? = nil, previousPulse: Date? = nil
     ) {
         if engine.isStrictBreak {
-            advanceStrictBreak(now: now)
+            advanceStrictBreak(now: now, idle: inputIdleSeconds)
             if engine.isStrictBreak {
                 activityMonitor.setMonitoring(
                     active: false, meetings: false, video: false,
@@ -1678,11 +1697,13 @@ final class AppModel: ObservableObject {
             let wasAway = pausedForIdle && !resting
             let idleDuration = max(longestIdlePause, idlePauseStartedAt.map { now.timeIntervalSince($0) } ?? 0)
             let resetIdle =
-                wasAway && settings.resetAfterIdle
+                wasAway && settings.idlePauseEnabled && settings.resetAfterIdle
                 && idleDuration >= Double(settings.adaptivePause.idleResetThresholdMinutes * 60)
             let pausedFor = focusPausedAt.map { max(0, now.timeIntervalSince($0)) } ?? 0
+            let scheduledPausedFor = (scheduledPausedAt ?? focusPausedAt).map { max(0, now.timeIntervalSince($0)) } ?? 0
             let previousPauseReason = engine.pauseReason
             focusPausedAt = nil
+            scheduledPausedAt = nil
             let outsideFloor: Date? =
                 previousPauseReason == "Outside scheduled hours"
                 ? (now.timeIntervalSince(priorPulse) <= 2.0
@@ -1702,7 +1723,7 @@ final class AppModel: ObservableObject {
             // An unfinished snooze still belongs to the user. Discard it only
             // when its deadline passed while reminders were suspended.
             let scheduled = engine.plannedBreak != nil || engine.snoozedDurationSeconds != nil
-            let reset = !resting && (scheduled ? pausedFor >= Double(engine.remainingSeconds) : resetIdle)
+            let reset = !resting && (scheduled ? scheduledPausedFor >= Double(engine.remainingSeconds) : resetIdle)
             if reset {
                 if let plan = engine.plannedBreak { resolvePlannedBreak(plan, now: now) }
                 snoozesForCurrentBreak = 0
@@ -1724,6 +1745,15 @@ final class AppModel: ObservableObject {
                     deferRegularBreak: nextPlannedBreak(now: now, calendar: calendar) != nil),
                 now: now)
             clearIdlePause()
+        } else if focusPausedAt != nil || scheduledPausedAt != nil {
+            let pausedFor = focusPausedAt.map { max(0, now.timeIntervalSince($0)) } ?? 0
+            focusPausedAt = nil
+            scheduledPausedAt = nil
+            if !resting && pausedFor >= 300 {
+                blinkElapsed = 0
+                postureElapsed = 0
+                customWellnessElapsed.removeAll()
+            }
         }
     }
 
@@ -1772,6 +1802,13 @@ final class AppModel: ObservableObject {
                 strictBreakStartedAt = nil
                 activeBreakTitle = nil
                 pauseAfterBreak = false
+                if isStopped {
+                    // A manual pause applied to a one-off break while reminders are off
+                    // must not survive into a later re-enable of reminders.
+                    manuallyPaused = false
+                    manualPauseUntil = nil
+                    manualPauseReasonCache = nil
+                }
                 if persists { runBreakShortcut(.finished) }
                 snoozesForCurrentBreak = 0
                 appendRecord(record)
@@ -1898,6 +1935,8 @@ final class AppModel: ObservableObject {
             ("ScheduleUsage corrupt JSON recovery", ScheduleUsage.smokeCheck()),
             ("Adaptive scheduler and formatting", adaptiveSchedulerSmokeCheck()),
             ("Pre-transition elapsed flushing and idle screen time", elapsedFlushAndScreenTimeSmokeCheck()),
+            ("Repeated snooze preserves long-pause duration", repeatedSnoozePauseDurationSmokeCheck()),
+            ("Timer state edge cases and stopped breaks", timerStateEdgeCasesSmokeCheck()),
         ]
         return checks.compactMap { name, passed in passed ? nil : name }
     }
@@ -1969,6 +2008,7 @@ final class AppModel: ObservableObject {
         model.engine = BreakEngine(settings: settings, now: start)
         model.resetElapsedAnchor(now: start)
         model.focusPausedAt = nil
+        model.scheduledPausedAt = nil
         model.adaptivePauseEndedAt = nil
         model.clearIdlePause()
     }
@@ -2245,6 +2285,257 @@ final class AppModel: ObservableObject {
         pausedRetry.resume(now: resnoozedAt)
         return pausedRetry.engine.phase == .focusing && pausedRetry.engine.remainingSeconds == 600
             && pausedRetry.engine.nextBreakDurationSeconds == 90
+    }
+
+    private static func repeatedSnoozePauseDurationSmokeCheck() -> Bool {
+        let calendar = Calendar.current
+        guard let noon = calendar.date(bySettingHour: 12, minute: 0, second: 0, of: Date()) else { return false }
+
+        // 1. Snoozing a previously snoozed break retry after a 10-minute pause resets wellness reminders
+        //    on resume (does not fire blink after 1s) while keeping the snoozed retry intact.
+        var customReminder = CustomWellnessReminder()
+        customReminder.message = "Hydrate"
+        customReminder.intervalMinutes = 2
+        let retryStart = noon.addingTimeInterval(-1800)
+        var retryNow = retryStart
+        var retryUptime: TimeInterval = 50_000
+        let retry = AppModel(
+            persists: false, inputIdleSecondsProvider: { 0 }, adaptivePauseReasonProvider: { nil },
+            uptimeProvider: { retryUptime }, nowProvider: { retryNow }, eagerBreakImage: false)
+        configureWorkflowModel(retry, start: retryStart, plans: []) {
+            $0.idlePauseEnabled = false
+            $0.blinkReminderEnabled = true
+            $0.blinkIntervalMinutes = 1
+            $0.postureReminderEnabled = true
+            $0.postureIntervalMinutes = 2
+            $0.customWellnessReminders = [customReminder]
+        }
+        retry.begin()
+        defer { retry.stop() }
+        retry.startCustomBreak(durationSeconds: 90, message: "Stretch")
+        retryNow = retryStart.addingTimeInterval(1)
+        retryUptime += 1
+        retry.snooze(seconds: 300, now: retryNow)
+        // Work 59 seconds with 1-minute blink interval.
+        retryNow = retryNow.addingTimeInterval(59)
+        retryUptime += 59
+        retry.pulse(now: retryNow, inputIdleSeconds: 0)
+        guard abs(retry.blinkElapsed - 59) < 0.01, retry.reminderText == nil else { return false }
+        // Pause for 10 minutes, snooze again, and resume.
+        retry.pause(minutes: nil, now: retryNow)
+        retryNow = retryNow.addingTimeInterval(600)
+        retryUptime += 600
+        retry.snooze(seconds: 300, now: retryNow)
+        retry.resume(now: retryNow)
+        guard retry.engine.phase == .focusing, retry.engine.remainingSeconds == 541,
+            retry.engine.nextBreakDurationSeconds == 90,
+            retry.blinkElapsed == 0, retry.postureElapsed == 0, retry.customWellnessElapsed.isEmpty
+        else { return false }
+        // 1 second after resume, blink must NOT fire immediately.
+        retryNow = retryNow.addingTimeInterval(1)
+        retryUptime += 1
+        retry.pulse(now: retryNow, inputIdleSeconds: 0)
+        guard retry.reminderText == nil, abs(retry.blinkElapsed - 1) < 0.01 else { return false }
+
+        // 2. Snoozing an upcoming planned break after a 10-minute pause resets wellness and keeps the plan,
+        //    while staying paused past the new snoozed deadline after snoozing still expires it.
+        var lunch = PlannedBreak()
+        lunch.days = Set(ScheduleDay.allCases)
+        lunch.title = "Lunch"
+        let planStart = noon.addingTimeInterval(-1200)
+        var planNow = planStart
+        var planUptime: TimeInterval = 60_000
+        let planModel = AppModel(
+            persists: false, inputIdleSecondsProvider: { 0 }, adaptivePauseReasonProvider: { nil },
+            uptimeProvider: { planUptime }, nowProvider: { planNow }, eagerBreakImage: false)
+        configureWorkflowModel(planModel, start: planStart, plans: [lunch]) {
+            $0.idlePauseEnabled = false
+            $0.blinkReminderEnabled = true
+            $0.blinkIntervalMinutes = 1
+        }
+        planModel.begin()
+        defer { planModel.stop() }
+        planNow = planStart.addingTimeInterval(59)
+        planUptime += 59
+        planModel.pulse(now: planNow, inputIdleSeconds: 0)
+        guard abs(planModel.blinkElapsed - 59) < 0.01 else { return false }
+        planModel.pause(minutes: nil, now: planNow)
+        planNow = planNow.addingTimeInterval(600)
+        planUptime += 600
+        planModel.snooze(seconds: 300, now: planNow)
+        planModel.resume(now: planNow)
+        guard planModel.engine.phase == .focusing, planModel.engine.plannedBreak?.date == noon,
+            planModel.engine.countdownDeadline == noon.addingTimeInterval(300),
+            planModel.blinkElapsed == 0
+        else { return false }
+        planNow = planNow.addingTimeInterval(1)
+        planUptime += 1
+        planModel.pulse(now: planNow, inputIdleSeconds: 0)
+        guard planModel.reminderText == nil else { return false }
+
+        // Post-snooze pause longer than the snoozed remaining time expires the planned break on resume.
+        let expiring = workflowModel(start: noon.addingTimeInterval(-1200), plans: [lunch]) {
+            $0.idlePauseEnabled = false
+            $0.blinkReminderEnabled = true
+            $0.blinkIntervalMinutes = 1
+        }
+        expiring.blinkElapsed = 59
+        expiring.pause(minutes: nil, now: noon.addingTimeInterval(-1200))
+        expiring.snooze(seconds: 300, now: noon.addingTimeInterval(-600))
+        guard expiring.engine.remainingSeconds == 900 else { return false }
+        expiring.resume(now: noon.addingTimeInterval(300))
+        guard expiring.engine.phase == .focusing, expiring.engine.plannedBreak == nil,
+            expiring.schedulingUsage.handledPlans[lunch.id] == noon, expiring.blinkElapsed == 0
+        else { return false }
+
+        // 3. Regular focus break with <60s left paused 10 min, snoozed by 20s (<60s total), still gets 60s grace + wellness reset.
+        let grace = workflowModel(start: noon.addingTimeInterval(-1190)) {
+            $0.idlePauseEnabled = false
+            $0.blinkReminderEnabled = true
+            $0.blinkIntervalMinutes = 1
+        }
+        grace.blinkElapsed = 59
+        grace.pause(minutes: nil, now: noon)
+        guard grace.engine.remainingSeconds == 10 else { return false }
+        grace.snooze(seconds: 20, now: noon.addingTimeInterval(600))
+        guard grace.engine.remainingSeconds == 30 else { return false }
+        grace.resume(now: noon.addingTimeInterval(600))
+        guard grace.engine.phase == .focusing, grace.engine.remainingSeconds == 60, grace.blinkElapsed == 0 else {
+            return false
+        }
+
+        // 4. Removing a snoozed planned break while paused preserves focusPausedAt for wellness reset on resume.
+        let removed = workflowModel(start: noon.addingTimeInterval(-1200), plans: [lunch]) {
+            $0.idlePauseEnabled = false
+            $0.blinkReminderEnabled = true
+            $0.blinkIntervalMinutes = 1
+        }
+        removed.blinkElapsed = 59
+        removed.pause(minutes: nil, now: noon.addingTimeInterval(-1200))
+        removed.snooze(seconds: 300, now: noon.addingTimeInterval(-600))
+        removed.settings.plannedBreaks = []
+        guard removed.engine.phase == .paused, removed.engine.plannedBreak == nil else { return false }
+        removed.resume(now: noon.addingTimeInterval(-590))
+        guard removed.engine.phase == .focusing, removed.blinkElapsed == 0 else { return false }
+
+        // 5. Skipping an upcoming break when a timed 10-minute pause expires simultaneously clears pause state and resets wellness.
+        let simultaneous = workflowModel(start: noon.addingTimeInterval(-1200)) {
+            $0.idlePauseEnabled = false
+            $0.blinkReminderEnabled = true
+            $0.blinkIntervalMinutes = 1
+        }
+        simultaneous.blinkElapsed = 59
+        simultaneous.pause(seconds: 600, now: noon)
+        simultaneous.skipUpcomingBreak(now: noon.addingTimeInterval(600))
+        guard simultaneous.engine.phase == .focusing, simultaneous.blinkElapsed == 0,
+            simultaneous.focusPausedAt == nil, simultaneous.scheduledPausedAt == nil
+        else { return false }
+
+        // 6. Snoozing during a pause does not resurrect a planned break that already passed during the pause.
+        let missedPlan = workflowModel(start: noon.addingTimeInterval(-1200), plans: [lunch]) {
+            $0.idlePauseEnabled = false
+        }
+        missedPlan.pause(minutes: nil, now: noon.addingTimeInterval(-600))
+        missedPlan.snooze(seconds: 300, now: noon.addingTimeInterval(3))
+        return missedPlan.engine.plannedBreak == nil && missedPlan.engine.phase == .paused
+    }
+
+    private static func timerStateEdgeCasesSmokeCheck() -> Bool {
+        let calendar = Calendar.current
+        guard let noon = calendar.date(bySettingHour: 12, minute: 0, second: 0, of: Date()) else { return false }
+
+        // 1. Disabling idlePauseEnabled while paused for idle (or after accumulating idle during a meeting)
+        //    must not reset the focus timer even when resetAfterIdle remains enabled.
+        let idleDisabled = workflowModel(start: noon.addingTimeInterval(-600)) {
+            $0.idlePauseEnabled = true
+            $0.idleThresholdMinutes = 2
+            $0.resetAfterIdle = true
+        }
+        idleDisabled.pulse(now: noon, inputIdleSeconds: 180)
+        guard idleDisabled.engine.phase == .paused, idleDisabled.engine.remainingSeconds == 600 else { return false }
+        idleDisabled.settings.idlePauseEnabled = false
+        guard idleDisabled.engine.phase == .focusing, idleDisabled.engine.remainingSeconds == 600 else { return false }
+
+        var inMeeting = true
+        let meetingIdle = adaptiveWorkflowModel(
+            start: noon.addingTimeInterval(-600),
+            adaptivePauseReasonProvider: { inMeeting ? "Meeting app audio" : nil },
+            configure: {
+                $0.idlePauseEnabled = true
+                $0.idleThresholdMinutes = 2
+                $0.resetAfterIdle = true
+            })
+        meetingIdle.pulse(now: noon, inputIdleSeconds: 180)
+        guard meetingIdle.engine.phase == .paused, meetingIdle.pausedForIdle else { return false }
+        meetingIdle.settings.idlePauseEnabled = false
+        inMeeting = false
+        meetingIdle.pulse(now: noon.addingTimeInterval(10), inputIdleSeconds: 0)
+        guard meetingIdle.engine.phase == .focusing, meetingIdle.engine.remainingSeconds == 600 else { return false }
+
+        // 2. Turning Reminders Off during a manually paused break must not resume the break overlay.
+        let pausedBreakStop = workflowModel(start: noon) { $0.idlePauseEnabled = false }
+        pausedBreakStop.startBreak(now: noon)
+        pausedBreakStop.pause(minutes: nil, now: noon.addingTimeInterval(5))
+        guard pausedBreakStop.engine.phase == .paused, pausedBreakStop.engine.hasActiveBreak else { return false }
+        pausedBreakStop.setRemindersEnabled(false)
+        guard pausedBreakStop.isStopped, pausedBreakStop.engine.phase == .paused,
+            !pausedBreakStop.engine.hasActiveBreak, pausedBreakStop.engine.pauseReason == "Reminders are off",
+            !pausedBreakStop.isManuallyPaused, pausedBreakStop.records.count == 1, !pausedBreakStop.records[0].completed
+        else { return false }
+
+        // 3. Pausing then finishing/skipping a one-off break while Reminders are Off must not trap Wink in "Paused" on re-enable.
+        for holding in [false, true] {
+            let oneOffStopped = workflowModel(start: noon) {
+                $0.idlePauseEnabled = false
+                $0.breakPresentation.holdUntilEnded = holding
+            }
+            oneOffStopped.setRemindersEnabled(false)
+            guard oneOffStopped.isStopped else { return false }
+            oneOffStopped.startBreak(now: noon)
+            if holding {
+                oneOffStopped.pulse(now: noon.addingTimeInterval(20), inputIdleSeconds: 0)
+                guard oneOffStopped.engine.isHoldingCompletedBreak else { return false }
+            }
+            oneOffStopped.pause(minutes: 5, now: noon.addingTimeInterval(holding ? 21 : 5))
+            guard oneOffStopped.isManuallyPaused, oneOffStopped.engine.phase == .paused else { return false }
+            if holding {
+                oneOffStopped.endHeldBreak(now: noon.addingTimeInterval(22))
+            } else {
+                oneOffStopped.skipBreak(now: noon.addingTimeInterval(6))
+            }
+            guard oneOffStopped.isStopped, !oneOffStopped.isManuallyPaused, oneOffStopped.manualPauseUntil == nil
+            else { return false }
+            oneOffStopped.setRemindersEnabled(true)
+            guard !oneOffStopped.isStopped, oneOffStopped.engine.phase == .focusing, !oneOffStopped.isManuallyPaused
+            else { return false }
+        }
+
+        // 4. Backward wall-clock jump during a non-strict warning keeps the remaining warning seconds without inflating.
+        let warningRollback = workflowModel(start: noon.addingTimeInterval(-1195)) { $0.idlePauseEnabled = false }
+        warningRollback.pulse(now: noon, inputIdleSeconds: 0)
+        warningRollback.pulse(now: noon.addingTimeInterval(2), inputIdleSeconds: 0)
+        guard warningRollback.isShowingHeadsUp, warningRollback.engine.remainingSeconds == 3 else { return false }
+        let rolledBack = noon.addingTimeInterval(-300)
+        warningRollback.pulse(now: rolledBack, inputIdleSeconds: 0)
+        guard warningRollback.isShowingHeadsUp, warningRollback.engine.remainingSeconds == 3,
+            warningRollback.timerStatus(at: rolledBack).seconds == 3
+        else { return false }
+
+        // 5. Strict break completion forwards inputIdleSeconds so post-break screen time idle cutoff matches non-strict breaks.
+        var strictClock = ContinuousClock().now
+        let strictIdle = AppModel(
+            persists: false, inputIdleSecondsProvider: { 0 }, continuousNowProvider: { strictClock })
+        configureWorkflowModel(strictIdle, start: noon, plans: []) {
+            $0.idlePauseEnabled = false
+            $0.recordScreenTime = true
+            $0.longBreakDurationMinutes = 5
+            $0.breakPresentation.strictLockoutEnabled = true
+        }
+        strictIdle.startBreak(kind: .long, now: noon)
+        strictClock = strictClock.advanced(by: .seconds(300))
+        strictIdle.pulse(now: noon.addingTimeInterval(300), inputIdleSeconds: 300)
+        return !strictIdle.engine.isStrictBreak && strictIdle.engine.phase == .focusing
+            && strictIdle.wasIdleBeyondScreenTime && strictIdle.records.count == 1 && strictIdle.records[0].completed
     }
 
     private static func workHoursAndGraceSmokeCheck() -> Bool {
@@ -3397,11 +3688,15 @@ final class AppModel: ObservableObject {
         {
             breakShortcutResult = nil
         }
+        if oldValue.idlePauseEnabled && !settings.idlePauseEnabled {
+            clearIdlePause()
+            lockStartedAt = nil
+        }
         engine.updateSettings(settings, now: now, strictElapsed: strictBreakElapsedSeconds)
         if let planned = engine.plannedBreak, !engine.hasActiveBreak, !settings.plannedBreaks.contains(planned.plan) {
             consume(engine.skipBreak(now: now), now: now)
             snoozesForCurrentBreak = 0
-            focusPausedAt = nil
+            scheduledPausedAt = nil
         }
         if oldValue.blinkReminderEnabled != settings.blinkReminderEnabled { blinkElapsed = 0 }
         if oldValue.postureReminderEnabled != settings.postureReminderEnabled { postureElapsed = 0 }
@@ -3444,7 +3739,8 @@ final class AppModel: ObservableObject {
         } catch {
             launchAtLoginError =
                 "Could not update launch at login. Keep Wink in Applications and try again. \(error.localizedDescription)"
-            settings.launchAtLogin = SMAppService.mainApp.status == .enabled
+            let status = SMAppService.mainApp.status
+            settings.launchAtLogin = status == .enabled || status == .requiresApproval
             settingsRevision &+= 1
         }
     }
