@@ -1,115 +1,70 @@
-import Darwin
 import SwiftUI
 import WidgetKit
 
-private struct BreakStatusEntry: TimelineEntry {
+private typealias Snap = BreakWidgetSnapshot
+@MainActor private let labels: [Snap.Status: LocalizedStringKey] = [
+    .focusing: "Until next break", .preparing: "Break starting", .waiting: "Waiting for a pause",
+    .resting: "Until break ends", .completed: "Break complete", .paused: "Reminders paused",
+    .stopped: "Reminders off", .unavailable: "Open the timer",
+]
+private struct E: TimelineEntry {
     let date: Date
-    let snapshot: BreakWidgetSnapshot
+    let s: Snap
 }
-
-private struct BreakStatusProvider: TimelineProvider {
-    func placeholder(in context: Context) -> BreakStatusEntry {
-        let now = Date()
-        return BreakStatusEntry(
-            date: now, snapshot: BreakWidgetSnapshot(status: .focusing, deadline: now.addingTimeInterval(480)))
-    }
-
-    func getSnapshot(in context: Context, completion: @escaping (BreakStatusEntry) -> Void) {
-        if context.isPreview {
-            completion(placeholder(in: context))
-        } else {
-            let now = Date()
-            completion(BreakStatusEntry(date: now, snapshot: readSnapshot().display(at: now)))
+private struct Provider: TimelineProvider {
+    func placeholder(in _: Context) -> E { ({ E(date: $0, s: Snap(status: .focusing, deadline: $0 + 480)) })(Date()) }
+    func getSnapshot(in c: Context, completion f: @escaping (E) -> Void) { f(c.isPreview ? placeholder(in: c) : mk()) }
+    func getTimeline(in _: Context, completion f: @escaping (Timeline<E>) -> Void) {
+        let (a, s) = ({ ($0, $0.s) })(mk())
+        let b = s.deadline.flatMap {
+            s.status.showsCountdown && $0 > a.date ? [E(date: $0, s: s.display(at: $0))] : nil
         }
+        f(Timeline(entries: [a] + (b ?? []), policy: .after(s.deadline ?? a.date + 900)))
     }
-
-    func getTimeline(in context: Context, completion: @escaping (Timeline<BreakStatusEntry>) -> Void) {
-        let now = Date()
-        let snapshot = readSnapshot().display(at: now)
-        var entries = [BreakStatusEntry(date: now, snapshot: snapshot)]
-        if snapshot.status.showsCountdown, let deadline = snapshot.deadline, deadline > now {
-            entries.append(BreakStatusEntry(date: deadline, snapshot: snapshot.display(at: deadline)))
-        }
-        completion(Timeline(entries: entries, policy: .after(snapshot.deadline ?? now.addingTimeInterval(900))))
-    }
-
-    private func readSnapshot() -> BreakWidgetSnapshot {
-        var user = passwd()
-        var result: UnsafeMutablePointer<passwd>?
-        var buffer = [CChar](repeating: 0, count: 16_384)
-        // Foundation's home path in a sandbox points at the extension container.
-        let home = buffer.withUnsafeMutableBufferPointer { bytes -> URL? in
-            guard getpwuid_r(getuid(), &user, bytes.baseAddress, bytes.count, &result) == 0,
-                result != nil, let path = user.pw_dir
-            else { return nil }
-            return URL(fileURLWithPath: String(cString: path), isDirectory: true)
-        }
-        guard let file = home?.appendingPathComponent(BreakWidgetSnapshot.relativePath),
-            let handle = try? FileHandle(forReadingFrom: file)
-        else { return BreakWidgetSnapshot(status: .unavailable) }
-        defer { try? handle.close() }
-        guard let data = try? handle.read(upToCount: 65_537), data.count <= 65_536,
-            let snapshot = try? JSONDecoder().decode(BreakWidgetSnapshot.self, from: data)
-        else { return BreakWidgetSnapshot(status: .unavailable) }
-        return snapshot
+    private func mk(_ d: Date = Date()) -> E { E(date: d, s: read().display(at: d)) }
+    private func read() -> Snap {
+        var (u, r, buf) = (passwd(), nil as UnsafeMutablePointer<passwd>?, [CChar](repeating: 0, count: 16_384))
+        let h = buf.withUnsafeMutableBufferPointer {
+            getpwuid_r(getuid(), &u, $0.baseAddress, $0.count, &r) == 0 && r != nil
+                ? u.pw_dir.map { URL(fileURLWithPath: String(cString: $0), isDirectory: true) } : nil
+        }.flatMap { try? FileHandle(forReadingFrom: $0.appendingPathComponent(Snap.relativePath)) }
+        defer { try? h?.close() }
+        return ((try? h?.read(upToCount: 65_537)) ?? nil).flatMap {
+            $0.count <= 65_536 ? try? JSONDecoder().decode(Snap.self, from: $0) : nil
+        } ?? Snap(status: .unavailable)
     }
 }
-
-private struct BreakStatusView: View {
-    let entry: BreakStatusEntry
-
+private struct WidgetView: View {
+    let e: E
     var body: some View {
         if #available(macOS 14.0, *) {
-            content.containerBackground(.fill.tertiary, for: .widget)
+            v.containerBackground(.fill.tertiary, for: .widget)
         } else {
-            content.padding().background(.background)
+            v.padding().background(.background)
         }
     }
-
-    private var content: some View {
+    private var label: Text { Text(labels[e.s.status] ?? "Open the timer") }
+    private var v: some View {
         VStack(alignment: .leading) {
-            Label("Wink", systemImage: "eye")
-                .font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                .lineLimit(1)
+            Label("Wink", systemImage: "eye").font(.caption.weight(.medium)).foregroundStyle(.secondary).lineLimit(1)
             Spacer()
-            if entry.snapshot.status.showsCountdown, let deadline = entry.snapshot.deadline, deadline > entry.date {
-                Text(timerInterval: entry.date...deadline, countsDown: true)
-                    .font(.system(.largeTitle, design: .rounded).weight(.semibold))
-                    .monospacedDigit().minimumScaleFactor(0.65).lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                statusLabel.font(.caption).foregroundStyle(.secondary)
+            if e.s.status.showsCountdown, let end = e.s.deadline, end > e.date {
+                Text(timerInterval: e.date...end, countsDown: true)
+                    .font(.system(.largeTitle, design: .rounded).weight(.semibold)).monospacedDigit()
+                    .minimumScaleFactor(0.65).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                label.font(.caption).foregroundStyle(.secondary)
             } else {
-                statusLabel.font(.headline)
-                    .fixedSize(horizontal: false, vertical: true)
+                label.font(.headline).fixedSize(horizontal: false, vertical: true)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .accessibilityHint("Opens Wink")
-        .widgetURL(BreakWidgetSnapshot.launchURL)
-    }
-
-    private var statusLabel: Text {
-        switch entry.snapshot.status {
-        case .focusing: Text("Until next break")
-        case .preparing: Text("Break starting")
-        case .waiting: Text("Waiting for a pause")
-        case .resting: Text("Until break ends")
-        case .completed: Text("Break complete")
-        case .paused: Text("Reminders paused")
-        case .stopped: Text("Reminders off")
-        case .unavailable: Text("Open the timer")
-        }
+        .accessibilityHint("Opens Wink").widgetURL(Snap.launchURL)
     }
 }
-
-@main
-struct WinkWidget: Widget {
+@main struct WinkWidget: Widget {
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: BreakWidgetSnapshot.kind, provider: BreakStatusProvider()) { entry in
-            BreakStatusView(entry: entry)
-        }
-        .configurationDisplayName("Wink Timer")
-        .description("See your next break or the time remaining in your current break.")
-        .supportedFamilies([.systemSmall])
+        StaticConfiguration(kind: Snap.kind, provider: Provider()) { WidgetView(e: $0) }
+            .configurationDisplayName("Wink Timer").supportedFamilies([.systemSmall])
+            .description("See your next break or the time remaining in your current break.")
     }
 }

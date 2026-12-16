@@ -2,12 +2,8 @@
 import PackageDescription
 
 let package = Package(
-    name: "Wink",
-    platforms: [.macOS(.v13)],
-    products: [.executable(name: "Wink", targets: ["Wink"])],
+    name: "Wink", platforms: [.macOS(.v13)], products: [.executable(name: "Wink", targets: ["Wink"])],
     targets: [
-        .target(name: "WinkCore"),
-        .executableTarget(name: "Wink", dependencies: ["WinkCore"]),
+        .target(name: "WinkCore"), .executableTarget(name: "Wink", dependencies: ["WinkCore"]),
         .testTarget(name: "WinkCoreTests", dependencies: ["WinkCore"]),
-    ]
-)
+    ])
