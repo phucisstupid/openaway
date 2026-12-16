@@ -37,20 +37,13 @@ private struct BreakStatusProvider: TimelineProvider {
     }
 
     private func readSnapshot() -> BreakWidgetSnapshot {
-        var user = passwd()
-        var result: UnsafeMutablePointer<passwd>?
-        var buffer = [CChar](repeating: 0, count: 16_384)
-        // Foundation's home path in a sandbox points at the extension container.
-        let home = buffer.withUnsafeMutableBufferPointer { bytes -> URL? in
-            guard getpwuid_r(getuid(), &user, bytes.baseAddress, bytes.count, &result) == 0,
-                result != nil, let path = user.pw_dir
-            else { return nil }
-            return URL(fileURLWithPath: String(cString: path), isDirectory: true)
-        }
-        guard let file = home?.appendingPathComponent(BreakWidgetSnapshot.relativePath) else {
+        guard let file = Self.homeDirectory()?.appendingPathComponent(BreakWidgetSnapshot.relativePath) else {
             return BreakWidgetSnapshot(status: .unavailable)
         }
-        let fd = Darwin.open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        var fd: Int32 = -1
+        repeat {
+            fd = Darwin.open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        } while fd < 0 && errno == EINTR
         guard fd >= 0 else { return BreakWidgetSnapshot(status: .unavailable) }
         defer { _ = Darwin.close(fd) }
         var info = stat()
@@ -63,6 +56,31 @@ private struct BreakStatusProvider: TimelineProvider {
             let snapshot = try? JSONDecoder().decode(BreakWidgetSnapshot.self, from: data)
         else { return BreakWidgetSnapshot(status: .unavailable) }
         return snapshot
+    }
+
+    private static func homeDirectory() -> URL? {
+        // Foundation's home path in a sandbox points at the extension container.
+        let suggested = sysconf(_SC_GETPW_R_SIZE_MAX)
+        var size = suggested > 0 ? min(max(Int(suggested), 4_096), 16_384) : 4_096
+        let uid = getuid()
+        while size <= 262_144 {
+            var user = passwd()
+            var result: UnsafeMutablePointer<passwd>?
+            var buffer = [CChar](repeating: 0, count: size)
+            let lookup: (status: Int32, home: URL?) = buffer.withUnsafeMutableBufferPointer { bytes in
+                let status = getpwuid_r(uid, &user, bytes.baseAddress, bytes.count, &result)
+                guard status == 0, result != nil, let path = user.pw_dir else {
+                    return (status, nil)
+                }
+                return (0, URL(fileURLWithPath: String(cString: path), isDirectory: true))
+            }
+            if lookup.status == 0 {
+                return lookup.home
+            }
+            guard lookup.status == ERANGE else { return nil }
+            size *= 2
+        }
+        return nil
     }
 }
 
