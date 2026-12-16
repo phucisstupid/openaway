@@ -166,7 +166,9 @@ final class AppModel: ObservableObject {
         self.adaptivePauseReasonProvider = adaptivePauseReasonProvider
         self.continuousNowProvider = continuousNowProvider ?? { ContinuousClock().now }
         self.uptimeProvider = uptimeProvider ?? { ProcessInfo.processInfo.systemUptime }
-        self.nowProvider = nowProvider ?? { Date() }
+        let nowProvider = nowProvider ?? { Date() }
+        self.nowProvider = nowProvider
+        let initialNow = nowProvider()
         self.breakImageDirectory =
             breakImageDirectory
             ?? (persists
@@ -184,7 +186,7 @@ final class AppModel: ObservableObject {
                 SMAppService.mainApp.status == .enabled || SMAppService.mainApp.status == .requiresApproval
         }
         settings = restored
-        engine = BreakEngine(settings: restored)
+        engine = BreakEngine(settings: restored, now: initialNow)
         records =
             persists
             ? Self.decode(LossyArray<BreakRecord>.self, key: "history.v1", defaults: defaults)?.elements ?? [] : []
@@ -199,7 +201,7 @@ final class AppModel: ObservableObject {
         breakImage =
             eagerBreakImage
             ? Self.loadBreakImage(at: restored.breakImagePath, maxPixelSize: Self.maxBreakImagePixels()) : nil
-        lastPulseAt = self.nowProvider()
+        lastPulseAt = initialNow
         lastPulseUptime = self.uptimeProvider()
         if persists && SMAppService.mainApp.status == .requiresApproval {
             launchAtLoginError = "Allow Wink in System Settings → General → Login Items."
@@ -3668,7 +3670,8 @@ final class AppModel: ObservableObject {
         // Same-day handleClockOrCalendarChange() refreshes nextMidnight so fastCountdownTick stays active.
         var clockNow = noon
         let clockModel = AppModel(
-            persists: false, inputIdleSecondsProvider: { 0 }, nowProvider: { clockNow }, eagerBreakImage: false)
+            persists: false, inputIdleSecondsProvider: { 0 }, adaptivePauseReasonProvider: { nil },
+            nowProvider: { clockNow }, eagerBreakImage: false)
         clockModel.settings.pauseForMeetings = false
         clockModel.settings.pauseForVideo = false
         clockModel.settings.soundEnabled = false
