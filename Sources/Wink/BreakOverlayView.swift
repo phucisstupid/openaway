@@ -325,7 +325,7 @@ private struct HeadsUpLeaf: View {
 
     var body: some View {
         let status = model.timerStatus()
-        let seconds = model.engine.remainingSeconds
+        let seconds = status.seconds ?? 0
         VStack(alignment: .leading) {
             HStack {
                 Image(systemName: status.symbol)

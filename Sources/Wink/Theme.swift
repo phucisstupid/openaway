@@ -241,6 +241,7 @@ struct NumberPreference: View {
     var unlimitedAtZero = false
     @FocusState private var isFocused: Bool
     @ViewState private var syncGeneration = 0
+    @ViewState private var needsResync = false
 
     var body: some View {
         let controlLabel = unit.isEmpty ? title : "\(title), \(unit)"
@@ -250,9 +251,17 @@ struct NumberPreference: View {
             set: { incoming in
                 let clamped = min(range.upperBound, max(range.lowerBound, incoming))
                 value = clamped
-                // Re-sync the field when input is clamped or synchronously reverted by the model.
+                // Defer field re-sync while focused so typing valid prefixes (e.g. "3" before "30")
+                // never recreates the TextField or drops keyboard focus mid-edit.
                 if incoming != clamped || value != incoming {
-                    syncGeneration &+= 1
+                    if isFocused {
+                        needsResync = true
+                    } else {
+                        needsResync = false
+                        syncGeneration &+= 1
+                    }
+                } else {
+                    needsResync = false
                 }
             }
         )
@@ -266,9 +275,9 @@ struct NumberPreference: View {
                     .monospacedDigit()
                     .frame(minWidth: unlimitedAtZero ? 74 : 48, maxWidth: unlimitedAtZero ? nil : 48)
                     .focused($isFocused)
-                    .onSubmit(clamp)
+                    .onSubmit(commit)
                     .onChange(of: isFocused) { focused in
-                        if !focused { clamp() }
+                        if !focused { commit() }
                     }
                     .onChange(of: value) { _ in clamp() }
                 if !unit.isEmpty {
@@ -294,11 +303,29 @@ struct NumberPreference: View {
         .accessibilityElement(children: .contain)
     }
 
+    private func commit() {
+        let clamped = min(range.upperBound, max(range.lowerBound, value))
+        var shouldResync = needsResync
+        needsResync = false
+        if clamped != value {
+            value = clamped
+            shouldResync = true
+        }
+        if shouldResync {
+            syncGeneration &+= 1
+        }
+    }
+
     private func clamp() {
         let clamped = min(range.upperBound, max(range.lowerBound, value))
         if clamped != value {
             value = clamped
-            syncGeneration &+= 1
+            if isFocused {
+                needsResync = true
+            } else {
+                needsResync = false
+                syncGeneration &+= 1
+            }
         }
     }
 

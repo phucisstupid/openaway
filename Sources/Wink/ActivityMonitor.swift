@@ -38,8 +38,13 @@ final class FrontmostAppCache {
     var current: AppInfo {
         ensureObservers()
         if let cachedCurrent { return cachedCurrent }
-        let fresh = AppInfo(application: NSWorkspace.shared.frontmostApplication)
-        cachedCurrent = fresh
+        guard let frontmost = NSWorkspace.shared.frontmostApplication else {
+            return AppInfo(application: nil)
+        }
+        let fresh = AppInfo(application: frontmost)
+        if fresh.pid != 0 {
+            cachedCurrent = fresh
+        }
         return fresh
     }
 
@@ -56,10 +61,8 @@ final class FrontmostAppCache {
                 let activated = app.map(AppInfo.init(application:))
                 MainActor.assumeIsolated {
                     guard let self else { return }
-                    if let existing = self.cachedCurrent {
-                        self.previous = existing
-                    }
-                    self.cachedCurrent = activated ?? AppInfo(application: NSWorkspace.shared.frontmostApplication)
+                    let next = activated ?? NSWorkspace.shared.frontmostApplication.map(AppInfo.init(application:))
+                    self.recordActivation(next)
                 }
             },
             center.addObserver(
@@ -72,15 +75,57 @@ final class FrontmostAppCache {
                     .processIdentifier
                 MainActor.assumeIsolated {
                     guard let self else { return }
-                    if terminatedPID == nil || terminatedPID == self.cachedCurrent?.pid {
-                        if let existing = self.cachedCurrent {
-                            self.previous = existing
-                        }
-                        self.cachedCurrent = nil
-                    }
+                    self.recordTermination(pid: terminatedPID)
                 }
             },
         ]
+    }
+
+    func recordActivation(_ next: AppInfo?) {
+        let validNext = (next?.pid ?? 0) != 0 ? next : nil
+        if let existing = cachedCurrent, existing.pid != 0, existing != validNext {
+            previous = existing
+        }
+        cachedCurrent = validNext
+    }
+
+    func recordTermination(pid terminatedPID: pid_t?) {
+        if terminatedPID == nil || terminatedPID == cachedCurrent?.pid {
+            if let existing = cachedCurrent, existing.pid != 0 {
+                previous = existing
+            }
+            cachedCurrent = nil
+        }
+    }
+
+    static func smokeCheck() -> Bool {
+        let cache = FrontmostAppCache()
+        let appA = AppInfo(pid: 101, bundleIdentifier: "com.example.a", localizedName: "A", bundleURL: nil)
+        let appB = AppInfo(pid: 202, bundleIdentifier: "com.example.b", localizedName: "B", bundleURL: nil)
+        let sentinel = AppInfo(pid: 0, bundleIdentifier: nil, localizedName: nil, bundleURL: nil)
+
+        // Never cache pid == 0 or copy it into previous.
+        cache.recordActivation(sentinel)
+        guard cache.cachedCurrent == nil, cache.previous == nil else { return false }
+
+        // Normal switch A -> B sets previous = A.
+        cache.recordActivation(appA)
+        cache.recordActivation(appB)
+        guard cache.cachedCurrent == appB, cache.previous == appA else { return false }
+
+        // Re-activating B preserves previous = A.
+        cache.recordActivation(appB)
+        guard cache.cachedCurrent == appB, cache.previous == appA else { return false }
+
+        // Terminating B sets previous = B, clears current; then activating A sets current = A, previous = B.
+        cache.recordTermination(pid: appB.pid)
+        guard cache.cachedCurrent == nil, cache.previous == appB else { return false }
+        cache.recordActivation(appA)
+        guard cache.cachedCurrent == appA, cache.previous == appB else { return false }
+
+        // Activating nil/sentinel after A clears current and records previous = A without caching pid == 0.
+        cache.recordActivation(nil)
+        return cache.cachedCurrent == nil && cache.previous == appA
     }
 
     deinit {
@@ -235,6 +280,7 @@ private final class MediaSensor: @unchecked Sendable {
 
     // Queue-owned state (and torn down in deinit once uniquely owned).
     private var queueState = QueueState()
+    private var queueGeneration: UInt64 = 0
     private var systemAudioListeners: [(selector: AudioObjectPropertySelector, id: Int)] = []
     private var processMap: [AudioObjectID: ProcessEntry] = [:]
     private var fallbackDeviceMap: [AudioObjectID: FallbackDeviceEntry] = [:]
@@ -287,8 +333,8 @@ private final class MediaSensor: @unchecked Sendable {
 
         queue.async { [weak self] in
             guard let self else { return }
-            let target = self.lock.withLock { self.desired }
-            self.apply(target)
+            let (target, latestGeneration) = self.lock.withLock { (self.desired, self.configGeneration) }
+            self.apply(target, generation: latestGeneration)
         }
     }
 
@@ -403,12 +449,14 @@ private final class MediaSensor: @unchecked Sendable {
         guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr else { return nil }
         guard Int(size) >= stride else { return [] }
         var processes = [AudioObjectID](repeating: 0, count: Int(size) / stride)
+        var dataSize: UInt32 = 0
         let status = processes.withUnsafeMutableBytes { buffer -> OSStatus in
             guard let baseAddress = buffer.baseAddress else { return OSStatus(kAudioHardwareUnspecifiedError) }
-            return AudioObjectGetPropertyData(system, &address, 0, nil, &size, baseAddress)
+            dataSize = UInt32(buffer.count)
+            return AudioObjectGetPropertyData(system, &address, 0, nil, &dataSize, baseAddress)
         }
         guard status == noErr else { return nil }
-        return Array(processes.prefix(min(processes.count, Int(size) / stride)))
+        return Array(processes.prefix(min(processes.count, Int(dataSize) / stride)))
     }
 
     @available(macOS 14.2, *)
@@ -432,7 +480,8 @@ private final class MediaSensor: @unchecked Sendable {
         var used: UInt32 = 0
         let status = devices.withUnsafeMutableBytes { buffer -> OSStatus in
             guard let baseAddress = buffer.baseAddress else { return OSStatus(kCMIOHardwareUnspecifiedError) }
-            return CMIOObjectGetPropertyData(system, &address, 0, nil, size, &used, baseAddress)
+            let dataSize = UInt32(buffer.count)
+            return CMIOObjectGetPropertyData(system, &address, 0, nil, dataSize, &used, baseAddress)
         }
         guard status == noErr else { return nil }
         let count = min(devices.count, Int(used) / stride)
@@ -484,12 +533,14 @@ private final class MediaSensor: @unchecked Sendable {
 
     // MARK: - Queue-Owned Lifecycle
 
-    private func apply(_ target: DesiredState) {
+    private func apply(_ target: DesiredState, generation: UInt64) {
+        queueGeneration = generation
         guard target.active else {
             if queueState.active { tearDownAll() }
             return
         }
         if queueState.active && queueState.meetings == target.meetings && queueState.video == target.video {
+            publish()
             return
         }
         let wasActive = queueState.active
@@ -639,11 +690,13 @@ private final class MediaSensor: @unchecked Sendable {
                 handler: { [weak self] in
                     guard let self, self.queueState.active, var entry = self.processMap[process] else { return }
                     let running = Self.readUInt32(process, kAudioProcessPropertyIsRunningOutput) == 1
-                    if running && entry.bundleID == nil {
-                        entry.bundleID = Self.bundleID(for: process)
+                    var changed = entry.outputRunning != running
+                    entry.outputRunning = running
+                    if running && entry.bundleID == nil, let resolvedBundle = Self.bundleID(for: process) {
+                        entry.bundleID = resolvedBundle
+                        changed = true
                     }
-                    if entry.outputRunning != running {
-                        entry.outputRunning = running
+                    if changed {
                         self.processMap[process] = entry
                         self.publish()
                     }
@@ -802,6 +855,7 @@ private final class MediaSensor: @unchecked Sendable {
         }
 
         let callback: (@MainActor @Sendable (MediaSnapshot) -> Void)? = lock.withLock {
+            guard queueGeneration == configGeneration else { return nil }
             // Never allow an in-flight publish to overwrite the cleared snapshot once inactive.
             guard desired.active || next == MediaSnapshot() else { return nil }
             guard currentSnapshot != next else { return nil }
@@ -811,6 +865,39 @@ private final class MediaSensor: @unchecked Sendable {
         if let callback {
             Task { @MainActor in callback(next) }
         }
+    }
+
+    /// Verifies that stale `queueGeneration` publishes cannot overwrite a synchronously seeded snapshot,
+    /// while matching `queueGeneration == configGeneration` publishes normally.
+    static func smokeCheckGenerationFence() -> Bool {
+        let sensor = MediaSensor()
+        var seeded = MediaSnapshot()
+        seeded.microphoneRunning = true
+        seeded.usesProcessList = true
+
+        sensor.lock.withLock {
+            sensor.desired = DesiredState(active: true, meetings: true, video: false)
+            sensor.configGeneration = 2
+            sensor.currentSnapshot = seeded
+        }
+
+        // Stale tearDownAll/callback from generation 1 must not clobber generation 2's seeded snapshot.
+        sensor.queue.sync {
+            sensor.queueGeneration = 1
+            sensor.queueState = QueueState()
+            sensor.publish()
+        }
+        guard sensor.snapshot() == seeded else { return false }
+
+        // Once queue catches up to generation 2, publish reconciles live state.
+        sensor.queue.sync {
+            sensor.queueGeneration = 2
+            sensor.queueState = QueueState(active: true, meetings: true, video: false, usesProcessList: true)
+            sensor.publish()
+        }
+        var expectedLive = MediaSnapshot()
+        expectedLive.usesProcessList = true
+        return sensor.snapshot() == expectedLive
     }
 
     /// Verifies that CoreAudio C-proc listener add/remove stops callbacks cleanly without leaking registrations.
@@ -987,7 +1074,10 @@ final class ActivityMonitor {
     }
 
     var nextReevalDate: Date? {
-        let now = Date()
+        nextReevalDate(after: Date())
+    }
+
+    func nextReevalDate(after now: Date) -> Date? {
         var earliest: Date?
         func consider(_ date: Date?) {
             if let date, date > now {
@@ -1322,7 +1412,9 @@ final class ActivityMonitor {
             !holdoverMonitor.meetingActive,
             abs(holdoverMonitor.meetingUntil.timeIntervalSince(now) - 5) < 0.1,
             !holdoverMonitor.videoActive,
-            abs(holdoverMonitor.videoUntil.timeIntervalSince(now) - 5) < 0.1
+            abs(holdoverMonitor.videoUntil.timeIntervalSince(now) - 5) < 0.1,
+            holdoverMonitor.nextReevalDate(after: now) == holdoverMonitor.meetingUntil,
+            holdoverMonitor.nextReevalDate(after: now.addingTimeInterval(5.5)) == nil
         else { return false }
 
         // Disabling only pauseForMeetings while pauseForVideo stays on clears meeting holdover state.
@@ -1338,7 +1430,7 @@ final class ActivityMonitor {
         settings.pauseForMeetings = false
         settings.pauseForVideo = false
         return monitor.pauseReason(settings: settings) == nil
-            && monitor.nextReevalDate == nil
+            && monitor.nextReevalDate(after: now) == nil
             && monitor.pauseReason(settings: settings, focusIsPaused: true) == "Paused for your Focus"
             && matches("com.google.Chrome.helper", apps: browsers)
             && !matches("com.google.ChromeOther", apps: browsers)
@@ -1349,6 +1441,8 @@ final class ActivityMonitor {
             && !coversDisplay(
                 CGRect(x: 0, y: 24, width: 1920, height: 1056),
                 display: CGRect(x: 0, y: 0, width: 1920, height: 1080))
+            && FrontmostAppCache.smokeCheck()
+            && MediaSensor.smokeCheckGenerationFence()
             && MediaSensor.smokeCheckListenerRemoval()
             && AVCaptureDevice.authorizationStatus(for: .video) == cameraPermission
             && AVCaptureDevice.authorizationStatus(for: .audio) == microphonePermission

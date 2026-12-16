@@ -13,20 +13,52 @@ private struct CalendarBusyTime: Sendable {
     let accepted: Bool
 }
 
-/// Synchronously claimed monotonic counter preventing an older `releaseStore` task from nilling a newer `EKEventStore`.
+/// Synchronously claimed monotonic epochs coordinating `EKEventStore` lifetime across reads and releases:
+/// - `storeEpoch` advances on every store user (`fetch`, `availableCalendars`, `requestAccess`) and release,
+///   so an older `releaseStore` task never nils a store needed by a newer request.
+/// - `releaseEpoch` advances only on `stop(releaseStore: true)`, so `availableCalendars()` / `requestAccess()`
+///   never abort an in-flight `busyWindow()` fetch while full stops still fence out stale fetches.
 private final class CalendarStoreGeneration: @unchecked Sendable {
     private let lock = NSLock()
-    private var current: UInt64 = 0
+    private var storeEpoch: UInt64 = 0
+    private var releaseEpoch: UInt64 = 0
+    private var storeMayExist = false
 
-    func claim() -> UInt64 {
+    func claimStoreUse() -> UInt64 {
         lock.withLock {
-            current &+= 1
-            return current
+            storeEpoch &+= 1
+            storeMayExist = true
+            return releaseEpoch
         }
     }
 
-    func isCurrent(_ expected: UInt64) -> Bool {
-        lock.withLock { current == expected }
+    func claimReleaseIfNeeded(hadMonitorState: Bool) -> UInt64? {
+        lock.withLock {
+            guard hadMonitorState || storeMayExist else { return nil }
+            storeEpoch &+= 1
+            releaseEpoch &+= 1
+            return storeEpoch
+        }
+    }
+
+    func isStoreEpochCurrent(_ expected: UInt64) -> Bool {
+        lock.withLock { storeEpoch == expected }
+    }
+
+    func isReleaseEpochCurrent(_ expected: UInt64) -> Bool {
+        lock.withLock { releaseEpoch == expected }
+    }
+
+    func markStoreAllocated() {
+        lock.withLock { storeMayExist = true }
+    }
+
+    func markStoreReleased(ifStoreEpochMatches expected: UInt64) {
+        lock.withLock {
+            if storeEpoch == expected {
+                storeMayExist = false
+            }
+        }
     }
 }
 
@@ -38,14 +70,19 @@ private actor CalendarPauseData {
     private var store: EKEventStore?
     private var syncedWithAccess = CalendarPauseMonitor.hasAccess
 
-    nonisolated func claimGeneration() -> UInt64 {
-        generation.claim()
+    nonisolated func claimStoreUse() -> UInt64 {
+        generation.claimStoreUse()
     }
 
-    func releaseStore(ifGenerationMatches expected: UInt64) {
-        guard generation.isCurrent(expected) else { return }
+    nonisolated func claimReleaseIfNeeded(hadMonitorState: Bool) -> UInt64? {
+        generation.claimReleaseIfNeeded(hadMonitorState: hadMonitorState)
+    }
+
+    func releaseStore(ifStoreEpochMatches expected: UInt64) {
+        guard generation.isStoreEpochCurrent(expected) else { return }
         store = nil
         syncedWithAccess = CalendarPauseMonitor.hasAccess
+        generation.markStoreReleased(ifStoreEpochMatches: expected)
     }
 
     func requestAccess() async -> Bool {
@@ -69,8 +106,8 @@ private actor CalendarPauseData {
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
-    func busyWindow(around now: Date, generation expected: UInt64) -> (times: [CalendarBusyTime], end: Date)? {
-        guard !Task.isCancelled, generation.isCurrent(expected) else { return nil }
+    func busyWindow(around now: Date, releaseEpoch expected: UInt64) -> (times: [CalendarBusyTime], end: Date)? {
+        guard !Task.isCancelled, generation.isReleaseEpochCurrent(expected) else { return nil }
         let store = getStore()
         syncStoreAccessIfNeeded(store)
         let end = now.addingTimeInterval(Self.windowSeconds)
@@ -93,6 +130,7 @@ private actor CalendarPauseData {
         if let store { return store }
         let created = EKEventStore()
         store = created
+        generation.markStoreAllocated()
         syncedWithAccess = CalendarPauseMonitor.hasAccess
         return created
     }
@@ -149,13 +187,13 @@ final class CalendarPauseMonitor {
     }
 
     static func requestAccess() async -> Bool {
-        _ = CalendarPauseData.shared.claimGeneration()
+        _ = CalendarPauseData.shared.claimStoreUse()
         return await CalendarPauseData.shared.requestAccess()
     }
 
     static func availableCalendars() async -> [PauseCalendar] {
         guard hasAccess else { return [] }
-        _ = CalendarPauseData.shared.claimGeneration()
+        _ = CalendarPauseData.shared.claimStoreUse()
         return await CalendarPauseData.shared.calendars()
     }
 
@@ -203,17 +241,19 @@ final class CalendarPauseMonitor {
             let hadState =
                 isActive || refreshTask != nil || !currentBusyTimes.isEmpty || windowStart != nil
                 || windowEnd != nil || needsRefresh || !observerTokens.isEmpty
-            guard hadState else { return }
-            refreshTask?.cancel()
-            refreshTask = nil
-            currentBusyTimes.removeAll()
-            windowStart = nil
-            windowEnd = nil
-            needsRefresh = false
-            isActive = false
-            removeObservers()
-            let generation = CalendarPauseData.shared.claimGeneration()
-            Task { await CalendarPauseData.shared.releaseStore(ifGenerationMatches: generation) }
+            if hadState {
+                refreshTask?.cancel()
+                refreshTask = nil
+                currentBusyTimes.removeAll()
+                windowStart = nil
+                windowEnd = nil
+                needsRefresh = false
+                isActive = false
+                removeObservers()
+            }
+            if let storeEpoch = CalendarPauseData.shared.claimReleaseIfNeeded(hadMonitorState: hadState) {
+                Task { await CalendarPauseData.shared.releaseStore(ifStoreEpochMatches: storeEpoch) }
+            }
         } else {
             guard isActive || refreshTask != nil || !observerTokens.isEmpty else { return }
             refreshTask?.cancel()
@@ -262,9 +302,9 @@ final class CalendarPauseMonitor {
     }
 
     private func fetch(at now: Date) {
-        let generation = CalendarPauseData.shared.claimGeneration()
+        let releaseEpoch = CalendarPauseData.shared.claimStoreUse()
         refreshTask = Task { [weak self] in
-            guard let result = await CalendarPauseData.shared.busyWindow(around: now, generation: generation) else {
+            guard let result = await CalendarPauseData.shared.busyWindow(around: now, releaseEpoch: releaseEpoch) else {
                 if let self, !Task.isCancelled {
                     self.refreshTask = nil
                 }
@@ -307,11 +347,29 @@ final class CalendarPauseMonitor {
         monitor.stop(releaseStore: true)
         let clearedOnFullStop = monitor.currentBusyTimes.isEmpty && monitor.windowEnd == nil && !monitor.needsRefresh
 
-        // Monotonic generation invalidates stale release requests.
+        // Separate storeEpoch and releaseEpoch ensure availableCalendars()/requestAccess()
+        // invalidate stale releaseStore tasks without aborting in-flight busyWindow() fetches,
+        // while full stops still fence out stale fetches and release stray stores when idle.
         let generation = CalendarStoreGeneration()
-        let first = generation.claim()
-        let second = generation.claim()
-        let generationMonotonic = !generation.isCurrent(first) && generation.isCurrent(second)
+        let noOpRelease = generation.claimReleaseIfNeeded(hadMonitorState: false) == nil
+        let fetchReleaseEpoch = generation.claimStoreUse()
+        _ = generation.claimStoreUse()
+        let readDoesNotAbortFetch = generation.isReleaseEpochCurrent(fetchReleaseEpoch)
+        guard let releaseStoreEpoch = generation.claimReleaseIfNeeded(hadMonitorState: false) else { return false }
+        let stopFencesFetch =
+            !generation.isReleaseEpochCurrent(fetchReleaseEpoch)
+            && generation.isStoreEpochCurrent(releaseStoreEpoch)
+        let laterFetchReleaseEpoch = generation.claimStoreUse()
+        let laterUseInvalidatesRelease =
+            !generation.isStoreEpochCurrent(releaseStoreEpoch)
+            && generation.isReleaseEpochCurrent(laterFetchReleaseEpoch)
+        generation.markStoreReleased(ifStoreEpochMatches: releaseStoreEpoch)
+        guard let finalReleaseEpoch = generation.claimReleaseIfNeeded(hadMonitorState: false) else { return false }
+        generation.markStoreReleased(ifStoreEpochMatches: finalReleaseEpoch)
+        let releasedStoreBecomesNoOp = generation.claimReleaseIfNeeded(hadMonitorState: false) == nil
+        let generationMonotonic =
+            noOpRelease && readDoesNotAbortFetch && stopFencesFetch && laterUseInvalidatesRelease
+            && releasedStoreBecomesNoOp
 
         return isAcceptedEvent(organizerIsCurrentUser: nil, currentUserStatus: nil)
             && !isAcceptedEvent(organizerIsCurrentUser: nil, currentUserStatus: .tentative)

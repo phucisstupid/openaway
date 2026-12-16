@@ -95,7 +95,8 @@ final class ScreenTimeTracker {
         perApp: Bool,
         browser: BrowserBridge?,
         calendar: Calendar,
-        appOverride: (bundleID: String, name: String)? = nil
+        appOverride: (bundleID: String, name: String)? = nil,
+        respectNilOverride: Bool = false
     ) {
         if !tracking && !dirty && log.isEmpty { return }
         if let bounds = cachedDayBounds, bounds.calendar == calendar, now >= bounds.start, now < bounds.end {
@@ -111,6 +112,9 @@ final class ScreenTimeTracker {
             if let appOverride {
                 bundleID = appOverride.bundleID
                 appName = appOverride.name
+            } else if respectNilOverride {
+                bundleID = nil
+                appName = nil
             } else if perApp || browser != nil {
                 let foreground = FrontmostAppCache.shared.current
                 bundleID = foreground.bundleIdentifier

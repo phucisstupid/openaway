@@ -44,12 +44,12 @@ run loop's `.common` mode:
   at the earliest upcoming boundary (warning deadline, work-hours transition via
   `WorkSchedule.nextTransitionDate`, calendar event edge, wellness reminder,
   browser heartbeat, or screen-time sample).
-- **1 Hz second-aligned countdown ticks** (with coalescing tolerance) only while
-  the menu bar countdown is enabled or the visible General page is showing the
-  overview.
-- **Short-interval ticks** (0.25–0.5 s) only during the five-second warning,
-  three-second idle gate, or active break, and a 1.5-second idle-return check
-  while waiting for input after an idle pause.
+- **1 Hz second-aligned countdown ticks** (with coalescing tolerance) only during
+  active breaks or while the menu bar countdown is enabled or the visible General
+  page is showing the overview.
+- **Short-interval ticks** (0.25–0.5 s) only during the five-second warning or
+  three-second idle gate, and a 1.5-second idle-return check while waiting for
+  input after an idle pause.
 
 Before every state transition, `AppModel` flushes elapsed focus, wellness, and
 screen-time intervals using pre-transition state and app attribution, and resets

@@ -15,8 +15,10 @@ private final class InsightsStore: ObservableObject {
         let selectedDate: Date?
         let today: Date
         let calendarIdentifier: Calendar.Identifier
+        let timeZoneIdentifier: String
         let timeZoneSecondsFromGMT: Int
         let localeIdentifier: String?
+        let modelCalendar: Calendar
         let recordCount: Int
         let firstRecordID: UUID?
         let lastRecordID: UUID?
@@ -82,12 +84,14 @@ private final class InsightsStore: ObservableObject {
     ) -> Key {
         let calendar = Calendar.current
         let now = Date()
+        let timeZoneIdentifier = calendar.timeZone.identifier
         let timeZoneSeconds = calendar.timeZone.secondsFromGMT(for: now)
         let localeIdentifier = calendar.locale?.identifier
         let today: Date =
             if let cachedToday, let dayEnd, let lastKey,
                 now >= cachedToday, now < dayEnd,
                 calendar.identifier == lastKey.calendarIdentifier,
+                timeZoneIdentifier == lastKey.timeZoneIdentifier,
                 timeZoneSeconds == lastKey.timeZoneSecondsFromGMT,
                 localeIdentifier == lastKey.localeIdentifier
             {
@@ -99,8 +103,10 @@ private final class InsightsStore: ObservableObject {
             selectedDate: selectedDate,
             today: today,
             calendarIdentifier: calendar.identifier,
+            timeZoneIdentifier: timeZoneIdentifier,
             timeZoneSecondsFromGMT: timeZoneSeconds,
             localeIdentifier: localeIdentifier,
+            modelCalendar: model.currentCalendar,
             recordCount: model.records.count,
             firstRecordID: model.records.first?.id,
             lastRecordID: model.records.last?.id,

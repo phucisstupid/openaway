@@ -83,6 +83,7 @@ final class AppModel: ObservableObject {
     private let adaptivePauseReasonProvider: (() -> String?)?
     private let continuousNowProvider: () -> ContinuousClock.Instant
     private let uptimeProvider: () -> TimeInterval
+    private let nowProvider: () -> Date
     private let breakImageDirectory: URL
     private let breakSoundPlayer: BreakSoundPlayer
     private lazy var breakWidgetPublisher = BreakWidgetPublisher()
@@ -155,6 +156,7 @@ final class AppModel: ObservableObject {
         adaptivePauseReasonProvider: (() -> String?)? = nil,
         continuousNowProvider: (() -> ContinuousClock.Instant)? = nil,
         uptimeProvider: (() -> TimeInterval)? = nil,
+        nowProvider: (() -> Date)? = nil,
         eagerBreakImage: Bool = true
     ) {
         self.defaults = defaults
@@ -164,6 +166,7 @@ final class AppModel: ObservableObject {
         self.adaptivePauseReasonProvider = adaptivePauseReasonProvider
         self.continuousNowProvider = continuousNowProvider ?? { ContinuousClock().now }
         self.uptimeProvider = uptimeProvider ?? { ProcessInfo.processInfo.systemUptime }
+        self.nowProvider = nowProvider ?? { Date() }
         self.breakImageDirectory =
             breakImageDirectory
             ?? (persists
@@ -196,6 +199,7 @@ final class AppModel: ObservableObject {
         breakImage =
             eagerBreakImage
             ? Self.loadBreakImage(at: restored.breakImagePath, maxPixelSize: Self.maxBreakImagePixels()) : nil
+        lastPulseAt = self.nowProvider()
         lastPulseUptime = self.uptimeProvider()
         if persists && SMAppService.mainApp.status == .requiresApproval {
             launchAtLoginError = "Allow Wink in System Settings → General → Login Items."
@@ -213,7 +217,7 @@ final class AppModel: ObservableObject {
         activityMonitor.onChange = { [weak self] in
             self?.handleMonitorChange()
         }
-        let now = Date()
+        let now = nowProvider()
         isSchedulerRunning = true
         systemCalendar = .current
         resetElapsedAnchor(now: now)
@@ -225,8 +229,9 @@ final class AppModel: ObservableObject {
     }
 
     func stop() {
+        let now = nowProvider()
         if isSchedulerRunning {
-            flushPreTransitionElapsed(now: Date())
+            flushPreTransitionElapsed(now: now)
         }
         focusReloadGeneration += 1
         focusReloadTask?.cancel()
@@ -246,7 +251,7 @@ final class AppModel: ObservableObject {
         isSchedulerRunning = false
         scheduledWakeDate = nil
         fullWakeDate = nil
-        screenTime.save()
+        screenTime.save(now: now)
         browserBridge.stop()
     }
 
@@ -263,10 +268,11 @@ final class AppModel: ObservableObject {
 
     private func selectedPageDidChange(oldValue: String) {
         guard oldValue != selectedPage else { return }
+        let now = nowProvider()
         if selectedPage == "insights", isSchedulerRunning {
-            flushPreTransitionElapsed(now: Date())
+            flushPreTransitionElapsed(now: now)
         }
-        rescheduleTimer()
+        rescheduleTimer(now: now)
     }
 
     var isShowingHeadsUp: Bool { engine.phase == .preparing && !isPreviewing }
@@ -429,12 +435,15 @@ final class AppModel: ObservableObject {
         let calendar = currentCalendar
         guard canSkipUpcomingBreak(at: now, calendar: calendar) else { return }
         let previousPulse = lastPulseAt
+        let wasPaused = engine.phase == .paused
         if isSchedulerRunning { flushPreTransitionElapsed(now: now) }
         var today = schedulingUsage.today(at: now, calendar: calendar)
         today.advanceSkips += 1
         schedulingUsage.daily = today
         snoozesForCurrentBreak = 0
-        if let planned = nextPlannedBreak(now: now, calendar: calendar) {
+        if let planned = nextPlannedBreak(
+            now: now, calendar: calendar, pulseBaseline: wasPaused ? nil : previousPulse)
+        {
             // Save the skipped occurrence and the daily allowance together.
             resolvePlannedBreak(planned, now: now)
             if engine.plannedBreak == planned {
@@ -464,6 +473,7 @@ final class AppModel: ObservableObject {
         if wasResting {
             // Leaving resting state must not credit break duration as active focus time.
             resetElapsedAnchor(now: now)
+            syncObservedIdle()
             lastTrackedApp = currentFrontmostApp()
         } else if isSchedulerRunning {
             flushPreTransitionElapsed(now: now)
@@ -506,6 +516,7 @@ final class AppModel: ObservableObject {
         // Leaving resting state must not credit break time as active screen time or wellness elapsed.
         let previousPulse = lastPulseAt
         resetElapsedAnchor(now: now)
+        syncObservedIdle()
         lastTrackedApp = currentFrontmostApp()
         consume(engine.skipBreak(now: now), now: now)
         synchronizePause(now: now, previousPulse: previousPulse)
@@ -535,6 +546,7 @@ final class AppModel: ObservableObject {
         // Leaving held break must not credit break time as active screen time or wellness elapsed.
         let previousPulse = lastPulseAt
         resetElapsedAnchor(now: now)
+        syncObservedIdle()
         lastTrackedApp = currentFrontmostApp()
         consume(engine.endHeldBreak(now: now), now: now)
         synchronizePause(now: now, previousPulse: previousPulse)
@@ -582,12 +594,11 @@ final class AppModel: ObservableObject {
     func setRemindersEnabled(_ enabled: Bool) {
         let stopped = !enabled
         guard !engine.isStrictBreak, isStopped != stopped else { return }
-        let now = Date()
+        let now = nowProvider()
         let previousPulse = lastPulseAt
         if isSchedulerRunning { flushPreTransitionElapsed(now: now) }
         isStopped = stopped
         if persists { defaults.set(isStopped, forKey: "remindersStopped.v1") }
-        synchronizeDisplayObserver()
         if !isStopped && settings.adaptivePause.pauseForDisplayMirroring {
             refreshDisplayMirroring()
         }
@@ -609,7 +620,7 @@ final class AppModel: ObservableObject {
     }
 
     func handleFocusFilterChanged() {
-        let now = Date()
+        let now = nowProvider()
         let previousPulse = lastPulseAt
         if isSchedulerRunning { flushPreTransitionElapsed(now: now) }
         synchronizePause(now: now, previousPulse: previousPulse)
@@ -663,7 +674,7 @@ final class AppModel: ObservableObject {
 
     private func applyRecordingAwareness(_ updated: RecordingAwareness) {
         guard updated != recordingAwareness else { return }
-        let now = Date()
+        let now = nowProvider()
         let previousPulse = lastPulseAt
         if isSchedulerRunning { flushPreTransitionElapsed(now: now) }
         let wasQuiet = isQuietForRecording
@@ -817,7 +828,7 @@ final class AppModel: ObservableObject {
 
     func previewBreak(kind: BreakKind = .short) {
         // A preview only changes presentation. The real session continues untouched.
-        let now = Date()
+        let now = nowProvider()
         guard engine.phase != .resting, !isQuietForRecording else {
             refreshPresentation(now: now)
             return
@@ -838,6 +849,7 @@ final class AppModel: ObservableObject {
         isPreviewing = false
         previewBreakTitle = nil
         resetElapsedAnchor(now: now)
+        syncObservedIdle()
         lastTrackedApp = currentFrontmostApp()
         refreshPresentation(now: now)
     }
@@ -909,7 +921,7 @@ final class AppModel: ObservableObject {
     }
 
     func activeApplicationChanged() {
-        let now = Date()
+        let now = nowProvider()
         let previousPulse = lastPulseAt
         let outgoingApp: (bundleID: String, name: String)? =
             lastTrackedApp
@@ -917,7 +929,7 @@ final class AppModel: ObservableObject {
                 info.bundleIdentifier.map { ($0, info.localizedName ?? $0) }
             }
         if isSchedulerRunning {
-            flushPreTransitionElapsed(now: now, appOverride: outgoingApp)
+            flushPreTransitionElapsed(now: now, appOverride: outgoingApp, attributeToCurrentApp: outgoingApp != nil)
         }
         lastTrackedApp = currentFrontmostApp()
         reloadFocusFilter(now: now, force: false)
@@ -928,10 +940,10 @@ final class AppModel: ObservableObject {
     func handleClockOrCalendarChange() {
         HourMinuteFormatterCache.shared.clear()
         systemCalendar = .current
-        nextMidnight = .distantPast
         plannedBreakCache = nil
         manualPauseReasonCache = nil
-        let now = Date()
+        let now = nowProvider()
+        nextMidnight = systemCalendar.dateInterval(of: .day, for: now)?.end ?? .distantPast
         if isSchedulerRunning {
             pulse(now: now)
         } else {
@@ -942,7 +954,7 @@ final class AppModel: ObservableObject {
     }
 
     func handleMonitorChange() {
-        let now = Date()
+        let now = nowProvider()
         if isSchedulerRunning {
             pulse(now: now)
         } else {
@@ -953,7 +965,7 @@ final class AppModel: ObservableObject {
     }
 
     func refreshForUI() {
-        let now = Date()
+        let now = nowProvider()
         if isSchedulerRunning {
             pulse(now: now)
         } else {
@@ -972,6 +984,18 @@ final class AppModel: ObservableObject {
         lastPulseUptime = uptimeProvider()
     }
 
+    private func syncObservedIdle(_ idle: TimeInterval? = nil) {
+        let observed = idle ?? inputIdleSecondsProvider()
+        lastObservedIdle = observed.isFinite ? max(0, observed) : 0
+        wasIdleBeyondScreenTime = observed.isFinite && observed >= 120
+    }
+
+    private var isWaitingForScreenTimeIdleReturn: Bool {
+        persists && settings.recordScreenTime && !isPreviewing && engine.phase == .focusing
+            && !(settings.browser.tracksDomains && hasRegisteredBrowser)
+            && (wasIdleBeyondScreenTime || lastObservedIdle >= 120)
+    }
+
     private func liveElapsed(at now: Date) -> TimeInterval {
         let uptime = uptimeProvider()
         let maxElapsed =
@@ -983,11 +1007,12 @@ final class AppModel: ObservableObject {
 
     private func sampleScreenTime(
         now: Date, elapsed: TimeInterval, tracking: Bool, perApp: Bool, browser: BrowserBridge?,
-        calendar: Calendar, appOverride: (bundleID: String, name: String)? = nil
+        calendar: Calendar, appOverride: (bundleID: String, name: String)? = nil,
+        respectNilOverride: Bool = false
     ) {
         screenTime.sample(
             now: now, elapsed: elapsed, tracking: tracking, perApp: perApp, browser: browser, calendar: calendar,
-            appOverride: appOverride)
+            appOverride: appOverride, respectNilOverride: respectNilOverride)
     }
 
     private func flushPreTransitionElapsed(
@@ -995,17 +1020,24 @@ final class AppModel: ObservableObject {
         settings activeSettings: AppSettings? = nil,
         idle: TimeInterval? = nil,
         forceDayCheck: Bool = false,
-        appOverride: (bundleID: String, name: String)? = nil
+        appOverride: (bundleID: String, name: String)? = nil,
+        attributeToCurrentApp: Bool = true
     ) {
         let settingsToUse = activeSettings ?? settings
         let calendar = currentCalendar
         let elapsed = liveElapsed(at: now)
         let observedIdle = idle ?? inputIdleSecondsProvider()
+        lastObservedIdle = observedIdle.isFinite ? max(0, observedIdle) : 0
         let day = calendar.startOfDay(for: now)
 
+        let isScreenTimeEligible =
+            settingsToUse.recordScreenTime && !isPreviewing
+            && (engine.phase == .focusing || engine.phase == .preparing)
         let isIdleBeyondLimit = observedIdle.isFinite && observedIdle >= 120
         let screenTimeTracking: Bool
-        if isIdleBeyondLimit {
+        if !isScreenTimeEligible {
+            screenTimeTracking = false
+        } else if isIdleBeyondLimit {
             screenTimeTracking = false
             wasIdleBeyondScreenTime = true
         } else if wasIdleBeyondScreenTime {
@@ -1013,9 +1045,7 @@ final class AppModel: ObservableObject {
             screenTimeTracking = false
             wasIdleBeyondScreenTime = false
         } else {
-            screenTimeTracking =
-                settingsToUse.recordScreenTime && !isPreviewing && observedIdle.isFinite && observedIdle < 120
-                && (engine.phase == .focusing || engine.phase == .preparing)
+            screenTimeTracking = observedIdle.isFinite && observedIdle < 120
         }
 
         if persists && (settingsToUse.recordScreenTime || (forceDayCheck && activityDay != day)) {
@@ -1026,7 +1056,8 @@ final class AppModel: ObservableObject {
                 perApp: settingsToUse.recordAppUsage,
                 browser: settingsToUse.browser.tracksDomains ? browserBridge : nil,
                 calendar: calendar,
-                appOverride: appOverride)
+                appOverride: appOverride,
+                respectNilOverride: !attributeToCurrentApp)
         }
 
         let canShowWellnessForSettings =
@@ -1046,7 +1077,9 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func pulse(now: Date = Date(), inputIdleSeconds: TimeInterval? = nil) {
+    private func pulse(now: Date? = nil, inputIdleSeconds: TimeInterval? = nil) {
+        let now = now ?? nowProvider()
+        fullWakeDate = nil
         let calendar = currentCalendar
         let idle = inputIdleSeconds ?? inputIdleSecondsProvider()
         lastObservedIdle = idle.isFinite ? max(0, idle) : 0
@@ -1083,16 +1116,19 @@ final class AppModel: ObservableObject {
                 // General still counts down to the plan after the ordinary timer reaches zero.
                 objectWillChange.send()
             }
-            consume(events, now: now)
+            consume(events, now: now, idle: idle)
             if wasResting && !engine.hasActiveBreak && engine.phase != .paused {
                 synchronizePause(now: now, inputIdleSeconds: idle, previousPulse: previousPulse)
             }
         }
         resumePlannedFloor = nil
         resetElapsedAnchor(now: now)
-        if activityCalendar != calendar || activityDay != day {
+        let dayChanged = activityCalendar != calendar || activityDay != day
+        if dayChanged {
             // Activity totals still roll over while the timer stays paused.
             objectWillChange.send()
+        }
+        if dayChanged || nextMidnight <= now {
             nextMidnight = calendar.dateInterval(of: .day, for: day)?.end ?? .distantPast
         }
         activityCalendar = calendar
@@ -1110,7 +1146,8 @@ final class AppModel: ObservableObject {
         refreshPresentation(now: now, idle: idle)
     }
 
-    private func fastCountdownTick(now: Date = Date()) {
+    private func fastCountdownTick(now: Date? = nil) {
+        let now = now ?? nowProvider()
         let calendar = systemCalendar
         guard isSchedulerRunning, engine.phase == .focusing, !isPreviewing, reminderText == nil,
             activityCalendar == calendar, now < nextMidnight,
@@ -1118,6 +1155,14 @@ final class AppModel: ObservableObject {
         else {
             pulse(now: now)
             return
+        }
+        if isWaitingForScreenTimeIdleReturn {
+            let idle = inputIdleSecondsProvider()
+            if !idle.isFinite || idle < 120 {
+                pulse(now: now, inputIdleSeconds: idle)
+                return
+            }
+            lastObservedIdle = idle
         }
         var updated = engine
         let plan = nextPlannedBreak(now: now, calendar: calendar)
@@ -1140,16 +1185,22 @@ final class AppModel: ObservableObject {
         rescheduleTimer(now: now, keepFullWake: true)
     }
 
-    private func idleReturnTick(now: Date = Date()) {
-        guard isSchedulerRunning, engine.phase == .paused, engine.pauseReason == "Away from your Mac",
-            fullWakeDate.map({ now < $0 }) ?? true
-        else {
+    private func idleReturnTick(now: Date? = nil) {
+        let now = now ?? nowProvider()
+        guard isSchedulerRunning, fullWakeDate.map({ now < $0 }) ?? true else {
+            pulse(now: now)
+            return
+        }
+        let threshold: TimeInterval
+        if engine.phase == .paused && engine.pauseReason == "Away from your Mac" {
+            threshold = activeIdleThreshold > 0 ? activeIdleThreshold : TimeInterval(settings.idleThresholdMinutes * 60)
+        } else if isWaitingForScreenTimeIdleReturn {
+            threshold = 120
+        } else {
             pulse(now: now)
             return
         }
         let idle = inputIdleSecondsProvider()
-        let threshold =
-            activeIdleThreshold > 0 ? activeIdleThreshold : TimeInterval(settings.idleThresholdMinutes * 60)
         if idle.isFinite && idle >= threshold {
             lastObservedIdle = idle
             rescheduleTimer(now: now, keepFullWake: true)
@@ -1168,7 +1219,7 @@ final class AppModel: ObservableObject {
 
     private func nextActivityMonitorWake(now: Date) -> Date? {
         guard adaptivePauseReasonProvider == nil else { return nil }
-        return activityMonitor.nextReevalDate
+        return activityMonitor.nextReevalDate(after: now)
     }
 
     func nextWorkScheduleTransition(after date: Date, calendar: Calendar) -> Date? {
@@ -1240,10 +1291,21 @@ final class AppModel: ObservableObject {
         }
         if let endedAt = adaptivePauseEndedAt, settings.adaptivePause.resumeDelaySeconds > 0 {
             let resumeAt = endedAt.addingTimeInterval(Double(settings.adaptivePause.resumeDelaySeconds))
-            if resumeAt > now { cap(resumeAt, tight: true) }
+            if resumeAt > now {
+                cap(resumeAt, tight: true)
+            } else if engine.phase == .paused && engine.pauseReason == "Resuming after automatic pause" {
+                cap(now.addingTimeInterval(0.02), tight: true)
+            }
         }
         if !manuallyPaused && settings.workSchedule.isEnabled {
-            cap(nextWorkScheduleTransition(after: now, calendar: calendar), tight: true)
+            let allowsNow = settings.workSchedule.allowsBreaks(at: now, calendar: calendar)
+            if (engine.phase == .paused && engine.pauseReason == "Outside scheduled hours" && allowsNow)
+                || (engine.phase != .paused && !allowsNow)
+            {
+                cap(now.addingTimeInterval(0.02), tight: true)
+            } else {
+                cap(nextWorkScheduleTransition(after: now, calendar: calendar), tight: true)
+            }
         }
         if engine.phase == .focusing {
             let nextPlan = engine.plannedBreak == nil ? nextPlannedBreak(now: now, calendar: calendar) : nil
@@ -1298,7 +1360,11 @@ final class AppModel: ObservableObject {
             let curIdle = idle.isFinite ? max(0, idle) : 0
             if settings.browser.tracksDomains && hasRegisteredBrowser {
                 cap(now.addingTimeInterval(2.0), tight: false)
-            } else if curIdle < 120 {
+            } else if wasIdleBeyondScreenTime && curIdle < 120 {
+                cap(now.addingTimeInterval(0.02), tight: true)
+            } else if curIdle >= 120 || wasIdleBeyondScreenTime {
+                idleReturn = true
+            } else {
                 cap(now.addingTimeInterval(min(60.0, max(1.0, 120.0 - curIdle))), tight: false)
             }
         }
@@ -1308,32 +1374,51 @@ final class AppModel: ObservableObject {
         {
             cap(max(now.addingTimeInterval(1.0), lastFocusReloadAt.addingTimeInterval(15.0)), tight: false)
         }
-        if let monitorWake = nextActivityMonitorWake(now: now), monitorWake > now {
-            cap(monitorWake, tight: true)
+        if let monitorWake = nextActivityMonitorWake(now: now) {
+            cap(max(now.addingTimeInterval(0.02), monitorWake), tight: true)
         }
         guard let next else { return (nil, 0, idleReturn) }
         let delay = max(0, next.timeIntervalSince(now))
         return (next, tight ? 0.05 : min(2.0, max(0.15, delay * 0.1)), idleReturn)
     }
 
-    func rescheduleTimer(now: Date = Date(), idle: TimeInterval? = nil, keepFullWake: Bool = false) {
+    func rescheduleTimer(now: Date? = nil, idle: TimeInterval? = nil, keepFullWake: Bool = false) {
         guard isSchedulerRunning else { return }
+        let now = now ?? nowProvider()
         let fullDate: Date?
         let fullTol: TimeInterval
         let idleRet: Bool
         if keepFullWake {
             fullDate = fullWakeDate
             fullTol = fullWakeTolerance
-            idleRet = engine.phase == .paused && engine.pauseReason == "Away from your Mac"
+            idleRet =
+                (engine.phase == .paused && engine.pauseReason == "Away from your Mac")
+                || isWaitingForScreenTimeIdleReturn
         } else {
-            let observedIdle =
-                idle
-                ?? (settings.idlePauseEnabled && !isStopped && !engine.hasActiveBreak
-                    && !(isSleeping || isDisplaySleeping || isLocked)
-                    ? inputIdleSecondsProvider() : lastObservedIdle)
+            let priorFullWake = fullWakeDate
+            let needsLiveIdle =
+                !isStopped && !engine.hasActiveBreak
+                && !(isSleeping || isDisplaySleeping || isLocked)
+                && (settings.idlePauseEnabled
+                    || (persists && settings.recordScreenTime && !isPreviewing && engine.phase == .focusing))
+            let observedIdle = idle ?? (needsLiveIdle ? inputIdleSecondsProvider() : lastObservedIdle)
             let computed = computeFullWake(now: now, idle: observedIdle)
-            fullDate = computed.date
-            fullTol = computed.tolerance
+            var computedFullDate = computed.date
+            var computedFullTol = computed.tolerance
+            let overdueFullWake =
+                !(isSleeping || isDisplaySleeping || isLocked)
+                && !(isStopped && !engine.hasActiveBreak)
+                && !(isManuallyPaused && manualPauseUntil == nil)
+                && (priorFullWake.map { $0 <= now } ?? false)
+            if overdueFullWake {
+                let immediate = now.addingTimeInterval(0.02)
+                if computedFullDate == nil || immediate < computedFullDate! {
+                    computedFullDate = immediate
+                    computedFullTol = 0.05
+                }
+            }
+            fullDate = computedFullDate
+            fullTol = computedFullTol
             idleRet = computed.idleReturn
             fullWakeDate = fullDate
             fullWakeTolerance = fullTol
@@ -1344,6 +1429,7 @@ final class AppModel: ObservableObject {
         var mode = WakeMode.full
         let liveUI =
             settings.showCountdownInMenuBar
+            || (coordinator != nil && NSWorkspace.shared.isVoiceOverEnabled)
             || coordinator?.isStatusMenuOpen == true
             || coordinator?.isStatusItemHovered == true
             || (coordinator?.isDashboardVisibleWithContent == true && selectedPage == "general")
@@ -1598,7 +1684,7 @@ final class AppModel: ObservableObject {
             resumePlannedFloor = outsideFloor ?? manualFloor
             // Leaving paused state must reset elapsed anchor without crediting paused time.
             resetElapsedAnchor(now: now)
-            wasIdleBeyondScreenTime = idle.isFinite && idle >= 120
+            syncObservedIdle(idle)
             lastTrackedApp = currentFrontmostApp()
             // An unfinished snooze still belongs to the user. Discard it only
             // when its deadline passed while reminders were suspended.
@@ -1648,7 +1734,7 @@ final class AppModel: ObservableObject {
         longestIdlePause = 0
     }
 
-    private func consume(_ events: [EngineEvent], now: Date = Date()) {
+    private func consume(_ events: [EngineEvent], now: Date = Date(), idle: TimeInterval? = nil) {
         for event in events {
             switch event {
             case .headsUp:
@@ -1678,6 +1764,7 @@ final class AppModel: ObservableObject {
                 appendRecord(record)
                 persistHistory()
                 resetElapsedAnchor(now: now)
+                syncObservedIdle(idle)
                 lastTrackedApp = currentFrontmostApp()
                 if record.completed {
                     previewBreakSound(.end)
@@ -3201,7 +3288,7 @@ final class AppModel: ObservableObject {
 
     private func settingsDidChange(oldValue: AppSettings) {
         guard !synchronizingSettings else { return }
-        let now = Date()
+        let now = nowProvider()
         let previousPulse = lastPulseAt
         // Flush pending elapsed time under the pre-transition settings before applying changes.
         if isSchedulerRunning {
@@ -3214,8 +3301,13 @@ final class AppModel: ObservableObject {
             plannedBreakCacheGeneration += 1
             plannedBreakCache = nil
         }
-        if oldValue.recordScreenTime && !settings.recordScreenTime {
-            screenTime.save(now: now)
+        if oldValue.recordScreenTime != settings.recordScreenTime {
+            if settings.recordScreenTime {
+                syncObservedIdle()
+            } else {
+                wasIdleBeyondScreenTime = false
+                screenTime.save(now: now)
+            }
         }
         if oldValue.breakImagePath != settings.breakImagePath {
             if !importingBreakImage {
@@ -3486,7 +3578,111 @@ final class AppModel: ObservableObject {
             return false
         }
         overnight.pulse(now: noon.addingTimeInterval(0.1), inputIdleSeconds: 0)
-        return overnight.engine.phase == .preparing && overnight.engine.plannedBreak?.plan.title == "Lunch"
+        guard overnight.engine.phase == .preparing, overnight.engine.plannedBreak?.plan.title == "Lunch" else {
+            return false
+        }
+
+        // Rescheduling right after a work-hours open boundary wakes immediately instead of skipping hours ahead.
+        let workBoundary = workflowModel(start: noon.addingTimeInterval(-60)) {
+            $0.idlePauseEnabled = false
+            $0.showCountdownInMenuBar = false
+            $0.workSchedule.isEnabled = true
+            $0.workSchedule.days = [weekday]
+            $0.workSchedule.sharedHours = WorkHours(startMinute: 12 * 60, endMinute: 17 * 60)
+        }
+        workBoundary.isSchedulerRunning = true
+        defer { workBoundary.stop() }
+        workBoundary.pulse(now: noon.addingTimeInterval(-1), inputIdleSeconds: 0)
+        guard workBoundary.engine.phase == .paused, workBoundary.engine.pauseReason == "Outside scheduled hours",
+            workBoundary.fullWakeDate == noon
+        else { return false }
+        let afterWorkOpen = noon.addingTimeInterval(0.001)
+        workBoundary.fullWakeDate = nil
+        let workWakeDirect = workBoundary.computeFullWake(now: afterWorkOpen, idle: 0)
+        guard let directWorkDate = workWakeDirect.date,
+            directWorkDate.timeIntervalSince(afterWorkOpen) <= 0.1
+        else { return false }
+        workBoundary.fullWakeDate = noon
+        workBoundary.rescheduleTimer(now: afterWorkOpen)
+        guard workBoundary.pulseTimer != nil, workBoundary.wakeMode == .full,
+            let workWake = workBoundary.scheduledWakeDate,
+            workWake.timeIntervalSince(afterWorkOpen) <= 0.1
+        else { return false }
+
+        // Rescheduling right after a resume-delay boundary wakes immediately instead of dropping to 0 Hz.
+        var meetingPaused = true
+        let delayOrigin = noon
+        let resumeDelay = adaptiveWorkflowModel(
+            start: delayOrigin.addingTimeInterval(-1195),
+            adaptivePauseReasonProvider: { meetingPaused ? "Meeting app audio" : nil },
+            configure: {
+                $0.idlePauseEnabled = false
+                $0.showCountdownInMenuBar = false
+                $0.adaptivePause.resumeDelaySeconds = 15
+            })
+        resumeDelay.isSchedulerRunning = true
+        defer { resumeDelay.stop() }
+        meetingPaused = false
+        resumeDelay.pulse(now: delayOrigin, inputIdleSeconds: 0)
+        meetingPaused = true
+        resumeDelay.pulse(now: delayOrigin.addingTimeInterval(1), inputIdleSeconds: 0)
+        meetingPaused = false
+        resumeDelay.pulse(now: delayOrigin.addingTimeInterval(2), inputIdleSeconds: 0)
+        let resumeAt = delayOrigin.addingTimeInterval(17)
+        guard resumeDelay.engine.phase == .paused,
+            resumeDelay.engine.pauseReason == "Resuming after automatic pause",
+            resumeDelay.fullWakeDate == resumeAt
+        else { return false }
+        let afterResume = resumeAt.addingTimeInterval(0.001)
+        resumeDelay.fullWakeDate = nil
+        let directResume = resumeDelay.computeFullWake(now: afterResume, idle: 0)
+        guard let directResumeDate = directResume.date,
+            directResumeDate.timeIntervalSince(afterResume) <= 0.1
+        else { return false }
+        resumeDelay.fullWakeDate = resumeAt
+        resumeDelay.rescheduleTimer(now: afterResume)
+        guard resumeDelay.pulseTimer != nil, resumeDelay.wakeMode == .full,
+            let scheduledResume = resumeDelay.scheduledWakeDate,
+            scheduledResume.timeIntervalSince(afterResume) <= 0.1
+        else { return false }
+
+        // Preserves an already-due fullWakeDate across direct rescheduleTimer() even when computeFullWake returns nil.
+        let overdueCheck = adaptiveWorkflowModel(
+            start: delayOrigin,
+            adaptivePauseReasonProvider: { "Meeting app audio" },
+            configure: {
+                $0.idlePauseEnabled = false
+                $0.showCountdownInMenuBar = false
+            })
+        overdueCheck.isSchedulerRunning = true
+        defer { overdueCheck.stop() }
+        overdueCheck.pulse(now: delayOrigin, inputIdleSeconds: 0)
+        guard overdueCheck.engine.phase == .paused, overdueCheck.pulseTimer == nil else { return false }
+        overdueCheck.fullWakeDate = delayOrigin.addingTimeInterval(5)
+        overdueCheck.rescheduleTimer(now: delayOrigin.addingTimeInterval(5.001))
+        guard overdueCheck.pulseTimer != nil, overdueCheck.wakeMode == .full,
+            let overdueWake = overdueCheck.scheduledWakeDate,
+            overdueWake.timeIntervalSince(delayOrigin.addingTimeInterval(5.001)) <= 0.1
+        else { return false }
+
+        // Same-day handleClockOrCalendarChange() refreshes nextMidnight so fastCountdownTick stays active.
+        var clockNow = noon
+        let clockModel = AppModel(
+            persists: false, inputIdleSecondsProvider: { 0 }, nowProvider: { clockNow }, eagerBreakImage: false)
+        clockModel.settings.pauseForMeetings = false
+        clockModel.settings.pauseForVideo = false
+        clockModel.settings.soundEnabled = false
+        clockModel.settings.idlePauseEnabled = false
+        clockModel.settings.showCountdownInMenuBar = true
+        clockModel.begin()
+        defer { clockModel.stop() }
+        clockNow = noon.addingTimeInterval(1)
+        clockModel.handleClockOrCalendarChange()
+        guard clockModel.nextMidnight > clockNow, clockModel.wakeMode == .fastCountdown else { return false }
+        let anchorAfterClockChange = clockModel.lastPulseAt
+        clockNow = noon.addingTimeInterval(2)
+        clockModel.fastCountdownTick(now: clockNow)
+        return clockModel.lastPulseAt == anchorAfterClockChange && clockModel.wakeMode == .fastCountdown
     }
 
     private static func elapsedFlushAndScreenTimeSmokeCheck() -> Bool {
@@ -3500,7 +3696,8 @@ final class AppModel: ObservableObject {
         }
 
         let calendar = Calendar.current
-        guard let base = calendar.date(bySettingHour: 10, minute: 0, second: 0, of: Date()) else { return false }
+        guard let base = calendar.date(bySettingHour: 12, minute: 0, second: 0, of: Date()) else { return false }
+        var syntheticNow = base
         var syntheticUptime: TimeInterval = 10_000
         var syntheticIdle: TimeInterval = 0
         var adaptiveReason: String?
@@ -3510,12 +3707,14 @@ final class AppModel: ObservableObject {
             inputIdleSecondsProvider: { syntheticIdle },
             adaptivePauseReasonProvider: { adaptiveReason },
             uptimeProvider: { syntheticUptime },
+            nowProvider: { syntheticNow },
             eagerBreakImage: false)
         var settings = AppSettings()
         settings.pauseForMeetings = false
         settings.pauseForVideo = false
         settings.soundEnabled = false
         settings.idlePauseEnabled = false
+        settings.showCountdownInMenuBar = false
         settings.recordScreenTime = true
         settings.recordAppUsage = false
         settings.blinkReminderEnabled = true
@@ -3542,8 +3741,9 @@ final class AppModel: ObservableObject {
         // 1. Pause -> Focus over 600s must NOT credit paused time or fire wellness reminders.
         model.pause(minutes: 10, now: base)
         guard model.engine.phase == .paused else { return false }
+        syntheticNow = base.addingTimeInterval(600)
         syntheticUptime += 600
-        model.pulse(now: base.addingTimeInterval(600), inputIdleSeconds: 0)
+        model.pulse(now: syntheticNow, inputIdleSeconds: 0)
         guard model.engine.phase == .focusing,
             abs(todayScreenTime()) < 0.01,
             model.blinkElapsed == 0, model.postureElapsed == 0, model.reminderText == nil
@@ -3551,9 +3751,10 @@ final class AppModel: ObservableObject {
 
         // 2. Focus -> Pause over 120s must preserve prior focused screen time and wellness elapsed.
         let t1 = base.addingTimeInterval(600)
+        syntheticNow = t1.addingTimeInterval(120)
         syntheticUptime += 120
         adaptiveReason = "Meeting app audio"
-        model.pulse(now: t1.addingTimeInterval(120), inputIdleSeconds: 0)
+        model.pulse(now: syntheticNow, inputIdleSeconds: 0)
         guard model.engine.phase == .paused,
             abs(todayScreenTime() - 120) < 0.5,
             abs(model.blinkElapsed - 120) < 0.5,
@@ -3561,9 +3762,10 @@ final class AppModel: ObservableObject {
         else { return false }
         // Staying paused for 100s then resuming must not credit those 100s.
         let t2 = t1.addingTimeInterval(120)
+        syntheticNow = t2.addingTimeInterval(100)
         syntheticUptime += 100
         adaptiveReason = nil
-        model.pulse(now: t2.addingTimeInterval(100), inputIdleSeconds: 0)
+        model.pulse(now: syntheticNow, inputIdleSeconds: 0)
         guard model.engine.phase == .focusing,
             abs(todayScreenTime() - 120) < 0.5,
             abs(model.blinkElapsed - 120) < 0.5
@@ -3572,13 +3774,15 @@ final class AppModel: ObservableObject {
         // 3. HeldBreak -> Focus over 300s must NOT credit held break time.
         let t3 = t2.addingTimeInterval(100)
         model.startBreak(kind: .short, now: t3)
+        syntheticNow = t3.addingTimeInterval(20)
         syntheticUptime += 20
-        model.pulse(now: t3.addingTimeInterval(20), inputIdleSeconds: 0)
+        model.pulse(now: syntheticNow, inputIdleSeconds: 0)
         guard model.engine.isHoldingCompletedBreak else { return false }
         let beforeHeldScreenTime = todayScreenTime()
         let beforeHeldPosture = model.postureElapsed
+        syntheticNow = t3.addingTimeInterval(320)
         syntheticUptime += 300
-        model.endHeldBreak(now: t3.addingTimeInterval(320))
+        model.endHeldBreak(now: syntheticNow)
         guard model.engine.phase == .focusing,
             abs(todayScreenTime() - beforeHeldScreenTime) < 0.5,
             model.blinkElapsed == 0,
@@ -3586,44 +3790,46 @@ final class AppModel: ObservableObject {
         else { return false }
 
         // 4. Break preview flushes pre-preview elapsed and does NOT credit preview duration.
-        let liveNow = Date()
-        model.engine = BreakEngine(settings: model.settings, now: liveNow.addingTimeInterval(-45))
-        model.lastPulseAt = liveNow.addingTimeInterval(-45)
+        syntheticNow = base.addingTimeInterval(1200)
+        model.engine = BreakEngine(settings: model.settings, now: syntheticNow.addingTimeInterval(-45))
+        model.lastPulseAt = syntheticNow.addingTimeInterval(-45)
         model.lastPulseUptime = syntheticUptime - 45
         model.blinkElapsed = 0
-        let beforePreviewTotal = model.screenTime.log.day(containing: liveNow, calendar: calendar).total
+        let beforePreviewTotal = todayScreenTime()
         model.previewBreak()
         guard model.isPreviewing,
-            abs(model.blinkElapsed - 45) < 1.5,
-            abs(model.screenTime.log.day(containing: liveNow, calendar: calendar).total - (beforePreviewTotal + 45))
-                < 1.5
+            abs(model.blinkElapsed - 45) < 0.5,
+            abs(todayScreenTime() - (beforePreviewTotal + 45)) < 0.5
         else { return false }
-        let afterPreviewStartTotal = model.screenTime.log.day(containing: liveNow, calendar: calendar).total
+        let afterPreviewStartTotal = todayScreenTime()
         let afterPreviewStartBlink = model.blinkElapsed
+        syntheticNow = syntheticNow.addingTimeInterval(180)
         syntheticUptime += 180
-        model.closePreview(now: liveNow.addingTimeInterval(180))
+        model.closePreview(now: syntheticNow)
         guard !model.isPreviewing,
-            abs(model.screenTime.log.day(containing: liveNow, calendar: calendar).total - afterPreviewStartTotal) < 0.5,
+            abs(todayScreenTime() - afterPreviewStartTotal) < 0.5,
             abs(model.blinkElapsed - afterPreviewStartBlink) < 0.5
         else { return false }
 
         // Reminder preview flushes pre-preview elapsed before entering preview.
-        let remStart = liveNow.addingTimeInterval(180)
+        let remStart = syntheticNow
         model.resetElapsedAnchor(now: remStart)
         let beforeRemPosture = model.postureElapsed
+        syntheticNow = remStart.addingTimeInterval(30)
         syntheticUptime += 30
-        model.showReminder(.blink, now: remStart.addingTimeInterval(30), preview: true)
+        model.showReminder(.blink, now: syntheticNow, preview: true)
         guard model.isReminderPreview, abs(model.postureElapsed - (beforeRemPosture + 30)) < 0.5 else { return false }
-        model.dismissReminder(now: remStart.addingTimeInterval(31.5))
+        syntheticNow = remStart.addingTimeInterval(31.5)
+        model.dismissReminder(now: syntheticNow)
 
         // 5. Toggling wellness and recordScreenTime ON must not retroactively credit prior focus time.
+        syntheticNow = base.addingTimeInterval(2000)
         model.settings.recordScreenTime = false
         model.settings.blinkReminderEnabled = false
         model.settings.postureReminderEnabled = false
         model.clearHistory()
-        let toggleNow = Date()
-        model.engine = BreakEngine(settings: model.settings, now: toggleNow.addingTimeInterval(-400))
-        model.lastPulseAt = toggleNow.addingTimeInterval(-400)
+        model.engine = BreakEngine(settings: model.settings, now: syntheticNow.addingTimeInterval(-400))
+        model.lastPulseAt = syntheticNow.addingTimeInterval(-400)
         model.lastPulseUptime = syntheticUptime - 400
         model.blinkElapsed = 0
         model.postureElapsed = 0
@@ -3632,63 +3838,168 @@ final class AppModel: ObservableObject {
         enabled.blinkReminderEnabled = true
         enabled.blinkIntervalMinutes = 5
         model.settings = enabled
-        model.pulse(now: Date(), inputIdleSeconds: 0)
-        guard model.screenTime.log.day(containing: toggleNow, calendar: calendar).total < 1.0,
-            model.blinkElapsed < 1.0, model.reminderText == nil
-        else { return false }
+        model.pulse(now: syntheticNow, inputIdleSeconds: 0)
+        guard todayScreenTime() < 0.5, model.blinkElapsed < 0.5, model.reminderText == nil else { return false }
 
-        // 6. Returning from >= 120s idle when idlePauseEnabled == false must NOT credit away-time.
+        // 6. Returning from >= 120s idle when idlePauseEnabled == false wakes promptly, drops away-time,
+        //    and resumes recording active screen time in both hidden-countdown and live-countdown modes.
+        model.settings.blinkReminderEnabled = false
         model.clearHistory()
-        model.engine = BreakEngine(settings: model.settings, now: base)
-        model.resetElapsedAnchor(now: base)
+        syntheticNow = base.addingTimeInterval(2400)
+        model.engine = BreakEngine(settings: model.settings, now: syntheticNow)
+        model.resetElapsedAnchor(now: syntheticNow)
         model.wasIdleBeyondScreenTime = false
         syntheticIdle = 0
+        syntheticNow = syntheticNow.addingTimeInterval(60)
         syntheticUptime += 60
-        model.pulse(now: base.addingTimeInterval(60), inputIdleSeconds: 0)
+        model.pulse(now: syntheticNow, inputIdleSeconds: 0)
         guard abs(todayScreenTime() - 60) < 0.5 else { return false }
         syntheticIdle = 120
+        syntheticNow = syntheticNow.addingTimeInterval(120)
         syntheticUptime += 120
-        model.pulse(now: base.addingTimeInterval(180), inputIdleSeconds: 120)
-        guard model.wasIdleBeyondScreenTime, abs(todayScreenTime() - 60) < 0.5 else { return false }
+        model.pulse(now: syntheticNow, inputIdleSeconds: 120)
+        guard model.wasIdleBeyondScreenTime, model.wakeMode == .idleReturn, model.pulseTimer != nil,
+            abs(todayScreenTime() - 60) < 0.5
+        else { return false }
+        // Still idle -> idleReturnTick stays on lightweight idleReturn without crediting time.
+        syntheticIdle = 180
+        syntheticNow = syntheticNow.addingTimeInterval(60)
+        syntheticUptime += 60
+        model.idleReturnTick(now: syntheticNow)
+        guard model.wasIdleBeyondScreenTime, model.wakeMode == .idleReturn, abs(todayScreenTime() - 60) < 0.5 else {
+            return false
+        }
+        // User returns -> idleReturnTick drops away-time, clears guard, and restores 60s screen-time wake.
         syntheticIdle = 0
-        syntheticUptime += 600
-        model.pulse(now: base.addingTimeInterval(780), inputIdleSeconds: 0)
-        guard !model.wasIdleBeyondScreenTime, abs(todayScreenTime() - 60) < 0.5 else { return false }
+        syntheticNow = syntheticNow.addingTimeInterval(2)
+        syntheticUptime += 2
+        model.idleReturnTick(now: syntheticNow)
+        guard !model.wasIdleBeyondScreenTime, model.lastObservedIdle == 0, model.wakeMode == .full,
+            let screenWake = model.fullWakeDate, screenWake.timeIntervalSince(syntheticNow) <= 61,
+            abs(todayScreenTime() - 60) < 0.5
+        else { return false }
+        syntheticNow = syntheticNow.addingTimeInterval(30)
         syntheticUptime += 30
-        model.pulse(now: base.addingTimeInterval(810), inputIdleSeconds: 0)
+        model.pulse(now: syntheticNow, inputIdleSeconds: 0)
         guard abs(todayScreenTime() - 90) < 0.5 else { return false }
 
-        // 7. Switching to Activity ("insights") and stop() flush pending focused screen time.
-        let activityNow = Date()
+        // With countdown visible, fastCountdownTick detects return from >= 120s idle without waiting for break.
+        model.settings.showCountdownInMenuBar = true
+        syntheticIdle = 120
+        syntheticNow = syntheticNow.addingTimeInterval(120)
+        syntheticUptime += 120
+        model.pulse(now: syntheticNow, inputIdleSeconds: 120)
+        guard model.wasIdleBeyondScreenTime, model.wakeMode == .fastCountdown else { return false }
+        syntheticIdle = 0
+        syntheticNow = syntheticNow.addingTimeInterval(1)
+        syntheticUptime += 1
+        model.fastCountdownTick(now: syntheticNow)
+        guard !model.wasIdleBeyondScreenTime, model.lastObservedIdle == 0, abs(todayScreenTime() - 90) < 0.5 else {
+            return false
+        }
+        model.settings.showCountdownInMenuBar = false
+
+        // Active app switch after returning from >= 120s idle with !idlePauseEnabled refreshes lastObservedIdle
+        // so the 60s screen-time wake stays armed instead of going dark.
+        syntheticIdle = 120
+        syntheticNow = syntheticNow.addingTimeInterval(120)
+        syntheticUptime += 120
+        model.pulse(now: syntheticNow, inputIdleSeconds: 120)
+        guard model.wasIdleBeyondScreenTime, model.lastObservedIdle == 120 else { return false }
+        syntheticIdle = 0
+        syntheticNow = syntheticNow.addingTimeInterval(10)
+        syntheticUptime += 10
+        model.activeApplicationChanged()
+        guard !model.wasIdleBeyondScreenTime, model.lastObservedIdle == 0,
+            let postSwitchWake = model.fullWakeDate, postSwitchWake.timeIntervalSince(syntheticNow) <= 61
+        else { return false }
+
+        // 7. Post-5-minute Long Break screen time is preserved on both natural completion and early skip.
         model.clearHistory()
-        model.engine = BreakEngine(settings: model.settings, now: activityNow.addingTimeInterval(-40))
-        model.lastPulseAt = activityNow.addingTimeInterval(-40)
+        model.settings.breakPresentation.holdUntilEnded = false
+        model.settings.longBreakDurationMinutes = 5
+        syntheticNow = base.addingTimeInterval(3200)
+        model.engine = BreakEngine(settings: model.settings, now: syntheticNow)
+        model.resetElapsedAnchor(now: syntheticNow)
+        model.wasIdleBeyondScreenTime = false
+        model.startBreak(kind: .long, now: syntheticNow)
+        syntheticIdle = 150
+        syntheticNow = syntheticNow.addingTimeInterval(150)
+        syntheticUptime += 150
+        model.pulse(now: syntheticNow, inputIdleSeconds: 150)
+        guard model.engine.phase == .resting, !model.wasIdleBeyondScreenTime else { return false }
+        // Natural completion while still away (idle == 300): arms idleReturn and resumes recording on return.
+        syntheticIdle = 300
+        syntheticNow = syntheticNow.addingTimeInterval(150)
+        syntheticUptime += 150
+        model.pulse(now: syntheticNow, inputIdleSeconds: 300)
+        guard model.engine.phase == .focusing, model.wasIdleBeyondScreenTime, model.wakeMode == .idleReturn,
+            abs(todayScreenTime()) < 0.01
+        else { return false }
+        syntheticIdle = 0
+        syntheticNow = syntheticNow.addingTimeInterval(1.5)
+        syntheticUptime += 1.5
+        model.idleReturnTick(now: syntheticNow)
+        guard !model.wasIdleBeyondScreenTime, model.lastObservedIdle == 0, abs(todayScreenTime()) < 0.01 else {
+            return false
+        }
+        syntheticNow = syntheticNow.addingTimeInterval(60)
+        syntheticUptime += 60
+        model.pulse(now: syntheticNow, inputIdleSeconds: 0)
+        guard abs(todayScreenTime() - 60) < 0.5 else { return false }
+        // Early skip of a 5-min Long Break at 3 min (idle == 0): zero post-break seconds dropped.
+        model.startBreak(kind: .long, now: syntheticNow)
+        syntheticIdle = 180
+        syntheticNow = syntheticNow.addingTimeInterval(180)
+        syntheticUptime += 180
+        model.pulse(now: syntheticNow, inputIdleSeconds: 180)
+        syntheticIdle = 0
+        model.skipBreak(now: syntheticNow)
+        guard model.engine.phase == .focusing, !model.wasIdleBeyondScreenTime, model.lastObservedIdle == 0 else {
+            return false
+        }
+        syntheticNow = syntheticNow.addingTimeInterval(60)
+        syntheticUptime += 60
+        model.pulse(now: syntheticNow, inputIdleSeconds: 0)
+        guard abs(todayScreenTime() - 120) < 0.5 else { return false }
+
+        // 8. Switching to Activity ("insights") and stop() flush pending focused screen time.
+        syntheticNow = base.addingTimeInterval(4200)
+        model.clearHistory()
+        model.engine = BreakEngine(settings: model.settings, now: syntheticNow.addingTimeInterval(-40))
+        model.lastPulseAt = syntheticNow.addingTimeInterval(-40)
         model.lastPulseUptime = syntheticUptime - 40
         model.selectedPage = "general"
         model.selectedPage = "insights"
-        guard abs(model.screenTime.log.day(containing: activityNow, calendar: calendar).total - 40) < 1.5 else {
-            return false
-        }
-        let stopNow = Date()
-        model.lastPulseAt = stopNow.addingTimeInterval(-25)
-        model.lastPulseUptime = syntheticUptime - 25
+        guard abs(todayScreenTime() - 40) < 0.5 else { return false }
+        syntheticNow = syntheticNow.addingTimeInterval(25)
+        syntheticUptime += 25
         model.stop()
-        guard abs(model.screenTime.log.day(containing: stopNow, calendar: calendar).total - 65) < 2.0 else {
-            return false
-        }
+        guard abs(todayScreenTime() - 65) < 0.5 else { return false }
 
-        // 8. Per-app attribution via appOverride credits the outgoing app and bumps screenTime.revision.
+        // 9. Per-app attribution credits outgoing appOverride and avoids falling back to incoming app when omitted.
         let appRevBefore = model.screenTime.revision
         model.sampleScreenTime(
-            now: base.addingTimeInterval(900), elapsed: 15, tracking: true, perApp: true, browser: nil,
+            now: base.addingTimeInterval(4300), elapsed: 15, tracking: true, perApp: true, browser: nil,
             calendar: calendar, appOverride: ("org.example.Outgoing", "Outgoing"))
         guard model.screenTime.revision > appRevBefore,
             let outgoing = model.screenTime.log.day(containing: base, calendar: calendar)
                 .applications["org.example.Outgoing"],
             abs(outgoing.seconds - 15) < 0.01
         else { return false }
+        model.settings.recordAppUsage = true
+        let appsBeforeNoApp = model.screenTime.log.day(containing: base, calendar: calendar).applications.count
+        let totalBeforeNoApp = todayScreenTime()
+        model.lastPulseAt = base.addingTimeInterval(4300)
+        model.lastPulseUptime = syntheticUptime
+        syntheticUptime += 2
+        model.flushPreTransitionElapsed(
+            now: base.addingTimeInterval(4302), idle: 0, appOverride: nil, attributeToCurrentApp: false)
+        guard abs(todayScreenTime() - (totalBeforeNoApp + 2)) < 0.1,
+            model.screenTime.log.day(containing: base, calendar: calendar).applications.count == appsBeforeNoApp
+        else { return false }
 
-        // 9. Monotonic settingsRevision increments even when normalization clamps back to same value.
+        // 10. Monotonic settingsRevision increments even when normalization clamps back to same value.
         model.settings.breakIntervalMinutes = 180
         let revisionBeforeClamp = model.settingsRevision
         model.settings.breakIntervalMinutes = 999
