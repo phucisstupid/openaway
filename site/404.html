@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#0E3F5D">
+  <meta name="robots" content="noindex">
+  <title>Page Not Found — Wink</title>
+  <meta name="description" content="This page could not be found. Return to the Wink homepage or browse the latest macOS releases on GitHub.">
+  <link rel="icon" href="./assets/favicon.svg" type="image/svg+xml">
+  <link rel="manifest" href="./site.webmanifest">
+  <link rel="stylesheet" href="./styles.css">
+  <style>
+    :root {
+      color-scheme: light dark;
+      --w404-bg: #f5f7fa;
+      --w404-glow-a: rgba(45, 212, 191, 0.22);
+      --w404-glow-b: rgba(14, 63, 93, 0.14);
+      --w404-surface: rgba(255, 255, 255, 0.78);
+      --w404-surface-solid: #ffffff;
+      --w404-border: rgba(11, 18, 40, 0.1);
+      --w404-shadow: 0 24px 64px -24px rgba(11, 18, 40, 0.18), 0 1px 0 rgba(255, 255, 255, 0.85) inset;
+      --w404-text: #0b1228;
+      --w404-muted: #4b5568;
+      --w404-badge-bg: rgba(14, 63, 93, 0.08);
+      --w404-badge-text: #0e3f5d;
+      --w404-primary-bg: #0e3f5d;
+      --w404-primary-hover: #124f74;
+      --w404-primary-text: #ffffff;
+      --w404-secondary-bg: rgba(11, 18, 40, 0.05);
+      --w404-secondary-hover: rgba(11, 18, 40, 0.1);
+      --w404-secondary-text: #0b1228;
+      --w404-focus: #0e7490;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        --w404-bg: #0b0f2d;
+        --w404-glow-a: rgba(61, 230, 219, 0.18);
+        --w404-glow-b: rgba(14, 63, 93, 0.48);
+        --w404-surface: rgba(15, 24, 54, 0.72);
+        --w404-surface-solid: #111a3b;
+        --w404-border: rgba(255, 255, 255, 0.14);
+        --w404-shadow: 0 28px 80px -24px rgba(0, 0, 0, 0.65), 0 1px 0 rgba(255, 255, 255, 0.12) inset;
+        --w404-text: #f2f7fb;
+        --w404-muted: #a6b7cb;
+        --w404-badge-bg: rgba(61, 230, 219, 0.14);
+        --w404-badge-text: #7ef3ea;
+        --w404-primary-bg: #2dd4bf;
+        --w404-primary-hover: #5eead4;
+        --w404-primary-text: #06212c;
+        --w404-secondary-bg: rgba(255, 255, 255, 0.08);
+        --w404-secondary-hover: rgba(255, 255, 255, 0.14);
+        --w404-secondary-text: #f2f7fb;
+        --w404-focus: #3de6db;
+      }
+    }
+
+    :root[data-theme="dark"] {
+      --w404-bg: #0b0f2d;
+      --w404-glow-a: rgba(61, 230, 219, 0.18);
+      --w404-glow-b: rgba(14, 63, 93, 0.48);
+      --w404-surface: rgba(15, 24, 54, 0.72);
+      --w404-surface-solid: #111a3b;
+      --w404-border: rgba(255, 255, 255, 0.14);
+      --w404-shadow: 0 28px 80px -24px rgba(0, 0, 0, 0.65), 0 1px 0 rgba(255, 255, 255, 0.12) inset;
+      --w404-text: #f2f7fb;
+      --w404-muted: #a6b7cb;
+      --w404-badge-bg: rgba(61, 230, 219, 0.14);
+      --w404-badge-text: #7ef3ea;
+      --w404-primary-bg: #2dd4bf;
+      --w404-primary-hover: #5eead4;
+      --w404-primary-text: #06212c;
+      --w404-secondary-bg: rgba(255, 255, 255, 0.08);
+      --w404-secondary-hover: rgba(255, 255, 255, 0.14);
+      --w404-secondary-text: #f2f7fb;
+      --w404-focus: #3de6db;
+    }
+
+    body.wink-404-page {
+      margin: 0;
+      min-height: 100svh;
+      display: grid;
+      place-items: center;
+      padding: clamp(1.25rem, 4vw, 2.5rem);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", system-ui, sans-serif;
+      color: var(--w404-text);
+      background-color: var(--w404-bg);
+      background-image:
+        radial-gradient(46rem 34rem at 50% 18%, var(--w404-glow-a), transparent 70%),
+        radial-gradient(54rem 38rem at 50% 100%, var(--w404-glow-b), transparent 72%);
+      -webkit-font-smoothing: antialiased;
+      box-sizing: border-box;
+    }
+
+    .wink-404-shell {
+      width: min(100%, 34rem);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 1.5rem;
+    }
+
+    .wink-404-card {
+      width: 100%;
+      padding: clamp(1.75rem, 5vw, 2.75rem);
+      border-radius: 28px;
+      border: 1px solid var(--w404-border);
+      background: var(--w404-surface);
+      -webkit-backdrop-filter: blur(28px) saturate(165%);
+      backdrop-filter: blur(28px) saturate(165%);
+      box-shadow: var(--w404-shadow);
+      text-align: center;
+      box-sizing: border-box;
+    }
+
+    .wink-404-icon {
+      display: block;
+      width: 72px;
+      height: 72px;
+      margin: 0 auto 1.25rem;
+      border-radius: 18px;
+      filter: drop-shadow(0 12px 24px rgba(11, 18, 40, 0.24));
+    }
+
+    .wink-404-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      padding: 0.3rem 0.75rem;
+      margin: 0 0 1rem;
+      border-radius: 999px;
+      background: var(--w404-badge-bg);
+      color: var(--w404-badge-text);
+      font-size: 0.8125rem;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .wink-404-title {
+      margin: 0 0 0.75rem;
+      font-size: clamp(1.625rem, 4vw, 2.125rem);
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      line-height: 1.16;
+      color: var(--w404-text);
+    }
+
+    .wink-404-copy {
+      margin: 0 auto 1.75rem;
+      max-width: 38ch;
+      font-size: 1rem;
+      line-height: 1.55;
+      color: var(--w404-muted);
+    }
+
+    .wink-404-actions {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 0.75rem;
+    }
+
+    .wink-404-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 44px;
+      padding: 0.65rem 1.25rem;
+      border-radius: 999px;
+      font-size: 0.9375rem;
+      font-weight: 600;
+      line-height: 1.2;
+      text-decoration: none;
+      border: 1px solid transparent;
+      transition: background-color 150ms ease, transform 150ms ease, border-color 150ms ease;
+    }
+
+    .wink-404-btn:focus-visible,
+    .wink-404-link:focus-visible {
+      outline: 2px solid var(--w404-focus);
+      outline-offset: 3px;
+    }
+
+    .wink-404-btn--primary {
+      background: var(--w404-primary-bg);
+      color: var(--w404-primary-text);
+    }
+
+    .wink-404-btn--primary:hover {
+      background: var(--w404-primary-hover);
+      transform: translateY(-1px);
+    }
+
+    .wink-404-btn--secondary {
+      background: var(--w404-secondary-bg);
+      color: var(--w404-secondary-text);
+      border-color: var(--w404-border);
+    }
+
+    .wink-404-btn--secondary:hover {
+      background: var(--w404-secondary-hover);
+      transform: translateY(-1px);
+    }
+
+    .wink-404-footer {
+      margin: 0;
+      font-size: 0.8125rem;
+      line-height: 1.5;
+      color: var(--w404-muted);
+      text-align: center;
+    }
+
+    .wink-404-link {
+      color: inherit;
+      text-decoration: underline;
+      text-underline-offset: 3px;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .wink-404-btn {
+        transition: none;
+      }
+
+      .wink-404-btn:hover {
+        transform: none;
+      }
+    }
+
+    @media (prefers-reduced-transparency: reduce) {
+      .wink-404-card {
+        background: var(--w404-surface-solid);
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
+      }
+    }
+  </style>
+</head>
+<body class="wink-404-page">
+  <main class="wink-404-shell">
+    <section class="wink-404-card" aria-labelledby="wink-404-heading">
+      <img
+        class="wink-404-icon"
+        src="./assets/wink-icon.svg"
+        alt="Wink app icon"
+        width="72"
+        height="72"
+      >
+      <p class="wink-404-badge">404 · Page Not Found</p>
+      <h1 class="wink-404-title" id="wink-404-heading">This page took a quick break.</h1>
+      <p class="wink-404-copy">
+        The link you followed doesn’t exist here. Head back to the Wink homepage or grab the latest macOS release directly from GitHub.
+      </p>
+      <div class="wink-404-actions">
+        <a class="wink-404-btn wink-404-btn--primary" href="./">Back to Wink</a>
+        <a class="wink-404-btn wink-404-btn--secondary" href="https://github.com/phucisstupid/wink/releases">GitHub Releases</a>
+      </div>
+    </section>
+    <p class="wink-404-footer">
+      Wink for macOS · MIT License · Independent open-source project, not affiliated with LookAway ·
+      <a class="wink-404-link" href="https://github.com/phucisstupid/wink">Source on GitHub</a>
+    </p>
+  </main>
+</body>
+</html>

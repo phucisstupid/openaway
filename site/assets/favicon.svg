@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <clipPath id="fav-base">
+      <rect x="2" y="2" width="60" height="60" rx="14" ry="14"/>
+    </clipPath>
+    <clipPath id="fav-eye">
+      <path d="M 8.5 32 C 19.5 14 44.5 14 55.5 32 C 44.5 50 19.5 50 8.5 32 Z"/>
+    </clipPath>
+    <clipPath id="fav-iris">
+      <circle cx="32" cy="32" r="10.2"/>
+    </clipPath>
+
+    <linearGradient id="fav-bg" x1="32" y1="62" x2="32" y2="2" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0E3E5D"/>
+      <stop offset="44%" stop-color="#13224E"/>
+      <stop offset="100%" stop-color="#0B0F2D"/>
+    </linearGradient>
+    <radialGradient id="fav-horizon" cx="32" cy="38" r="34" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3DE6DB" stop-opacity="0.48"/>
+      <stop offset="52%" stop-color="#24ADC2" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#145780" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="fav-sclera" x1="32" y1="46" x2="32" y2="18" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A3EBF5"/>
+      <stop offset="40%" stop-color="#E6FCFF"/>
+      <stop offset="100%" stop-color="#FFFFFF"/>
+    </linearGradient>
+    <linearGradient id="fav-iris-grad" x1="32" y1="42.2" x2="32" y2="21.8" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#57F2E6"/>
+      <stop offset="38%" stop-color="#1F9EC7"/>
+      <stop offset="76%" stop-color="#123875"/>
+      <stop offset="100%" stop-color="#0D1A42"/>
+    </linearGradient>
+    <radialGradient id="fav-caustic" cx="32" cy="40.5" r="10.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C7FFF5" stop-opacity="0.95"/>
+      <stop offset="55%" stop-color="#3DE0E0" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#1A7AAD" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <g clip-path="url(#fav-base)">
+    <rect x="2" y="2" width="60" height="60" fill="url(#fav-bg)"/>
+    <rect x="2" y="2" width="60" height="60" fill="url(#fav-horizon)"/>
+  </g>
+
+  <g clip-path="url(#fav-eye)">
+    <rect x="8" y="14" width="48" height="36" fill="url(#fav-sclera)"/>
+    <g clip-path="url(#fav-iris)">
+      <rect x="21" y="21" width="22" height="22" fill="url(#fav-iris-grad)"/>
+      <rect x="21" y="21" width="22" height="22" fill="url(#fav-caustic)"/>
+      <circle cx="32" cy="32" r="4.8" fill="#0A1433"/>
+      <circle cx="35.6" cy="28.3" r="1.8" fill="#FFFFFF"/>
+    </g>
+    <path d="M 8.5 32 C 19.5 14 44.5 14 55.5 32 C 44.5 50 19.5 50 8.5 32 Z" fill="none" stroke="#FFFFFF" stroke-opacity="0.65" stroke-width="1.2"/>
+  </g>
+</svg>

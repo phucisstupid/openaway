@@ -1,0 +1,181 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900" width="1600" height="900" preserveAspectRatio="xMidYMid slice" role="img" aria-label="Serene coastal horizon twilight landscape">
+  <title>Calm Horizon Backdrop</title>
+  <defs>
+    <!-- Sky atmospheric gradient -->
+    <linearGradient id="sky-grad" x1="800" y1="0" x2="800" y2="565" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#070D21"/>
+      <stop offset="28%" stop-color="#0B1E3B"/>
+      <stop offset="56%" stop-color="#113C59"/>
+      <stop offset="78%" stop-color="#1E6B7E"/>
+      <stop offset="92%" stop-color="#48BDBB"/>
+      <stop offset="100%" stop-color="#BCEEE8"/>
+    </linearGradient>
+
+    <!-- Soft upper sky cerulean aura -->
+    <radialGradient id="sky-aura-left" cx="340" cy="180" r="680" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5BA2F5" stop-opacity="0.24"/>
+      <stop offset="55%" stop-color="#2D62B5" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#10254D" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Luminous cyan-teal horizon bloom -->
+    <radialGradient id="horizon-cyan" cx="800" cy="548" r="680" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#9EFFF4" stop-opacity="0.88"/>
+      <stop offset="26%" stop-color="#3FE2D7" stop-opacity="0.54"/>
+      <stop offset="58%" stop-color="#1887A0" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#0C2A45" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Delicate warm dawn pearl core right on the horizon -->
+    <radialGradient id="horizon-dawn" cx="800" cy="552" r="340" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFF5E2" stop-opacity="0.92"/>
+      <stop offset="32%" stop-color="#F6D7AE" stop-opacity="0.46"/>
+      <stop offset="68%" stop-color="#8FE8DF" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#39B5BA" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Atmospheric cloud streaks -->
+    <linearGradient id="cloud-sheen" x1="200" y1="360" x2="1400" y2="360" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5CC8D9" stop-opacity="0"/>
+      <stop offset="25%" stop-color="#8CEEE8" stop-opacity="0.22"/>
+      <stop offset="52%" stop-color="#F5E4CA" stop-opacity="0.28"/>
+      <stop offset="78%" stop-color="#6DD9DA" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#48A9C5" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Mountain ridges in progressive atmospheric depth -->
+    <linearGradient id="ridge-far" x1="800" y1="380" x2="800" y2="565" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#225B73" stop-opacity="0.86"/>
+      <stop offset="65%" stop-color="#17445E" stop-opacity="0.90"/>
+      <stop offset="100%" stop-color="#297B89" stop-opacity="0.55"/>
+    </linearGradient>
+
+    <linearGradient id="ridge-mid" x1="800" y1="415" x2="800" y2="575" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#133552"/>
+      <stop offset="70%" stop-color="#0D2742"/>
+      <stop offset="100%" stop-color="#14445B" stop-opacity="0.88"/>
+    </linearGradient>
+
+    <linearGradient id="ridge-near" x1="800" y1="460" x2="800" y2="610" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0A1D35"/>
+      <stop offset="100%" stop-color="#061224"/>
+    </linearGradient>
+
+    <!-- Water base reflection gradient -->
+    <linearGradient id="water-grad" x1="800" y1="556" x2="800" y2="900" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7EEAE2"/>
+      <stop offset="14%" stop-color="#278B9C"/>
+      <stop offset="38%" stop-color="#114663"/>
+      <stop offset="70%" stop-color="#0A233E"/>
+      <stop offset="100%" stop-color="#050C1D"/>
+    </linearGradient>
+
+    <!-- Water central horizon glow reflection -->
+    <radialGradient id="water-glow" cx="800" cy="566" r="460" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFF2DA" stop-opacity="0.72"/>
+      <stop offset="22%" stop-color="#7AF3EA" stop-opacity="0.48"/>
+      <stop offset="56%" stop-color="#1D8EA3" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#081C34" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Soft valley mist veil -->
+    <linearGradient id="mist-band" x1="800" y1="510" x2="800" y2="585" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8DF4EC" stop-opacity="0"/>
+      <stop offset="52%" stop-color="#AEFAF2" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#5AD3CF" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Gentle soft blur for atmospheric clouds and mist -->
+    <filter id="soft-mist" x="-10%" y="-40%" width="120%" height="180%">
+      <feGaussianBlur stdDeviation="14"/>
+    </filter>
+    <filter id="water-shimmer-blur" x="-15%" y="-50%" width="130%" height="200%">
+      <feGaussianBlur stdDeviation="5"/>
+    </filter>
+  </defs>
+
+  <!-- Sky base & luminous gradients -->
+  <rect width="1600" height="570" fill="url(#sky-grad)"/>
+  <rect width="1600" height="570" fill="url(#sky-aura-left)"/>
+  <rect width="1600" height="570" fill="url(#horizon-cyan)"/>
+  <rect width="1600" height="570" fill="url(#horizon-dawn)"/>
+
+  <!-- Subtle high-altitude twilight stars (crisp at 0pt blur) -->
+  <g fill="#E6F8FF">
+    <circle cx="196" cy="92" r="1.4" opacity="0.65"/>
+    <circle cx="342" cy="148" r="1.1" opacity="0.48"/>
+    <circle cx="486" cy="76" r="1.6" opacity="0.72"/>
+    <circle cx="640" cy="128" r="1.0" opacity="0.42"/>
+    <circle cx="818" cy="68" r="1.3" opacity="0.58"/>
+    <circle cx="964" cy="142" r="1.1" opacity="0.46"/>
+    <circle cx="1112" cy="88" r="1.5" opacity="0.68"/>
+    <circle cx="1278" cy="134" r="1.2" opacity="0.50"/>
+    <circle cx="1424" cy="82" r="1.4" opacity="0.62"/>
+    <circle cx="268" cy="212" r="0.9" opacity="0.34"/>
+    <circle cx="712" cy="186" r="0.9" opacity="0.32"/>
+    <circle cx="1044" cy="198" r="1.0" opacity="0.36"/>
+    <circle cx="1360" cy="216" r="0.9" opacity="0.30"/>
+  </g>
+
+  <!-- Silky atmospheric cloud wisps -->
+  <g filter="url(#soft-mist)">
+    <path d="M 110 342 C 340 318 540 326 760 348 C 980 370 1220 356 1490 330 C 1340 364 1060 392 780 374 C 520 356 300 368 110 342 Z" fill="url(#cloud-sheen)"/>
+    <path d="M 280 426 C 480 404 710 412 920 428 C 1110 442 1260 434 1390 422 C 1220 450 1000 462 790 448 C 580 434 420 446 280 426 Z" fill="url(#cloud-sheen)" opacity="0.85"/>
+    <ellipse cx="800" cy="542" rx="460" ry="38" fill="#BCEFE9" opacity="0.35"/>
+  </g>
+
+  <!-- Far misty coastal range (natural gentle asymmetry) -->
+  <path d="M 0 564 L 0 462 C 110 442 204 398 318 394 C 428 390 520 444 624 474 C 708 498 784 522 864 520 C 956 518 1036 470 1140 434 C 1244 398 1344 382 1456 408 C 1518 422 1564 444 1600 458 L 1600 564 Z" fill="url(#ridge-far)"/>
+
+  <!-- Atmospheric valley mist over far range -->
+  <rect x="0" y="502" width="1600" height="76" fill="url(#mist-band)"/>
+
+  <!-- Mid-distance alpine headlands framing the open horizon vista -->
+  <path d="M 0 562 L 0 426 C 84 434 168 468 268 486 C 362 504 452 502 544 526 C 614 544 668 554 734 558 L 0 562 Z" fill="url(#ridge-mid)"/>
+  <path d="M 1600 562 L 1600 442 C 1506 446 1424 472 1334 494 C 1242 516 1164 514 1072 534 C 1002 548 948 556 882 558 L 1600 562 Z" fill="url(#ridge-mid)"/>
+
+  <!-- Subtle sunlit cyan rim highlights along ridge crests -->
+  <path d="M 0 426 C 84 434 168 468 268 486 C 362 504 452 502 544 526 C 614 544 668 554 734 558" fill="none" stroke="#7AEAE3" stroke-opacity="0.28" stroke-width="2"/>
+  <path d="M 1600 442 C 1506 446 1424 472 1334 494 C 1242 516 1164 514 1072 534 C 1002 548 948 556 882 558" fill="none" stroke="#7AEAE3" stroke-opacity="0.26" stroke-width="2"/>
+
+  <!-- Near quiet shoreline points resting directly on the waterline -->
+  <path d="M 0 560 L 0 502 C 74 508 148 524 236 538 C 316 550 382 556 462 559 L 0 560 Z" fill="url(#ridge-near)"/>
+  <path d="M 1600 560 L 1600 512 C 1518 518 1438 532 1348 544 C 1268 554 1206 557 1134 559 L 1600 560 Z" fill="url(#ridge-near)"/>
+
+  <!-- Calm reflective ocean / fjord surface -->
+  <rect x="0" y="556" width="1600" height="344" fill="url(#water-grad)"/>
+  <rect x="0" y="556" width="1600" height="344" fill="url(#water-glow)"/>
+
+  <!-- Reflected headland silhouettes mirrored smoothly down from the waterline -->
+  <path d="M 0 556 L 734 558 C 668 564 614 574 544 592 C 452 616 362 618 268 638 C 168 658 84 692 0 704 Z" fill="#07182E" opacity="0.44"/>
+  <path d="M 1600 556 L 882 558 C 948 562 1002 570 1072 586 C 1164 606 1242 610 1334 632 C 1424 654 1506 680 1600 690 Z" fill="#07182E" opacity="0.44"/>
+  <path d="M 0 558 L 462 559 C 382 563 316 570 236 584 C 148 598 74 616 0 624 Z" fill="#050F20" opacity="0.52"/>
+  <path d="M 1600 558 L 1134 559 C 1206 562 1268 568 1348 580 C 1438 592 1518 608 1600 616 Z" fill="#050F20" opacity="0.52"/>
+
+  <!-- Horizon line mist kiss -->
+  <line x1="0" y1="556" x2="1600" y2="556" stroke="#D2FCF7" stroke-opacity="0.48" stroke-width="1.5"/>
+
+  <!-- Luminous central water reflection path -->
+  <g filter="url(#water-shimmer-blur)" opacity="0.76">
+    <ellipse cx="808" cy="574" rx="236" ry="7" fill="#FFF4DE" opacity="0.68"/>
+    <ellipse cx="808" cy="602" rx="192" ry="6" fill="#A9FAF2" opacity="0.52"/>
+    <ellipse cx="806" cy="638" rx="152" ry="5.5" fill="#6BECE3" opacity="0.38"/>
+    <ellipse cx="804" cy="682" rx="122" ry="5" fill="#46D6D3" opacity="0.28"/>
+    <ellipse cx="802" cy="734" rx="96" ry="4.5" fill="#2CB5C4" opacity="0.20"/>
+    <ellipse cx="800" cy="796" rx="74" ry="4" fill="#1E8BA8" opacity="0.14"/>
+  </g>
+
+  <!-- Crisp delicate surface ripples (visible when sharp at 0pt) -->
+  <g stroke-linecap="round">
+    <line x1="664" y1="582" x2="952" y2="582" stroke="#F7F5EA" stroke-opacity="0.48" stroke-width="1.6"/>
+    <line x1="710" y1="608" x2="904" y2="608" stroke="#C5FBF6" stroke-opacity="0.38" stroke-width="1.4"/>
+    <line x1="612" y1="630" x2="736" y2="630" stroke="#78E8E2" stroke-opacity="0.22" stroke-width="1.2"/>
+    <line x1="756" y1="646" x2="878" y2="646" stroke="#99F4EE" stroke-opacity="0.32" stroke-width="1.4"/>
+    <line x1="890" y1="666" x2="994" y2="666" stroke="#60D5D8" stroke-opacity="0.20" stroke-width="1.2"/>
+    <line x1="728" y1="690" x2="860" y2="690" stroke="#7AE5E4" stroke-opacity="0.24" stroke-width="1.5"/>
+    <line x1="668" y1="726" x2="782" y2="726" stroke="#48BDC8" stroke-opacity="0.18" stroke-width="1.5"/>
+    <line x1="812" y1="752" x2="920" y2="752" stroke="#48BDC8" stroke-opacity="0.16" stroke-width="1.6"/>
+    <line x1="738" y1="794" x2="868" y2="794" stroke="#329FB5" stroke-opacity="0.16" stroke-width="1.8"/>
+    <line x1="674" y1="844" x2="820" y2="844" stroke="#247F9C" stroke-opacity="0.14" stroke-width="2"/>
+  </g>
+</svg>

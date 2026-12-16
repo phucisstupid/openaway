@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="Wink app icon">
+  <title>Wink</title>
+  <defs>
+    <clipPath id="base-clip">
+      <rect x="64" y="64" width="896" height="896" rx="204" ry="204"/>
+    </clipPath>
+    <clipPath id="eye-clip">
+      <path d="M 180 512 C 339 256 685 256 844 512 C 685 768 339 768 180 512 Z"/>
+    </clipPath>
+    <clipPath id="iris-clip">
+      <circle cx="512" cy="512" r="132"/>
+    </clipPath>
+
+    <linearGradient id="bg-linear" x1="512" y1="960" x2="512" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0E3E5D"/>
+      <stop offset="44%" stop-color="#13224E"/>
+      <stop offset="100%" stop-color="#0B0F2D"/>
+    </linearGradient>
+    <radialGradient id="bg-sky-glow" cx="270" cy="184" r="620" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#73B8FF" stop-opacity="0.22"/>
+      <stop offset="55%" stop-color="#4785E6" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#3366CC" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="bg-horizon-glow" cx="512" cy="604" r="520" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3DE6DB" stop-opacity="0.44"/>
+      <stop offset="48%" stop-color="#24ADC2" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#145780" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="sclera-grad" x1="512" y1="708" x2="512" y2="316" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A3EBF5"/>
+      <stop offset="36%" stop-color="#E0FAFF"/>
+      <stop offset="100%" stop-color="#FAFEFF"/>
+    </linearGradient>
+
+    <linearGradient id="iris-linear" x1="512" y1="644" x2="512" y2="380" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#57F2E6"/>
+      <stop offset="34%" stop-color="#1F9EC7"/>
+      <stop offset="72%" stop-color="#123875"/>
+      <stop offset="100%" stop-color="#0D1A42"/>
+    </linearGradient>
+    <radialGradient id="iris-glow" cx="512" cy="628" r="140" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C7FFF5" stop-opacity="0.95"/>
+      <stop offset="50%" stop-color="#3DE0E0" stop-opacity="0.48"/>
+      <stop offset="100%" stop-color="#1A7AAD" stop-opacity="0"/>
+    </radialGradient>
+
+    <filter id="eye-shadow" x="-25%" y="-25%" width="150%" height="160%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="22" result="blur"/>
+      <feOffset in="blur" dx="0" dy="22" result="offsetBlur"/>
+      <feFlood flood-color="#03081F" flood-opacity="0.58" result="flood"/>
+      <feComposite in="flood" in2="offsetBlur" operator="in" result="shadow"/>
+      <feMerge>
+        <feMergeNode in="shadow"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="iris-shadow" x="-25%" y="-25%" width="150%" height="160%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="9" result="blur"/>
+      <feOffset in="blur" dx="0" dy="8" result="offsetBlur"/>
+      <feFlood flood-color="#0A2957" flood-opacity="0.38" result="flood"/>
+      <feComposite in="flood" in2="offsetBlur" operator="in" result="shadow"/>
+      <feMerge>
+        <feMergeNode in="shadow"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <g clip-path="url(#base-clip)">
+    <rect x="64" y="64" width="896" height="896" fill="url(#bg-linear)"/>
+    <rect x="64" y="64" width="896" height="896" fill="url(#bg-sky-glow)"/>
+    <rect x="64" y="64" width="896" height="896" fill="url(#bg-horizon-glow)"/>
+  </g>
+
+  <path d="M 180 512 C 339 256 685 256 844 512 C 685 768 339 768 180 512 Z" fill="#DBF5FF" filter="url(#eye-shadow)"/>
+
+  <g clip-path="url(#eye-clip)">
+    <rect x="180" y="256" width="664" height="512" fill="url(#sclera-grad)"/>
+
+    <circle cx="512" cy="512" r="132" fill="#0F295C" filter="url(#iris-shadow)"/>
+
+    <g clip-path="url(#iris-clip)">
+      <rect x="380" y="380" width="264" height="264" fill="url(#iris-linear)"/>
+      <rect x="380" y="380" width="264" height="264" fill="url(#iris-glow)"/>
+      <circle cx="512" cy="512" r="60" fill="#0A1433" fill-opacity="0.96"/>
+      <circle cx="559" cy="463" r="19" fill="#FFFFFF" fill-opacity="0.95"/>
+      <circle cx="590" cy="498" r="8" fill="#CCFCFF" fill-opacity="0.70"/>
+    </g>
+
+    <path d="M 180 512 C 339 256 685 256 844 512 C 685 768 339 768 180 512 Z" fill="none" stroke="#FFFFFF" stroke-opacity="0.70" stroke-width="10"/>
+  </g>
+</svg>

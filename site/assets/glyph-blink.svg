@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" role="img" aria-label="Blink reminder icon">
+  <path d="M 2.4 10.6 C 6.4 4.8 17.6 4.8 21.6 10.6 Q 12 16.8 2.4 10.6 Z" fill="currentColor" fill-opacity="0.22"/>
+  <path d="M 2.4 10.5 Q 12 17 21.6 10.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 12 14.3 L 12 17.5 M 7.4 13.3 L 5.9 16.1 M 16.6 13.3 L 18.1 16.1" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+</svg>

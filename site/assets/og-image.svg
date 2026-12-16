@@ -1,0 +1,226 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" width="1200" height="630" role="img" aria-label="Wink — A calm, native macOS break reminder">
+  <title>Wink — Native macOS Break Reminder</title>
+  <defs>
+    <!-- Canvas backdrop gradients -->
+    <linearGradient id="og-bg" x1="0" y1="0" x2="1200" y2="630" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#070B1E"/>
+      <stop offset="48%" stop-color="#0C1B3A"/>
+      <stop offset="100%" stop-color="#0E3B59"/>
+    </linearGradient>
+    <radialGradient id="og-aura-top" cx="220" cy="90" r="560" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5BA2FF" stop-opacity="0.18"/>
+      <stop offset="60%" stop-color="#2A5BC0" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#0C1B3A" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="og-aura-cyan" cx="890" cy="390" r="520" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3DE6DB" stop-opacity="0.34"/>
+      <stop offset="50%" stop-color="#1D8EA3" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#0A1A36" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- App icon gradients (faithful to scripts/make-icon.swift) -->
+    <clipPath id="og-icon-base">
+      <rect x="64" y="64" width="896" height="896" rx="204" ry="204"/>
+    </clipPath>
+    <clipPath id="og-icon-eye">
+      <path d="M 180 512 C 339 256 685 256 844 512 C 685 768 339 768 180 512 Z"/>
+    </clipPath>
+    <clipPath id="og-icon-iris">
+      <circle cx="512" cy="512" r="132"/>
+    </clipPath>
+    <linearGradient id="og-icon-bg" x1="512" y1="960" x2="512" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0E3E5D"/>
+      <stop offset="44%" stop-color="#13224E"/>
+      <stop offset="100%" stop-color="#0B0F2D"/>
+    </linearGradient>
+    <radialGradient id="og-icon-horizon" cx="512" cy="604" r="520" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3DE6DB" stop-opacity="0.44"/>
+      <stop offset="48%" stop-color="#24ADC2" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#145780" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="og-icon-sclera" x1="512" y1="708" x2="512" y2="316" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A3EBF5"/>
+      <stop offset="36%" stop-color="#E0FAFF"/>
+      <stop offset="100%" stop-color="#FAFEFF"/>
+    </linearGradient>
+    <linearGradient id="og-icon-iris-grad" x1="512" y1="644" x2="512" y2="380" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#57F2E6"/>
+      <stop offset="34%" stop-color="#1F9EC7"/>
+      <stop offset="72%" stop-color="#123875"/>
+      <stop offset="100%" stop-color="#0D1A42"/>
+    </linearGradient>
+    <radialGradient id="og-icon-caustic" cx="512" cy="628" r="140" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C7FFF5" stop-opacity="0.95"/>
+      <stop offset="50%" stop-color="#3DE0E0" stop-opacity="0.48"/>
+      <stop offset="100%" stop-color="#1A7AAD" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Break screen preview blurred horizon -->
+    <clipPath id="break-window-clip">
+      <rect x="628" y="78" width="496" height="352" rx="26" ry="26"/>
+    </clipPath>
+    <linearGradient id="preview-sky" x1="876" y1="78" x2="876" y2="430" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#09152E"/>
+      <stop offset="46%" stop-color="#134261"/>
+      <stop offset="68%" stop-color="#34A8AA"/>
+      <stop offset="84%" stop-color="#113A58"/>
+      <stop offset="100%" stop-color="#061024"/>
+    </linearGradient>
+    <radialGradient id="preview-horizon-bloom" cx="876" cy="296" r="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A7FFF3" stop-opacity="0.52"/>
+      <stop offset="45%" stop-color="#35CBCB" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#0D2847" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Glass card fills -->
+    <linearGradient id="glass-card-fill" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+    </linearGradient>
+    <linearGradient id="accent-btn" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#48EFE4"/>
+      <stop offset="100%" stop-color="#22B8C7"/>
+    </linearGradient>
+
+    <filter id="card-shadow" x="-15%" y="-15%" width="130%" height="140%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="16" result="blur"/>
+      <feOffset in="blur" dx="0" dy="14" result="offsetBlur"/>
+      <feFlood flood-color="#020614" flood-opacity="0.48" result="flood"/>
+      <feComposite in="flood" in2="offsetBlur" operator="in" result="shadow"/>
+      <feMerge>
+        <feMergeNode in="shadow"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Canvas background -->
+  <rect width="1200" height="630" fill="url(#og-bg)"/>
+  <rect width="1200" height="630" fill="url(#og-aura-top)"/>
+  <rect width="1200" height="630" fill="url(#og-aura-cyan)"/>
+
+  <!-- Subtle architectural border inset -->
+  <rect x="20" y="20" width="1160" height="590" rx="28" fill="none" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="1"/>
+
+  <!-- Left column: Brand identity & value prop -->
+  <!-- Wink App Icon (86x86 at x=76, y=78) -->
+  <g transform="translate(70, 72) scale(0.092)" filter="url(#card-shadow)">
+    <g clip-path="url(#og-icon-base)">
+      <rect x="64" y="64" width="896" height="896" fill="url(#og-icon-bg)"/>
+      <rect x="64" y="64" width="896" height="896" fill="url(#og-icon-horizon)"/>
+    </g>
+    <g clip-path="url(#og-icon-eye)">
+      <rect x="180" y="256" width="664" height="512" fill="url(#og-icon-sclera)"/>
+      <g clip-path="url(#og-icon-iris)">
+        <rect x="380" y="380" width="264" height="264" fill="url(#og-icon-iris-grad)"/>
+        <rect x="380" y="380" width="264" height="264" fill="url(#og-icon-caustic)"/>
+        <circle cx="512" cy="512" r="60" fill="#0A1433" fill-opacity="0.96"/>
+        <circle cx="559" cy="463" r="19" fill="#FFFFFF" fill-opacity="0.95"/>
+        <circle cx="590" cy="498" r="8" fill="#CCFCFF" fill-opacity="0.70"/>
+      </g>
+      <path d="M 180 512 C 339 256 685 256 844 512 C 685 768 339 768 180 512 Z" fill="none" stroke="#FFFFFF" stroke-opacity="0.70" stroke-width="10"/>
+    </g>
+  </g>
+
+  <!-- Metadata pill beside icon -->
+  <g transform="translate(182, 102)">
+    <rect x="0" y="0" width="222" height="34" rx="17" fill="#FFFFFF" fill-opacity="0.09" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="1"/>
+    <circle cx="18" cy="17" r="4" fill="#3DE6DB"/>
+    <text x="32" y="22" fill="#D9F4FA" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="500">macOS 13+ · Liquid Glass</text>
+  </g>
+
+  <!-- Wordmark -->
+  <text x="76" y="246" fill="#F8FCFF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="74" font-weight="700" letter-spacing="-2">Wink</text>
+
+  <!-- Tagline -->
+  <text x="76" y="304" fill="#E6F6FA" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="32" font-weight="600" letter-spacing="-0.6">A calm, native macOS</text>
+  <text x="76" y="346" fill="#63F0E6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="32" font-weight="600" letter-spacing="-0.6">break reminder.</text>
+
+  <!-- Supporting copy -->
+  <text x="76" y="400" fill="#B2CEDE" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', Arial, sans-serif" font-size="19" font-weight="400">Built with SwiftUI &amp; AppKit. Zero dependencies.</text>
+  <text x="76" y="428" fill="#B2CEDE" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', Arial, sans-serif" font-size="19" font-weight="400">Offline, local-only, and free under MIT.</text>
+
+  <!-- Feature chips -->
+  <g font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="500">
+    <rect x="76" y="468" width="144" height="36" rx="18" fill="url(#glass-card-fill)" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="1"/>
+    <text x="148" y="491" text-anchor="middle" fill="#EDF9FC">20-20-20 Breaks</text>
+
+    <rect x="232" y="468" width="142" height="36" rx="18" fill="url(#glass-card-fill)" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="1"/>
+    <text x="303" y="491" text-anchor="middle" fill="#EDF9FC">Blink &amp; Posture</text>
+
+    <rect x="386" y="468" width="154" height="36" rx="18" fill="url(#glass-card-fill)" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="1"/>
+    <text x="463" y="491" text-anchor="middle" fill="#EDF9FC">Smart Auto-Pause</text>
+  </g>
+
+  <!-- Footer note -->
+  <text x="76" y="556" fill="#7D9FB3" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="400">phucisstupid.github.io/wink · Independent open-source project</text>
+
+  <!-- Right column: Native Break Screen Showcase -->
+  <g filter="url(#card-shadow)">
+    <g clip-path="url(#break-window-clip)">
+      <rect x="628" y="78" width="496" height="352" fill="url(#preview-sky)"/>
+      <rect x="628" y="78" width="496" height="352" fill="url(#preview-horizon-bloom)"/>
+      <!-- Soft blurred distant ridge silhouettes inside break window -->
+      <path d="M 628 310 C 710 278 784 294 876 304 C 966 312 1044 274 1124 298 L 1124 430 L 628 430 Z" fill="#07192E" opacity="0.52"/>
+      <!-- Authentic Wink 58% dark dimming overlay for text contrast -->
+      <rect x="628" y="78" width="496" height="352" fill="#040814" fill-opacity="0.54"/>
+    </g>
+    <!-- Concentric glass frame border -->
+    <rect x="628" y="78" width="496" height="352" rx="26" ry="26" fill="none" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="1.2"/>
+
+    <!-- Break screen content -->
+    <!-- Top time of day clock -->
+    <g transform="translate(843, 110)" opacity="0.92">
+      <circle cx="8" cy="8" r="7" fill="none" stroke="#FFFFFF" stroke-width="1.5"/>
+      <path d="M 8 4.4 L 8 8.3 L 10.6 9.8" fill="none" stroke="#FFFFFF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="22" y="13.5" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', Arial, sans-serif" font-size="16" font-weight="500">10:20</text>
+    </g>
+
+    <!-- Authentic eye break default message & rounded countdown -->
+    <text x="876" y="206" text-anchor="middle" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="28" font-weight="500" letter-spacing="-0.4">Look into the distance</text>
+    <text x="876" y="284" text-anchor="middle" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Rounded', 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="70" font-weight="300" letter-spacing="-1">0:20</text>
+
+    <!-- Frosted glass break action buttons -->
+    <g font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500">
+      <rect x="742" y="324" width="128" height="36" rx="18" fill="url(#glass-card-fill)" stroke="#FFFFFF" stroke-opacity="0.28" stroke-width="1"/>
+      <text x="806" y="347" text-anchor="middle" fill="#FFFFFF">Snooze 5 min</text>
+
+      <rect x="882" y="324" width="126" height="36" rx="18" fill="url(#glass-card-fill)" stroke="#FFFFFF" stroke-opacity="0.28" stroke-width="1"/>
+      <text x="945" y="347" text-anchor="middle" fill="#FFFFFF">Skip Break</text>
+    </g>
+
+    <!-- Authentic double-Escape hint -->
+    <text x="876" y="394" text-anchor="middle" fill="#FFFFFF" fill-opacity="0.76" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', Arial, sans-serif" font-size="13">Press Esc twice to skip</text>
+  </g>
+
+  <!-- Floating Liquid Glass Wellness Card (faithful blink glyph + real prompt) -->
+  <g filter="url(#card-shadow)">
+    <rect x="628" y="454" width="224" height="98" rx="22" fill="url(#glass-card-fill)" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="1.2"/>
+    <text x="650" y="482" fill="#7CEEE6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', Arial, sans-serif" font-size="11" font-weight="600" letter-spacing="0.8">WELLNESS · 1.5S</text>
+    <!-- Faithful Blink glyph from Theme.swift -->
+    <g transform="translate(648, 498) scale(1.12)">
+      <path d="M 2.4 10.6 C 6.4 4.8 17.6 4.8 21.6 10.6 Q 12 16.8 2.4 10.6 Z" fill="#FFFFFF" fill-opacity="0.24"/>
+      <path d="M 2.4 10.5 Q 12 17 21.6 10.5" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M 12 14.3 L 12 17.5 M 7.4 13.3 L 5.9 16.1 M 16.6 13.3 L 18.1 16.1" fill="none" stroke="#FFFFFF" stroke-width="1.7" stroke-linecap="round"/>
+    </g>
+    <text x="686" y="517" fill="#F8FCFF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', Arial, sans-serif" font-size="16" font-weight="500">Blink a few times</text>
+  </g>
+
+  <!-- Floating Liquid Glass Advance Warning Card -->
+  <g filter="url(#card-shadow)">
+    <rect x="868" y="454" width="256" height="98" rx="22" fill="url(#glass-card-fill)" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="1.2"/>
+    <text x="888" y="483" fill="#F8FCFF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', Arial, sans-serif" font-size="15.5" font-weight="600">Eye break in 5s</text>
+    <text x="888" y="502" fill="#B9D4E3" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', Arial, sans-serif" font-size="11.5">Starts after 3 seconds without input.</text>
+    <!-- Mini native control group + prominent Start Now -->
+    <g font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600">
+      <rect x="888" y="514" width="44" height="24" rx="12" fill="#FFFFFF" fill-opacity="0.12" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="1"/>
+      <text x="910" y="530" text-anchor="middle" fill="#E6F5FA">+1m</text>
+
+      <rect x="938" y="514" width="44" height="24" rx="12" fill="#FFFFFF" fill-opacity="0.12" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="1"/>
+      <text x="960" y="530" text-anchor="middle" fill="#E6F5FA">+5m</text>
+
+      <rect x="990" y="514" width="114" height="24" rx="12" fill="url(#accent-btn)"/>
+      <text x="1047" y="530" text-anchor="middle" fill="#061926">Start Now</text>
+    </g>
+  </g>
+</svg>

@@ -1,0 +1,18 @@
+{
+  "name": "Wink",
+  "short_name": "Wink",
+  "description": "A native, open-source macOS menu bar break reminder built with SwiftUI and AppKit.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "browser",
+  "theme_color": "#0E3F5D",
+  "background_color": "#0B0F2D",
+  "icons": [
+    {
+      "src": "./assets/wink-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}
