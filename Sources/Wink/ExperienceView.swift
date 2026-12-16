@@ -280,18 +280,22 @@ private struct BreakImageBlurControl: View {
             HStack {
                 Text("None").font(.caption).foregroundStyle(.secondary)
                     .accessibilityHidden(true)
-                Slider(value: model.settingsBinding(\.breakImageBlurRadius), in: 0...80)
-                    .accessibilityLabel("Image blur")
-                    .accessibilityValue(
-                        blurRadius == 0
-                            ? "None"
-                            : "\(blurRadius.formatted(.number.precision(.fractionLength(0)))) points"
-                    )
+                Slider(
+                    value: model.settingsBinding(\.breakImageBlurRadius), in: 0...80,
+                    onEditingChanged: { model.setSliderEditing($0) }
+                )
+                .accessibilityLabel("Image blur")
+                .accessibilityValue(
+                    blurRadius == 0
+                        ? "None"
+                        : "\(blurRadius.formatted(.number.precision(.fractionLength(0)))) points"
+                )
                 Text("Strong").font(.caption).foregroundStyle(.secondary)
                     .accessibilityHidden(true)
             }
             .frame(maxWidth: 220)
         }
         .accessibilityElement(children: .contain)
+        .onDisappear { model.setSliderEditing(false) }
     }
 }

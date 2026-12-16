@@ -1987,6 +1987,7 @@ final class AppModel: ObservableObject {
             ("ScreenTimeTracker persistence and pruning", screenTimeTrackerSmokeCheck()),
             ("Break widget snapshot state", breakWidgetSnapshotSmokeCheck()),
             ("Break widget publisher", BreakWidgetPublisher.smokeCheck()),
+            ("Break shortcut runner", BreakShortcutRunner.smokeCheck()),
             ("Calendar pause monitor", CalendarPauseMonitor.smokeCheck()),
             (
                 "AppleScript commands",
@@ -4673,6 +4674,33 @@ final class AppModel: ObservableObject {
         model.stop()
         let websiteSeconds = model.screenTime.log.day(containing: domainNow, calendar: calendar).websites["example.com"]
         guard model.wasIdleBeyondScreenTime, abs((websiteSeconds ?? 0) - 5) < 0.01 else { return false }
+
+        // Delayed idle sample (115-125s -> [t-10, t-5]) with tab opened at idle second 119 (t-6)
+        // credits only 1s to the website while preserving 5s total and app screen time.
+        syntheticNow = domainNow.addingTimeInterval(-10)
+        syntheticIdle = 115
+        model.clearHistory()
+        model.engine = BreakEngine(settings: model.settings, now: syntheticNow)
+        model.begin()
+        guard
+            (try? BrowserBridgeFiles.write(
+                BrowserDomainReport(
+                    date: domainNow, hostname: "partial.example", changedAt: domainNow.addingTimeInterval(-6)),
+                at: report)) != nil,
+            (try? FileManager.default.setAttributes([.modificationDate: domainNow], ofItemAtPath: report.path)) != nil
+        else { return false }
+        syntheticNow = domainNow
+        syntheticIdle = 125
+        syntheticUptime += 10
+        model.flushPreTransitionElapsed(
+            now: domainNow, idle: 125,
+            appOverride: (SupportedBrowser.chrome.bundleIdentifier, "Google Chrome"))
+        model.stop()
+        let partialDay = model.screenTime.log.day(containing: domainNow, calendar: calendar)
+        guard abs(partialDay.total - 5) < 0.01,
+            abs((partialDay.applications[SupportedBrowser.chrome.bundleIdentifier]?.seconds ?? 0) - 5) < 0.01,
+            abs((partialDay.websites["partial.example"] ?? 0) - 1) < 0.01
+        else { return false }
         model.settings.browser.tracksDomains = false
 
         // 12. Slider edits persist immediately and leave the pending focus interval intact.

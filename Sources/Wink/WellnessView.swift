@@ -100,7 +100,10 @@ private struct WellnessVolumeRow: View {
         let _ = volumeObserver.state
         VolumePreference(
             title: "Sound volume", accessibilityLabel: "Wellness reminder volume",
-            value: model.settingsBinding(\.wellnessPresentation.volume))
+            value: model.settingsBinding(\.wellnessPresentation.volume),
+            onEditingChanged: { model.setSliderEditing($0) }
+        )
+        .onDisappear { model.setSliderEditing(false) }
     }
 }
 

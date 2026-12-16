@@ -175,6 +175,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     func endDashboardEditing() {
         NotificationCenter.default.post(name: .winkCommitDashboardEditing, object: nil)
+        model?.setSliderEditing(false)
         dashboard?.endFieldEditing()
     }
 

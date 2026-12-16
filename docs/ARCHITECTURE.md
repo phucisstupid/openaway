@@ -13,7 +13,9 @@ resting, and paused.
 
 The engine accepts an explicit date for every transition. Active timers use a
 deadline, rather than subtracting one second for each callback. A late callback
-therefore updates the countdown accurately. Pausing stores the remaining duration
+therefore updates the countdown accurately, and backward wall-clock steps rebase
+active non-strict deadlines to preserve remaining time rather than freezing or
+inflating warnings. Pausing stores the remaining duration
 and suspended phase. Completion starts the next focus interval at the observed time,
 so a delayed callback never creates a burst of missed breaks.
 
@@ -40,7 +42,8 @@ of windows, system idle time, sound, or persistence.
 `AppModel` runs on the main actor with an adaptive one-shot scheduler on the main
 run loop's `.common` mode:
 
-- **0 Hz deep sleep** while stopped, manually paused indefinitely, screen-locked
+- **0 Hz deep sleep** while stopped, manually paused indefinitely (including
+  when idle pause and reset-after-idle are enabled), screen-locked
   (evaluating idle-reset duration on unlock), or sleeping.
 - **Full evaluations** during focus run at the earliest upcoming boundary
   (warning deadline, work-hours transition via `WorkSchedule.nextTransitionDate`,
@@ -70,9 +73,11 @@ time even when a meeting or screen lock takes priority. System and display sleep
 also count as away when idle pausing is enabled. An interrupted break resumes
 with its remaining time.
 
-Changing only image blur, break volume, or wellness volume saves the settings
-immediately. Slider movement leaves the pending activity interval and scheduled
-wake time intact.
+Changing only image blur, break volume, or wellness volume skips scheduling and
+activity flushes, leaving the pending activity interval and scheduled wake time
+intact. Direct preference changes persist immediately; continuous interactive
+slider drags coalesce `UserDefaults` writes and flush synchronously when
+dragging ends, Settings closes, a non-slider setting changes, or the app stops.
 
 With idle pausing and restart on return enabled, the default minimum of zero
 also recognizes a natural eye break. If there has already been a full eye
@@ -118,7 +123,9 @@ to 2 hours. General also offers a timer restart.
 Snoozing extends the displayed countdown, including a plan whose warning has
 yet to appear. A manual focus pause also allows snoozing the next planned break,
 whether before or during its warning, without letting earlier pause time expire it
-on resume. Extending a previously snoozed break during a pause uses the same rule.
+on resume while preserving total pause duration for the five-minute wellness reset
+and one-minute focus grace period. Extending a previously snoozed break during a
+pause uses the same rule.
 Snoozing during a break records the time already spent as
 incomplete and retries the original type, full duration, and message after
 a fresh warning. A pause keeps a future retry and discards one whose deadline
@@ -129,8 +136,10 @@ switch and daily allowance cover both regular and planned breaks, including
 during the warning. Skipping a plan before its warning preserves the current focus deadline.
 Ending a break already in progress does not spend an advance skip. Zero limits
 display as Unlimited. Turning reminders off in General clears a manual focus
-pause and persists across launches. The
-menu still offers a one-off eye break while reminders are off.
+pause, ends any suspended paused break instead of resuming its overlay, and
+persists across launches. The
+menu still offers a one-off eye break while reminders are off, and completing a
+paused one-off break while stopped clears manual pause state.
 
 Wink receives local Apple events through Cocoa Scripting. Its AppleScript
 dictionary declares `turn reminders on`, `turn reminders off`, `restart routine`,
@@ -152,7 +161,9 @@ current/previous foreground application (`FrontmostAppCache`) and display geomet
 (`DisplayBoundsCache`) from workspace activation, termination, display, and Space
 notifications to avoid repeated LaunchServices XPC and Quartz queries on timer ticks.
 The model receives a media update only when meeting or video activity changes
-or the meeting pause reason changes.
+or the meeting pause reason changes; audio-output listeners and snapshots filter
+to meeting, browser, video, and WebKit bundles while microphone input remains
+monitored across all processes.
 On macOS 14.2 and later, a failed process listener or property read arms one
 shared two-second retry timer on the media queue. Retries refresh missing signals
 and leave healthy subscriptions in place. Recovery or teardown cancels the timer.
@@ -178,9 +189,10 @@ The Wink Breaks Focus filter pauses breaks for an individual macOS Focus.
 Automation can also require a Focus that explicitly enables breaks before running
 the timer. `AppModel` reloads Focus filter state on launch, activation, wake or
 unlock, periodic refreshes, and live `FocusPauseIntent.onChange` callbacks.
-Periodic Focus checks stop during a manual pause or while reminders are off.
-Wink requests a fresh value when the pause ends or reminders resume. If a
-request is already running, Wink schedules one follow-up refresh.
+Periodic Focus checks stop during sleep, screen lock, a manual pause, or while
+reminders are off. Wink requests a fresh value when the pause ends or reminders
+resume, coalescing rapid back-to-back reloads and scheduling at most one
+follow-up refresh when a request is already in flight.
 Full Xcode builds embed App Intents metadata in the app bundle. A Command Line
 Tools build can use the timer without that metadata and hides the Focus section
 in Automation settings. The optional delay after an activity-based pause applies when
@@ -239,8 +251,10 @@ focus and the advance warning while recent input activity is present, and pauses
 during previews, breaks, automatic or manual pauses, and when reminders are off.
 If a sample crosses 120 seconds of inactivity, only the portion ending at that
 cutoff counts, even when the callback arrives after midnight. Wink checks
-browser report freshness at the time of the callback and excludes a tab
-opened after the cutoff from that interval. The first sample
+browser report freshness at the time of the callback and attributes website time
+only for the overlap between `changedAt` and the eligible recording interval
+(preserving full total and application screen time while excluding tabs opened
+at or after the cutoff). The first sample
 on return never fills in time spent away.
 App names and durations are collected only when explicitly enabled, with
 `FrontmostAppCache` attributing elapsed time to the outgoing app on application
@@ -275,8 +289,11 @@ every display, the display under the pointer when the break starts, or a specifi
 display identified by its system UUID. A disconnected display falls back to the
 active display. Pointer lookup checks shared display boundaries before falling
 back to inclusive outer edges. Opening settings dismisses a preview. A real
-break keeps focus if it covers the dashboard or every display. Overlay windows
-join Spaces and support native full-screen apps.
+break keeps focus if it covers every display or intersects the resolved
+dashboard frame (using the existing window frame, validated saved frame, or
+default centered frame on the active screen when the dashboard has not yet been
+created), allowing Settings on another display during a single-display break.
+Overlay windows join Spaces and support native full-screen apps.
 Two distinct Escape presses within two seconds skip a regular break from a focused break
 window. In-window buttons also provide Skip and Snooze when available.
 If a break is held after its countdown, End Break confirms the completed rest
@@ -370,13 +387,14 @@ It does not read system wallpaper or capture the screen.
 The native image picker validates images with AppKit and atomically saves a local
 copy in the app's Application Support directory. The settings store its path and
 original name. `AppModel` decodes the saved image lazily on demand using
-`CGImageSourceCreateThumbnailAtIndex` bounded to the largest display's pixel
-dimensions (preserving EXIF orientation and raw bytes on disk without upscaling),
-pre-warms it asynchronously during the five-second warning, evicts the cached
+`CGImageSourceCreateThumbnailAtIndex` bounded to 600 pixels while only Settings
+is open and upgrading to the largest display's pixel dimensions for previews,
+breaks, and five-second warning pre-warms (preserving EXIF orientation and raw
+bytes on disk without upscaling), evicts the cached
 bitmap when idle after Settings closes and no overlay is active, and reloads it
 when Settings reopens or deminiaturizes. `BreakBackgroundView` fills
 each break overlay's display, dims pictures for text contrast, skips the GPU blur
-pass when the blur radius is zero, and caches a 600-pixel downscaled thumbnail
+pass when the blur radius is zero, and reuses the 600-pixel thumbnail directly
 for the compact General preview (freed when Settings closes). The native image
 smoke check uses the same renderer. Missing pictures fall back to desktop blur.
 Removing a picture or resetting settings clears the cached image and local copy.
@@ -459,12 +477,12 @@ its content in the full detail pane. General and Activity use the system scroll
 indicator. Reset to Defaults is the final option in General and preserves break history.
 Liquid Glass uses the system glassEffect/button APIs on macOS 26+, with native
 material/control fallbacks. Surface styles, `ModelSliceObserver`, and the
-`.equatable()` `BreakBackgroundView` renderer live in `Theme.swift`. SwiftUI
-views subscribe only to their relevant `Equatable` slices of `AppModel` via
-`ModelSliceObserver` (coalesced onto `.common`-mode run-loop turns) so
-non-countdown tabs, Swift Charts (`InsightsStore`), and full-screen break
-backgrounds do not re-evaluate at 1 Hz; live countdown updates are isolated to
-tiny leaf views (`FocusCountdownHeader`, `BreakCountdownLeaf`,
+`.equatable()` `BreakBackgroundView` renderer live in `Theme.swift`. SwiftUI views subscribe only to their relevant `Equatable` slices of `AppModel`
+via `ModelSliceObserver` backed by a single shared `.common`-mode run-loop
+broadcaster per `AppModel` so non-countdown tabs, Swift Charts (`InsightsStore`),
+and full-screen break backgrounds do not re-evaluate at 1 Hz; continuous blur
+and volume sliders are isolated in dedicated leaf views alongside live countdown
+leaf views (`FocusCountdownHeader`, `BreakCountdownLeaf`,
 `BreakEscapeHintLeaf`, and the synchronous `HeadsUpLeaf` during the five-second
 warning so `AppDelegate.sizeReminderPanel` always measures current text).
 `InsightsStore` memoizes 7-day chart totals, recent breaks, and ranked usage
@@ -491,9 +509,11 @@ opens General. [Apple documents WidgetKit placement on Mac](https://developer.ap
 Wink writes the widget's state and absolute countdown deadline (clearing the
 deadline for statuses where `showsCountdown` is false) to one local
 JSON file when those values change. The widget and menu use the planned time
-when a planned break takes priority over the focus timer. `BreakWidgetPublisher`
-retries failed writes after 2, 4, 8, and 16 seconds. A new phase writes
-immediately, and quitting cancels pending retries. WidgetKit draws the countdown
+when a planned break takes priority over the focus timer. `BreakWidgetPublisher` retries identical failed writes after 2, 4, 8, and 16
+seconds and stops disk I/O once exhausted; a distinct snapshot (such as a new
+countdown deadline from snoozing or restarting, or a phase transition) gets a
+fresh recovery attempt and bounded retry budget, and quitting cancels pending
+retries. WidgetKit draws the countdown
 dynamically. The widget requests a refresh at the deadline or in an hour,
 whichever comes first. An elapsed timeline entry asks the user
 to open the timer until fresh state arrives. The extension is sandboxed, can read only the shared snapshot outside its
@@ -539,12 +559,17 @@ of the active tab in a focused regular browser window (falling back to
 with a `changedAt` timestamp so multiple profiles resolve to the latest focused
 change. Wink matches the report
 to the current foreground browser and aggregates eligible focused time per domain.
-After a directory change, Wink indexes report files for all browsers in one pass,
-sharing the scan with periodic cleanup. It decodes reports only for the requested
-browser and rechecks the three-second freshness limit on every lookup.
+After a directory change, Wink scans report files in one POSIX
+`fdopendir`/`readdir` pass shared with periodic cleanup, caching decoded reports
+by file inode, modification time, and size so Wink's own state writes do not
+force redundant decodes. It decodes reports only for the requested
+browser, rechecks the three-second freshness limit on every lookup, and opens
+directory watchers with `O_CLOEXEC`.
 Closing tabs and windows are excluded from active-domain lookups. Reads of
-reports, host manifests, and wrappers are size-limited and reject symbolic
-links and nonregular files.
+reports, host manifests, and wrappers use direct bounded POSIX I/O and reject
+symbolic links and nonregular files. `BrowserNativeHost` forwards refreshed
+leases whenever `expiresAt` changes so the extension never expires early while
+Wink's heartbeat is current.
 It stores no URLs, paths, page titles, or page content. Website totals follow the
 same retention and confirmed history deletion as other Activity data.
 

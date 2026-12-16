@@ -132,6 +132,9 @@ private struct BreakSoundVolumeRow: View {
         let _ = volumeObserver.state
         VolumePreference(
             title: "Volume", accessibilityLabel: "Break sounds volume",
-            value: model.settingsBinding(\.breakSounds.volume))
+            value: model.settingsBinding(\.breakSounds.volume),
+            onEditingChanged: { model.setSliderEditing($0) }
+        )
+        .onDisappear { model.setSliderEditing(false) }
     }
 }
