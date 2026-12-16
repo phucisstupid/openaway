@@ -173,6 +173,47 @@ private final class DisplayBoundsCache {
     }
 }
 
+private enum MediaBundleClassifier {
+    static let browsers = [
+        "com.apple.Safari", "com.apple.SafariTechnologyPreview", "com.google.Chrome",
+        "org.chromium.Chromium", "org.mozilla.firefox", "com.microsoft.edgemac",
+        "com.brave.Browser", "company.thebrowser.Browser", "com.operasoftware.Opera",
+        "net.imput.helium",
+    ]
+    static let videoApps = [
+        "com.apple.TV", "com.apple.QuickTimePlayerX", "org.videolan.vlc", "com.colliderli.iina",
+    ]
+    static let meetingApps = [
+        "us.zoom.xos", "com.microsoft.teams", "com.microsoft.teams2", "com.apple.FaceTime",
+        "com.cisco.webexmeetingsapp", "com.webex.meetingmanager", "com.tinyspeck.slackmacgap",
+        "com.hnc.Discord",
+    ]
+
+    static func matchesPrefix(_ bundleID: String, target: String) -> Bool {
+        let idBytes = bundleID.utf8
+        let targetBytes = target.utf8
+        guard idBytes.count >= targetBytes.count, idBytes.starts(with: targetBytes) else { return false }
+        return idBytes.count == targetBytes.count
+            || idBytes[idBytes.index(idBytes.startIndex, offsetBy: targetBytes.count)] == 0x2E
+    }
+
+    static func matches(_ bundleID: String, apps: [String]) -> Bool {
+        apps.contains { matchesPrefix(bundleID, target: $0) }
+    }
+
+    static func isRelevantOutput(_ bundleID: String, meetings: Bool, video: Bool) -> Bool {
+        if meetings && matches(bundleID, apps: meetingApps) { return true }
+        if video {
+            if bundleID.hasPrefix("com.apple.WebKit.") || matches(bundleID, apps: browsers)
+                || matches(bundleID, apps: videoApps)
+            {
+                return true
+            }
+        }
+        return false
+    }
+}
+
 private struct MediaSnapshot: Equatable, Sendable {
     var microphoneRunning = false
     var cameraRunning = false
@@ -323,20 +364,22 @@ private final class MediaSensor: @unchecked Sendable {
             guard desired != next else { return (false, false, configGeneration) }
             let wasActive = desired.active
             let wasMeetings = desired.meetings
+            let wasVideo = desired.video
             desired = next
             configGeneration &+= 1
             if !next.active {
                 currentSnapshot = MediaSnapshot()
             }
-            let shouldRefresh = next.active && (!wasActive || (next.meetings && !wasMeetings))
+            let shouldRefresh =
+                next.active && (!wasActive || (next.meetings && !wasMeetings) || (next.video && !wasVideo))
             return (true, shouldRefresh, configGeneration)
         }
         guard changed else { return }
 
-        // Synchronously seed the snapshot when transitioning active (or enabling meetings) so
+        // Synchronously seed the snapshot when transitioning active (or enabling meetings/video) so
         // unlock/wake/resume does not momentarily see an empty snapshot and spuriously unpause.
         if needsSyncRefresh {
-            let fresh = Self.readSnapshot(meetings: next.meetings)
+            let fresh = Self.readSnapshot(meetings: next.meetings, video: next.video)
             lock.withLock {
                 if configGeneration == generation && desired.active {
                     currentSnapshot = fresh
@@ -517,16 +560,24 @@ private final class MediaSensor: @unchecked Sendable {
         return CMIOObjectGetPropertyData(device, &address, 0, nil, size, &used, &value) == noErr && value != 0
     }
 
-    private static func readSnapshot(meetings: Bool) -> MediaSnapshot {
+    private static func readSnapshot(meetings: Bool, video: Bool) -> MediaSnapshot {
         var snapshot = MediaSnapshot()
         if #available(macOS 14.2, *), let processes = audioProcesses() {
             snapshot.usesProcessList = true
             for process in processes {
-                if meetings && readUInt32(process, kAudioProcessPropertyIsRunningInput) == 1 {
+                if meetings && !snapshot.microphoneRunning
+                    && readUInt32(process, kAudioProcessPropertyIsRunning) == 0
+                {
+                    continue
+                }
+                if meetings && !snapshot.microphoneRunning
+                    && readUInt32(process, kAudioProcessPropertyIsRunningInput) == 1
+                {
                     snapshot.microphoneRunning = true
                 }
                 if readUInt32(process, kAudioProcessPropertyIsRunningOutput) == 1,
-                    let bundleID = bundleID(for: process)
+                    let bundleID = bundleID(for: process),
+                    MediaBundleClassifier.isRelevantOutput(bundleID, meetings: meetings, video: video)
                 {
                     snapshot.outputBundleIDs.insert(bundleID)
                 }
@@ -538,7 +589,7 @@ private final class MediaSensor: @unchecked Sendable {
             }
             snapshot.fallbackOutputRunning = defaultDeviceRunning(kAudioHardwarePropertyDefaultOutputDevice)
         }
-        if meetings, let cameras = cmioInputDevices() {
+        if meetings, !snapshot.microphoneRunning, let cameras = cmioInputDevices() {
             snapshot.cameraRunning = cameras.contains(where: isCameraRunning)
         }
         return snapshot
@@ -558,13 +609,14 @@ private final class MediaSensor: @unchecked Sendable {
         }
         let wasActive = queueState.active
         let wasMeetings = queueState.meetings
+        let wasVideo = queueState.video
         queueState.active = true
         queueState.meetings = target.meetings
         queueState.video = target.video
 
         if !wasActive {
             startAudio()
-        } else if queueState.usesProcessList, wasMeetings != target.meetings {
+        } else if queueState.usesProcessList, wasMeetings != target.meetings || wasVideo != target.video {
             if #available(macOS 14.2, *) {
                 syncProcesses()
             }
@@ -614,12 +666,13 @@ private final class MediaSensor: @unchecked Sendable {
                 }
             )
             if let listID {
-                systemAudioListeners.append((kAudioHardwarePropertyProcessObjectList, listID))
                 if let processes = Self.audioProcesses() {
+                    systemAudioListeners.append((kAudioHardwarePropertyProcessObjectList, listID))
                     queueState.usesProcessList = true
                     syncProcesses(processes)
                     return
                 }
+                removeAudioListener(object: system, selector: kAudioHardwarePropertyProcessObjectList, id: listID)
             }
         }
 
@@ -698,14 +751,22 @@ private final class MediaSensor: @unchecked Sendable {
                     if selector == kAudioProcessPropertyIsRunningInput {
                         guard entry.input.running != running else { return }
                         entry.input.running = running
+                        self.processMap[process] = entry
+                        self.publish()
                     } else {
                         let oldBundle = entry.bundleID
                         if running == true && oldBundle == nil { entry.bundleID = Self.bundleID(for: process) }
                         guard entry.output.running != running || oldBundle != entry.bundleID else { return }
                         entry.output.running = running
+                        self.processMap[process] = entry
+                        // Skip main-actor publication for unrelated audio apps (e.g. Music, system sounds).
+                        if let bundleID = entry.bundleID,
+                            MediaBundleClassifier.isRelevantOutput(
+                                bundleID, meetings: self.queueState.meetings, video: self.queueState.video)
+                        {
+                            self.publish()
+                        }
                     }
-                    self.processMap[process] = entry
-                    self.publish()
                 }
             }, read: { Self.readUInt32(process, selector) })
     }
@@ -728,10 +789,25 @@ private final class MediaSensor: @unchecked Sendable {
         var needsRetry = false
         for process in processes {
             var entry = processMap[process] ?? ProcessEntry()
+            if entry.bundleID == nil {
+                entry.bundleID = Self.bundleID(for: process)
+            }
+            // Subscribe output listeners only for processes that can match a meeting/video/browser rule
+            // (or whose bundle ID has not resolved yet). Microphone input stays monitored for all processes.
+            let wantsOutput =
+                entry.bundleID.map {
+                    MediaBundleClassifier.isRelevantOutput($0, meetings: queueState.meetings, video: queueState.video)
+                } ?? true
             let updateInput =
                 queueState.meetings
                 ? entry.input.needsRetry : entry.input.listenerID != nil || entry.input.running != nil
-            guard updateInput || entry.output.needsRetry else { continue }
+            let updateOutput =
+                wantsOutput
+                ? entry.output.needsRetry : entry.output.listenerID != nil || entry.output.running != nil
+            guard updateInput || updateOutput else {
+                if processMap[process] == nil { processMap[process] = entry }
+                continue
+            }
             if queueState.meetings {
                 refreshSignal(&entry.input, process: process, selector: kAudioProcessPropertyIsRunningInput)
             } else {
@@ -739,11 +815,17 @@ private final class MediaSensor: @unchecked Sendable {
                     object: process, selector: kAudioProcessPropertyIsRunningInput, id: entry.input.listenerID)
                 entry.input = ProcessSignal()
             }
-            refreshSignal(&entry.output, process: process, selector: kAudioProcessPropertyIsRunningOutput)
-            if entry.output.running == true && entry.bundleID == nil {
-                entry.bundleID = Self.bundleID(for: process)
+            if wantsOutput {
+                refreshSignal(&entry.output, process: process, selector: kAudioProcessPropertyIsRunningOutput)
+                if entry.output.running == true && entry.bundleID == nil {
+                    entry.bundleID = Self.bundleID(for: process)
+                }
+            } else {
+                removeAudioListener(
+                    object: process, selector: kAudioProcessPropertyIsRunningOutput, id: entry.output.listenerID)
+                entry.output = ProcessSignal()
             }
-            if entry.output.needsRetry || (queueState.meetings && entry.input.needsRetry) {
+            if (wantsOutput && entry.output.needsRetry) || (queueState.meetings && entry.input.needsRetry) {
                 needsRetry = true
             }
             processMap[process] = entry
@@ -861,7 +943,10 @@ private final class MediaSensor: @unchecked Sendable {
                     if queueState.meetings && entry.input.running == true {
                         next.microphoneRunning = true
                     }
-                    if entry.output.running == true, let bundleID = entry.bundleID {
+                    if entry.output.running == true, let bundleID = entry.bundleID,
+                        MediaBundleClassifier.isRelevantOutput(
+                            bundleID, meetings: queueState.meetings, video: queueState.video)
+                    {
                         next.outputBundleIDs.insert(bundleID)
                     }
                 }
@@ -1063,20 +1148,9 @@ final class ActivityMonitor {
     private let sensor = MediaSensor()
     nonisolated(unsafe) private var spaceObserverToken: NSObjectProtocol?
 
-    private static let browsers = [
-        "com.apple.Safari", "com.apple.SafariTechnologyPreview", "com.google.Chrome",
-        "org.chromium.Chromium", "org.mozilla.firefox", "com.microsoft.edgemac",
-        "com.brave.Browser", "company.thebrowser.Browser", "com.operasoftware.Opera",
-        "net.imput.helium",
-    ]
-    private static let videoApps = [
-        "com.apple.TV", "com.apple.QuickTimePlayerX", "org.videolan.vlc", "com.colliderli.iina",
-    ]
-    private static let meetingApps = [
-        "us.zoom.xos", "com.microsoft.teams", "com.microsoft.teams2", "com.apple.FaceTime",
-        "com.cisco.webexmeetingsapp", "com.webex.meetingmanager", "com.tinyspeck.slackmacgap",
-        "com.hnc.Discord",
-    ]
+    private static let browsers = MediaBundleClassifier.browsers
+    private static let videoApps = MediaBundleClassifier.videoApps
+    private static let meetingApps = MediaBundleClassifier.meetingApps
 
     init() {
         sensor.setHandler { [weak self] snapshot in
@@ -1404,8 +1478,11 @@ final class ActivityMonitor {
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
+                    let hadCache = self.fullscreenCache != nil
                     self.fullscreenCache = nil
-                    self.onChange?()
+                    if hadCache && self.isMonitoringActive {
+                        self.onChange?()
+                    }
                 }
             }
         }
@@ -1433,15 +1510,11 @@ final class ActivityMonitor {
     }
 
     private static func matchesPrefix(_ bundleID: String, target: String) -> Bool {
-        let idBytes = bundleID.utf8
-        let targetBytes = target.utf8
-        guard idBytes.count >= targetBytes.count, idBytes.starts(with: targetBytes) else { return false }
-        return idBytes.count == targetBytes.count
-            || idBytes[idBytes.index(idBytes.startIndex, offsetBy: targetBytes.count)] == 0x2E
+        MediaBundleClassifier.matchesPrefix(bundleID, target: target)
     }
 
     private static func matches(_ bundleID: String, apps: [String]) -> Bool {
-        apps.contains { matchesPrefix(bundleID, target: $0) }
+        MediaBundleClassifier.matches(bundleID, apps: apps)
     }
 
     static func smokeCheck() -> Bool {
@@ -1530,6 +1603,11 @@ final class ActivityMonitor {
             && matches("com.google.Chrome.helper", apps: browsers)
             && !matches("com.google.ChromeOther", apps: browsers)
             && matches("us.zoom.xos", apps: meetingApps)
+            && !MediaBundleClassifier.isRelevantOutput("com.apple.Music", meetings: true, video: true)
+            && MediaBundleClassifier.isRelevantOutput("us.zoom.xos", meetings: true, video: false)
+            && !MediaBundleClassifier.isRelevantOutput("us.zoom.xos", meetings: false, video: true)
+            && MediaBundleClassifier.isRelevantOutput("com.apple.WebKit.GPU", meetings: false, video: true)
+            && MediaBundleClassifier.isRelevantOutput("org.videolan.vlc", meetings: false, video: true)
             && coversDisplay(
                 CGRect(x: -1920, y: 60, width: 1920, height: 1080),
                 display: CGRect(x: -1920, y: 60, width: 1920, height: 1080))

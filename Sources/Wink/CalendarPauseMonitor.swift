@@ -6,7 +6,7 @@ struct PauseCalendar: Identifiable, Sendable {
     let name: String
 }
 
-private struct CalendarBusyTime: Sendable {
+private struct CalendarBusyTime: Equatable, Sendable {
     let start: Date
     let end: Date
     let calendarID: String
@@ -154,6 +154,7 @@ final class CalendarPauseMonitor {
     private var windowEnd: Date?
     private var needsRefresh = false
     private var refreshTask: Task<Void, Never>?
+    private var fetchGeneration: UInt64 = 0
     private var isActive = false
     nonisolated(unsafe) private var observerTokens: [NSObjectProtocol] = []
 
@@ -230,6 +231,7 @@ final class CalendarPauseMonitor {
     }
 
     func invalidateCache() {
+        fetchGeneration &+= 1
         refreshTask?.cancel()
         refreshTask = nil
         windowStart = nil
@@ -243,6 +245,7 @@ final class CalendarPauseMonitor {
                 isActive || refreshTask != nil || !currentBusyTimes.isEmpty || windowStart != nil
                 || windowEnd != nil || needsRefresh || !observerTokens.isEmpty
             if hadState {
+                fetchGeneration &+= 1
                 refreshTask?.cancel()
                 refreshTask = nil
                 currentBusyTimes.removeAll()
@@ -257,6 +260,7 @@ final class CalendarPauseMonitor {
             }
         } else {
             guard isActive || refreshTask != nil || !observerTokens.isEmpty else { return }
+            fetchGeneration &+= 1
             refreshTask?.cancel()
             refreshTask = nil
             isActive = false
@@ -289,6 +293,7 @@ final class CalendarPauseMonitor {
 
     private func invalidateAndReload() {
         guard isActive else { return }
+        fetchGeneration &+= 1
         refreshTask?.cancel()
         refreshTask = nil
         windowStart = nil
@@ -303,21 +308,28 @@ final class CalendarPauseMonitor {
     }
 
     private func fetch(at now: Date) {
+        fetchGeneration &+= 1
+        let generation = fetchGeneration
         let releaseEpoch = CalendarPauseData.shared.claimStoreUse()
         refreshTask = Task { [weak self] in
             guard let result = await CalendarPauseData.shared.busyWindow(around: now, releaseEpoch: releaseEpoch) else {
-                if let self, !Task.isCancelled {
+                if let self, !Task.isCancelled, self.fetchGeneration == generation {
                     self.refreshTask = nil
                 }
                 return
             }
-            guard !Task.isCancelled, let self, self.isActive else { return }
+            guard !Task.isCancelled, let self, self.isActive, self.fetchGeneration == generation else { return }
+            let previousBusyTimes = self.currentBusyTimes
+            let previousWindowEnd = self.windowEnd
             self.currentBusyTimes = result.times
             self.windowStart = now
             self.windowEnd = result.end
             self.needsRefresh = false
             self.refreshTask = nil
-            self.onChange?()
+            let hadValidWindow = previousWindowEnd.map { $0 > now } ?? false
+            if previousBusyTimes != result.times || !hadValidWindow {
+                self.onChange?()
+            }
         }
     }
 
