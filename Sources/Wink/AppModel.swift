@@ -2,6 +2,7 @@ import AppKit
 import Carbon
 import Combine
 import CoreGraphics
+import ImageIO
 import ServiceManagement
 import SwiftUI
 import UniformTypeIdentifiers
@@ -41,15 +42,39 @@ enum ReminderKind: Equatable {
     }
 }
 struct TimerStatus {
+    enum DetailSpec {
+        case none
+        case text(String)
+        case pausedRemaining(Int)
+        case scheduled(duration: Int, at: Date?)
+    }
     let title, symbol: String
-    var seconds: Int?, detail: String?, scheduledDate: Date?
+    var seconds: Int?, scheduledDate: Date?
+    private let detailSpec: DetailSpec
+    init(
+        title: String, symbol: String, seconds: Int? = nil, detail: DetailSpec = .none, scheduledDate: Date? = nil
+    ) {
+        (self.title, self.symbol, self.seconds, self.detailSpec, self.scheduledDate) = (
+            title, symbol, seconds, detail, scheduledDate
+        )
+    }
+    var detail: String? {
+        switch detailSpec {
+        case .none: nil
+        case .text(let s): s
+        case .pausedRemaining(let r): "\(spokenDuration(r)) left on the timer"
+        case .scheduled(let dur, let at): "\(spokenDuration(dur))\(at.map { " at \(hm($0))" } ?? "")"
+        }
+    }
     var summary: String { seconds.map { "\(title) in \(timeString($0))" } ?? title }
     var spokenSummary: String { seconds.map { "\(title) in \(spokenDuration($0))" } ?? title }
 }
 func timeString(_ s: Int) -> String {
     let t = max(0, s)
-    return t >= 3600
-        ? .init(format: "%d:%02d:%02d", t / 3600, t / 60 % 60, t % 60) : .init(format: "%d:%02d", t / 60, t % 60)
+    let (h, m, sec) = (t / 3600, t / 60 % 60, t % 60)
+    let ss = sec < 10 ? "0\(sec)" : "\(sec)"
+    if h > 0 { return "\(h):\(m < 10 ? "0\(m)" : "\(m)"):\(ss)" }
+    return "\(m):\(ss)"
 }
 func spokenDuration(_ s: Int) -> String {
     Duration.seconds(s).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .wide))
@@ -87,8 +112,61 @@ private func dt(_ a: Date, _ b: Date) -> Double { a.timeIntervalSince(b) }
 private func cl(_ x: Int, _ a: Int, _ b: Int) -> Int { min(max(a, x), b) }
 private func wr(_ d: Data, _ u: URL) throws { try d.write(to: u, options: .atomic) }
 private func dec<T: Decodable>(_ d: Data?) -> T? { d.flatMap { try? jd.decode(T.self, from: $0) } }
-private func hm(_ d: Date) -> String { d.formatted(.dateTime.hour().minute()) }
-private func im(_ p: String?) -> NSImage? { p.flatMap(NSImage.init(contentsOfFile:)).flatMap { $0.isValid ? $0 : nil } }
+private final class HMCache: @unchecked Sendable {
+    static let shared = HMCache()
+    private let lock = NSLock()
+    private var key: (Int64, Int, String)?
+    private var val = ""
+    func format(_ d: Date) -> String {
+        let k = (
+            Int64(floor(d.timeIntervalSinceReferenceDate / 60)), TimeZone.current.secondsFromGMT(for: d),
+            Locale.current.identifier
+        )
+        if let hit = lock.withLock({ key.map { $0 == k ? val : nil } ?? nil }) { return hit }
+        let s = d.formatted(.dateTime.hour().minute())
+        return lock.withLock {
+            (key, val) = (k, s)
+            return s
+        }
+    }
+    func clear() { lock.withLock { key = nil } }
+}
+private func hm(_ d: Date) -> String { HMCache.shared.format(d) }
+@MainActor private func maxBreakImagePixels() -> Int {
+    let px = NSScreen.screens.reduce(0) { acc, sc in
+        let f = sc.frame
+        let scale = max(1, sc.backingScaleFactor)
+        return max(acc, Int(ceil(max(f.width, f.height) * scale)))
+    }
+    return px > 0 ? min(max(px, 1920), 6144) : 3840
+}
+private func loadBreakCGImage(at path: String?, maxPixelSize: Int) -> CGImage? {
+    guard let path, !path.isEmpty else { return nil }
+    let url = URL(fileURLWithPath: path)
+    guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+    let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+    let w = props?[kCGImagePropertyPixelWidth] as? Int ?? 0
+    let h = props?[kCGImagePropertyPixelHeight] as? Int ?? 0
+    let orient = props?[kCGImagePropertyOrientation] as? UInt32 ?? 1
+    if w > 0, h > 0, max(w, h) > maxPixelSize || orient != 1 {
+        let cap = min(max(w, h), maxPixelSize)
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: cap,
+        ]
+        if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) { return cg }
+    }
+    let opts: [CFString: Any] = [kCGImageSourceShouldCacheImmediately: true]
+    return CGImageSourceCreateImageAtIndex(src, 0, opts as CFDictionary)
+}
+@MainActor private func loadBreakImage(at path: String?, maxPixelSize: Int) -> NSImage? {
+    if let cg = loadBreakCGImage(at: path, maxPixelSize: maxPixelSize) {
+        return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+    }
+    return path.flatMap(NSImage.init(contentsOfFile:)).flatMap { $0.isValid ? $0 : nil }
+}
 extension URL { fileprivate func sub(_ p: String) -> URL { appendingPathComponent(p) } }
 @MainActor private func tmr(_ iv: Double, _ t: Double = 0, _ f: @escaping @Sendable @MainActor (OI) -> Bool) -> Timer {
     let tm = Timer(timeInterval: iv, repeats: true) { tm in
@@ -96,12 +174,20 @@ extension URL { fileprivate func sub(_ p: String) -> URL { appendingPathComponen
     }
     return q(tm, t > 0 ? j(&tm.tolerance, t) : (), RunLoop.main.add(tm, forMode: .common))
 }
+@MainActor private func once(_ iv: Double, _ t: Double = 0, _ f: @escaping @Sendable @MainActor (OI) -> Void) -> Timer {
+    let tm = Timer(timeInterval: max(0.01, iv), repeats: false) { tm in
+        us(OI(tm)) { id in MainActor.assumeIsolated { f(id) } }
+    }
+    return q(tm, t > 0 ? j(&tm.tolerance, t) : (), RunLoop.main.add(tm, forMode: .common))
+}
 @MainActor final class AppModel: ObservableObject {
     private static let loginTxt = "Allow Wink in System Settings → General → Login Items."
     @Published var settings: AppSettings { didSet { onSettings(oldValue) } }
     @Published fileprivate(set) var engine: BreakEngine
-    @Published fileprivate(set) var records: [BreakRecord] { didSet { (c.h, cx.cr) = (nil, nil) } }
-    @Published var selectedPage = "general"
+    @Published fileprivate(set) var records: [BreakRecord] {
+        didSet { if !sched.appRec { (c.h, cx.cr) = (nil, nil) } }
+    }
+    @Published var selectedPage = "general" { didSet { if oldValue != selectedPage { rescheduleTimer() } } }
     @Published var reminderText: String?
     @Published private(set) var reminderKind: ReminderKind = .posture
     @Published private(set) var isReminderPreview = false
@@ -123,6 +209,7 @@ extension URL { fileprivate func sub(_ p: String) -> URL { appendingPathComponen
     private let prov: (idle: () -> Double, ad: (() -> String?)?, clk: () -> CCI)
     private let svc: (snd: BreakSoundPlayer, act: ActivityMonitor, br: BrowserBridge, sc: BreakShortcutRunner)
     private lazy var wpb = BreakWidgetPublisher()
+    fileprivate enum WakeMode: Equatable { case full, fastCountdown, idleReturn }
     fileprivate var t = (pl: Timer?.none, sc: CCI?.none, snz: 0, use: ScheduleUsage(), sy: false)
     private var f = (dp: DisplayConfigurationObserver?.none, ft: Task<Void, Never>?.none, fg: 0, fa: Date.distantPast)
     fileprivate var st = (ad: false, ae: Date?.none, man: false, un: Date?.none, af: false, sl: false)
@@ -131,10 +218,18 @@ extension URL { fileprivate func sub(_ p: String) -> URL { appendingPathComponen
     fileprivate var w = (b: 0.0, p: 0.0, c: [UUID: Double]())
     fileprivate var c = (cal: cal, day: Date.distantPast, h: (cal: Calendar, d: [Date: (Int, Int, Int)])?.none)
     private var cx = (cr: (day: DateInterval, l: [BreakRecord])?.none, pt: String?.none, at: String?.none)
+    fileprivate var sched = (
+        run: false, up: ProcessInfo.processInfo.systemUptime, wake: Date?.none, fullAt: Date?.none, fullTol: 0.05,
+        tol: 0.0, mode: WakeMode.full, sysCal: Calendar.current, nextMid: Date.distantPast, appRec: false,
+        pGen: 0, pCache: (gen: Int, cal: Calendar, from: Date, through: Date, occ: PBO?)?.none,
+        pmCache: (un: Date, day: Date, cal: Calendar, text: String)?.none,
+        imgTask: Task<Void, Never>?.none, imgGen: 0, lastIdle: 0.0
+    )
+    private var currentCal: Calendar { sched.run ? sched.sysCal : cal }
     init(
         defaults ud: UserDefaults = .standard, persists p: Bool = true, breakImageDirectory bid: URL? = nil,
         inputIdleSecondsProvider ip: (() -> Double)? = nil, adaptivePauseReasonProvider ap: (() -> String?)? = nil,
-        continuousNowProvider cp: (() -> ContinuousClock.Instant)? = nil
+        continuousNowProvider cp: (() -> ContinuousClock.Instant)? = nil, eagerBreakImage: Bool = true
     ) {
         func rd<T: Decodable>(_ k: String) -> T? { p ? dec(ud.data(forKey: k)) : nil }
         let b = p ? fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0] : fm.temporaryDirectory
@@ -145,23 +240,40 @@ extension URL { fileprivate func sub(_ p: String) -> URL { appendingPathComponen
         svc = (BreakSoundPlayer(directory: dir), ActivityMonitor(), BrowserBridge(dataDirectory: pDir), .init())
         var r: AppSettings = rd("settings.v1") ?? .init()
         z(r.normalize(), p ? j(&r.launchAtLogin, sm == .enabled || sm == .requiresApproval) : ())
-        (settings, engine, breakImage) = (r, BreakEngine(settings: r), im(r.breakImagePath))
+        let initImg = eagerBreakImage ? loadBreakImage(at: r.breakImagePath, maxPixelSize: maxBreakImagePixels()) : nil
+        (settings, engine, breakImage) = (r, BreakEngine(settings: r), initImg)
         (screenTime, records) = (.init(directory: pDir), (rd("history.v1") as LossyArray<BreakRecord>?)?.elements ?? [])
         if p { (isStopped, t.use) = (ud.bool(forKey: "remindersStopped.v1"), rd("scheduleUsage.v1") ?? .init()) }
         if p && sm == .requiresApproval { launchAtLoginError = Self.loginTxt }
     }
     func begin() {
-        guard t.pl == nil else { return }
+        guard !sched.run else { return }
         let n = q(Date(), refreshDisplayMirroring(), f.dp?.invalidate())
+        (sched.run, sched.up, sched.sysCal) = (true, ProcessInfo.processInfo.systemUptime, .current)
         z(j(&d.pl, n), cf.p && cf.foc ? j(&FPI.onChange, { [weak self] in self?.handleFocusFilterChanged() }) : ())
-        f.dp = DisplayConfigurationObserver { [weak self] in self?.refreshDisplayMirroring() }
-        t.pl = tmr(0.5, 0.05) { [weak self] id in self?.t.pl.map(OI.init) == id ? q(true, self?.pulse()) : false }
+        svc.act.onChange = { [weak self] in self?.handleMonitorChange() }
+        f.dp = DisplayConfigurationObserver(active: ap.pauseForDisplayMirroring && !isStopped) { [weak self] in
+            self?.refreshDisplayMirroring()
+        }
         z(reloadFocus(n, force: true), pulse(now: n))
     }
     func stop() {
         z(cf.p && cf.foc ? j(&FPI.onChange, nil) : (), j(&f.fg, f.fg + 1), f.ft?.cancel(), f.dp?.invalidate())
+        z(j(&svc.act.onChange, nil), svc.act.stop())
+        z(sched.imgTask?.cancel(), j(&sched.imgTask, nil), j(&sched.imgGen, sched.imgGen + 1))
         z(svc.sc.cancelAll(), t.pl?.invalidate(), cf.wid ? wpb.stop() : (), screenTime.save(), svc.br.stop())
-        (f.ft, f.dp, t.pl) = (nil, nil, nil)
+        (f.ft, f.dp, t.pl, sched.run, sched.wake, sched.fullAt) = (nil, nil, nil, false, nil, nil)
+    }
+    private func syncDisplayObserver() { f.dp?.setActive(sched.run && ap.pauseForDisplayMirroring && !isStopped) }
+    private func syncActivityMonitoring(_ n: Date) {
+        guard sched.run, prov.ad == nil else { return }
+        let sleep = st.sl || id.ds || id.lk
+        let inactive =
+            sleep || (isStopped && !act) || man || qt
+            || (cf.p && cf.foc && ap.requiresFocusToRun && !FPI.enablesCurrentFocus)
+            || !s.workSchedule.allowsBreaks(at: n, calendar: currentCal)
+        let active = !inactive
+        svc.act.setMonitoring(active: active, meetings: active && s.pauseForMeetings, video: active && s.pauseForVideo)
     }
     var isShowingHeadsUp: Bool { e.phase == .preparing && !pv }
     var canShowWellnessDuringAdaptivePause: Bool { st.ad && ap.keepWellnessReminders && !qt }
@@ -180,16 +292,17 @@ extension URL { fileprivate func sub(_ p: String) -> URL { appendingPathComponen
             : e.currentBreakMessage.flatMap { $0.isEmpty ? nil : $0 } ?? cx.at ?? bt(e.currentBreakKind)
     }
     func recentBreaks(on date: Date) -> [BreakRecord] {
-        guard let day = cal.dateInterval(of: .day, for: date) else { return [] }
+        let k = currentCal
+        guard let day = k.dateInterval(of: .day, for: date) else { return [] }
         if let r = cx.cr, r.day == day { return r.l }
         let l = records.filter { $0.date >= day.start && $0.date < day.end }.sorted { $0.date > $1.date }
         return us(Array(l.prefix(8))) { q($0, j(&cx.cr, (day, $0))) }
     }
-    func completedCount(on date: Date) -> Int { history[cal.startOfDay(for: date)]?.0 ?? 0 }
-    func restedSeconds(on date: Date) -> Int { history[cal.startOfDay(for: date)]?.1 ?? 0 }
-    func skippedCount(on date: Date) -> Int { history[cal.startOfDay(for: date)]?.2 ?? 0 }
+    func completedCount(on date: Date) -> Int { history[currentCal.startOfDay(for: date)]?.0 ?? 0 }
+    func restedSeconds(on date: Date) -> Int { history[currentCal.startOfDay(for: date)]?.1 ?? 0 }
+    func skippedCount(on date: Date) -> Int { history[currentCal.startOfDay(for: date)]?.2 ?? 0 }
     private var history: [Date: (Int, Int, Int)] {
-        let k = cal
+        let k = currentCal
         if c.h?.cal == k, let d = c.h?.d { return d }
         let d = records.reduce(into: [Date: (Int, Int, Int)]()) { a, r in
             let (day, v) = us(k.startOfDay(for: r.date)) { ($0, a[$0, default: (0, 0, 0)]) }
@@ -197,11 +310,36 @@ extension URL { fileprivate func sub(_ p: String) -> URL { appendingPathComponen
         }
         return q(d, j(&c.h, (k, d)))
     }
-    private typealias PBO = PlannedBreakOccurrence
+    private func appendRecord(_ rec: BreakRecord) {
+        sched.appRec = true
+        defer { sched.appRec = false }
+        records.append(rec)
+        if records.count > 20_000 {
+            records.removeFirst(records.count - 20_000)
+            (c.h, cx.cr) = (nil, nil)
+            return
+        }
+        if var cached = c.h {
+            let day = cached.cal.startOfDay(for: rec.date)
+            let v = cached.d[day, default: (0, 0, 0)]
+            cached.d[day] = rec.completed ? (v.0 + 1, v.1 + rec.durationSeconds, v.2) : (v.0, v.1, v.2 + 1)
+            c.h = cached
+        }
+        if var recent = cx.cr, rec.date >= recent.day.start && rec.date < recent.day.end {
+            let idx = recent.l.firstIndex { rec.date > $0.date } ?? recent.l.endIndex
+            recent.l.insert(rec, at: idx)
+            if recent.l.count > 8 { recent.l.removeLast() }
+            cx.cr = recent
+        }
+    }
+    fileprivate typealias PBO = PlannedBreakOccurrence
     private func bt(_ k: BreakKind) -> String { k == .long ? s.breakPresentation.longBreakMessage : s.breakMessage }
-    private func npb(_ n: Date, _ k: Calendar = cal) -> PBO? { nextPlannedBreak(now: n, calendar: k) }
+    private func npb(_ n: Date, _ k: Calendar? = nil) -> PBO? { nextPlannedBreak(now: n, calendar: k ?? currentCal) }
     private func setMan(_ on: Bool, _ u: Date? = nil) { (st.man, st.un, st.af) = (on, u, false) }
-    private func fin(_ n: Date, _ p: Bool = true, _ r: Bool = false) { z(p ? syncPause(n) : (), r ? dm(n) : (), ui(n)) }
+    private func fin(_ n: Date, _ p: Bool = true, _ r: Bool = false) {
+        if sched.run && (!pd || cw) { flushActiveElapsed(now: n) }
+        z(p ? syncPause(n) : (), r ? dm(n) : (), ui(n))
+    }
     func startBreak(kind k: BreakKind = .short, now n: Date = Date()) { man(n) { $0.startBreak(now: $1, kind: k) } }
     func startNextBreak() {
         guard !sr else { return }
@@ -253,6 +391,7 @@ extension URL { fileprivate func sub(_ p: String) -> URL { appendingPathComponen
         if pv || d.ee.map({ n < $0 && dt($0, n) <= 2 }) == true { return pv ? closePreview(now: n) : skipBreak(now: n) }
         (d.ee, escapeArmed) = (n + 2, true)
         coordinator?.announce(hold ? "Escape again to end" : "Escape again to skip")
+        rescheduleTimer(now: n)
     }
     func endHeldBreak(now n: Date = Date()) { if hold { z(cs(engine.endHeldBreak(now: n), n), fin(n)) } }
     func togglePause() { man ? resume() : pause(minutes: nil) }
@@ -269,6 +408,8 @@ extension URL { fileprivate func sub(_ p: String) -> URL { appendingPathComponen
     func setRemindersEnabled(_ on: Bool) {
         guard !sr, isStopped != !on else { return }
         let n = q(Date(), j(&isStopped, !on), cf.p ? cf.u.set(!on, forKey: "remindersStopped.v1") : ())
+        syncDisplayObserver()
+        if !isStopped && ap.pauseForDisplayMirroring { refreshDisplayMirroring() }
         z(isStopped ? z(setMan(false), closePreview(now: n)) : (), fin(n))
     }
     func resetSettings() {
@@ -279,7 +420,9 @@ extension URL { fileprivate func sub(_ p: String) -> URL { appendingPathComponen
     func clearHistory() { z(j(&records, []), screenTime.clear(), sv(records, "history.v1")) }
     func dismissReminder(previewExpired: Bool = false, now n: Date = Date()) {
         z(rpv && pen ? engine.restartWarning(now: n) : (), j(&expiredReminderPreview, previewExpired), j(&d.re, nil))
-        z(j(&reminderText, nil), j(&isReminderPreview, false), coordinator?.synchronizeReminder())
+        z(
+            j(&reminderText, nil), j(&isReminderPreview, false), coordinator?.synchronizeReminder(),
+            rescheduleTimer(now: n))
     }
     fileprivate func updateRecording(_ f: (inout RecordingAwareness) throws -> Void) rethrows {
         let (u, n, wasQ) = (try md(recordingAwareness, f), Date(), qt)
@@ -328,11 +471,46 @@ extension URL { fileprivate func sub(_ p: String) -> URL { appendingPathComponen
         let h = try FileHandle(forReadingFrom: url)
         defer { try? h.close() }
         guard let data = try h.read(upToCount: lim + 1), !data.isEmpty, data.count <= lim else { throw err }
-        guard let img = NSImage(data: data), img.isValid else { throw CocoaError(.fileReadCorruptFile) }
+        guard let rawImg = NSImage(data: data), rawImg.isValid else { throw CocoaError(.fileReadCorruptFile) }
         let (dest, nm) = (cf.dir.sub("break-background"), url.lastPathComponent)
         try z(fm.createDirectory(at: cf.dir, withIntermediateDirectories: true), wr(data, dest))
+        let img = loadBreakImage(at: dest.path, maxPixelSize: maxBreakImagePixels()) ?? rawImg
+        sched.imgTask?.cancel()
+        (sched.imgTask, sched.imgGen) = (nil, sched.imgGen + 1)
         let ns = md(s) { ($0.breakImagePath, $0.breakImageName, $0.breakTheme) = (dest.path, nm, "blurImage") }
         (breakImage, breakImageError, settings) = (img, nil, ns)
+    }
+    func ensureBreakImageLoaded() {
+        guard breakImage == nil, let p = s.breakImagePath else { return }
+        sched.imgTask?.cancel()
+        (sched.imgTask, sched.imgGen) = (nil, sched.imgGen + 1)
+        breakImage = loadBreakImage(at: p, maxPixelSize: maxBreakImagePixels())
+    }
+    func prewarmBreakImageAsync() {
+        guard s.breakTheme == "blurImage", breakImage == nil, let p = s.breakImagePath, sched.imgTask == nil else {
+            return
+        }
+        let (gen, maxPx) = (sched.imgGen + 1, maxBreakImagePixels())
+        sched.imgGen = gen
+        sched.imgTask = Task { [weak self] in
+            let cg = await Task.detached(priority: .userInitiated) {
+                loadBreakCGImage(at: p, maxPixelSize: maxPx)
+            }.value
+            guard !Task.isCancelled, let self, self.sched.imgGen == gen else { return }
+            self.sched.imgTask = nil
+            guard self.s.breakImagePath == p, self.breakImage == nil else { return }
+            if let cg {
+                self.breakImage = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+            } else {
+                self.breakImage = loadBreakImage(at: p, maxPixelSize: maxPx)
+            }
+        }
+    }
+    func evictBreakImageIfIdle() {
+        guard let cd = coordinator, cd.dash?.isVisible != true, cd.brk.w.isEmpty, !pv, !rs, !hu else { return }
+        sched.imgTask?.cancel()
+        (sched.imgTask, sched.imgGen) = (nil, sched.imgGen + 1)
+        if breakImage != nil { breakImage = nil }
     }
     func removeBreakImage() {
         let th = s.breakTheme == "blurImage" ? "blur" : s.breakTheme
@@ -358,33 +536,81 @@ extension URL { fileprivate func sub(_ p: String) -> URL { appendingPathComponen
     func setLocked(_ v: Bool) { z(j(&id.lk, v), sysPause(v, !v)) }
     func setDisplaySleeping(_ v: Bool) { z(j(&id.ds, v), sysPause(v, false)) }
     private func sysPause(_ p: Bool, _ rel: Bool, _ n: Date = Date()) {
-        z(p ? z(closePreview(now: n), dm(n)) : rel ? reloadFocus(n, force: true) : (), j(&d.pl, n), fin(n))
+        if sched.run && p && (!pd || cw) { flushActiveElapsed(now: n) }
+        (d.pl, sched.up) = (n, ProcessInfo.processInfo.systemUptime)
+        z(p ? z(closePreview(now: n), dm(n)) : rel ? reloadFocus(n, force: true) : (), fin(n))
     }
-    func activeApplicationChanged() { us(Date()) { z(reloadFocus($0, force: true), fin($0)) } }
+    func activeApplicationChanged() {
+        let n = Date()
+        reloadFocus(n, force: false)
+        fin(n)
+    }
+    func handleClockOrCalendarChange() {
+        HMCache.shared.clear()
+        (sched.sysCal, sched.pCache, sched.pmCache) = (.current, nil, nil)
+        let n = Date()
+        sched.run ? pulse(now: n) : fin(n)
+    }
+    func handleMonitorChange() {
+        let n = Date()
+        sched.run ? pulse(now: n) : fin(n)
+    }
+    func refreshForUI() {
+        let n = Date()
+        if sched.run { pulse(now: n) } else { ui(n) }
+    }
     func timerStatus(at n: Date = Date()) -> TimerStatus {
-        func mk(_ t: String, _ y: String, _ s: Int? = nil, _ d: String? = nil, _ dt: Date? = nil) -> TimerStatus {
+        func mk(
+            _ t: String, _ y: String, _ s: Int? = nil, _ d: TimerStatus.DetailSpec = .none, _ dt: Date? = nil
+        ) -> TimerStatus {
             .init(title: t, symbol: y, seconds: s, detail: d, scheduledDate: dt)
         }
         let sc = fc && pb == nil ? npb(n) : nil
-        if pv { return mk("Break preview", "eye", nil, nil, sc?.date) }
+        if pv { return mk("Break preview", "eye", nil, .none, sc?.date) }
         if hold { return mk("Break complete", "checkmark.circle") }
         if isStopped && !act { return mk("Reminders are off", "eye.slash") }
-        if pd { return mk(pr ?? "Paused", "pause.circle", nil, r > 0 ? "\(spokenDuration(r)) left on the timer" : nil) }
-        if rs { return mk(sr ? "Strict break ends" : "Break ends", sr ? "lock" : "eye.fill", r) }
-        if e.phase == .preparing && r == 0 {
-            return mk("Waiting for a pause", "hourglass", nil, "Starts after 3 seconds of inactivity.")
+        if pd { return mk(pr ?? "Paused", "pause.circle", nil, r > 0 ? .pausedRemaining(r) : .none) }
+        let liveR = sched.run && !pd && !hold && !sr ? dl.map { max(0, Int(ceil(dt($0, n)))) } ?? r : r
+        if rs { return mk(sr ? "Strict break ends" : "Break ends", sr ? "lock" : "eye.fill", liveR) }
+        if e.phase == .preparing && liveR == 0 {
+            return mk("Waiting for a pause", "hourglass", nil, .text("Starts after 3 seconds of inactivity."))
         }
         let dur = sc.map { $0.plan.durationMinutes * 60 } ?? e.nextBreakDurationSeconds
-        let rem = sc.map { max(0, Int(ceil(dt($0.date, n)))) } ?? r
+        let rem = sc.map { max(0, Int(ceil(dt($0.date, n)))) } ?? liveR
         let i = pb != nil || sc != nil ? 0 : e.currentBreakSource == .custom ? 1 : e.currentBreakKind == .long ? 2 : 3
         let tb = [("Planned break", "calendar"), ("Custom break", "timer")]
         let (tt, sy) = i < 2 ? tb[i] : i == 2 ? ("Long break", "figure.walk") : ("Eye break", "eye")
-        return mk(tt, sy, rem, "\(spokenDuration(dur))\((sc?.date ?? dl).map { " at \(hm($0))" } ?? "")", sc?.date)
+        return mk(tt, sy, rem, .scheduled(duration: dur, at: sc?.date ?? dl), sc?.date)
+    }
+    private func liveElapsed(_ n: Date) -> Double {
+        let up = ProcessInfo.processInfo.systemUptime
+        let maxEl = sched.run ? max(2.0, min(max(0, up - sched.up) + 0.5, 86_400)) : 2.0
+        return max(0, min(dt(n, d.pl), maxEl))
+    }
+    private func flushActiveElapsed(now n: Date) {
+        let el = liveElapsed(n)
+        guard el > 0 else { return }
+        let k = currentCal
+        if cf.p && s.recordScreenTime {
+            let isec = prov.idle()
+            let trk = !pv && isec.isFinite && isec < 120 && (fc || e.phase == .preparing)
+            let br = s.browser.tracksDomains ? svc.br : nil
+            screenTime.sample(now: n, elapsed: el, tracking: trk, perApp: s.recordAppUsage, browser: br, calendar: k)
+        }
+        if (fc || cw) && !rpv && !pv {
+            w.b += el
+            w.p += el
+            for cr in s.customWellnessReminders where cr.isEnabled { w.c[cr.id, default: 0] += el }
+        }
+        (d.pl, sched.up) = (n, ProcessInfo.processInfo.systemUptime)
     }
     fileprivate func pulse(now n: Date = Date(), inputIdleSeconds: Double? = nil) {
-        let (isec, el, k) = (inputIdleSeconds ?? prov.idle(), max(0, min(dt(n, d.pl), 2)), cal)
+        let k = currentCal
+        let (isec, el) = (inputIdleSeconds ?? prov.idle(), liveElapsed(n))
+        sched.lastIdle = isec.isFinite ? max(0, isec) : 0
         z(reloadFocus(n), syncPause(n, isec))
-        if cf.p {
+        let day = k.startOfDay(for: n)
+        if cf.p && (s.recordScreenTime || c.day != day) {
             let trk = s.recordScreenTime && !pv && isec.isFinite && isec < 120 && (fc || e.phase == .preparing)
             let br = s.browser.tracksDomains ? svc.br : nil
             screenTime.sample(now: n, elapsed: el, tracking: trk, perApp: s.recordAppUsage, browser: br, calendar: k)
@@ -400,22 +626,221 @@ extension URL { fileprivate func sub(_ p: String) -> URL { appendingPathComponen
             let chg = u.remainingSeconds != r || u.phase != e.phase || !ev.isEmpty
             z(chg ? j(&engine, u) : pt ? objectWillChange.send() : (), cs(ev, n))
         }
-        let day = us(k.startOfDay(for: n)) { q($0, c.cal != k || c.day != $0 ? objectWillChange.send() : ()) }
+        if c.cal != k || c.day != day {
+            objectWillChange.send()
+            sched.nextMid = k.dateInterval(of: .day, for: day)?.end ?? .distantPast
+        }
         (d.fl, d.pl, c.cal, c.day) = (nil, n, k, day)
+        sched.up = ProcessInfo.processInfo.systemUptime
         if (fc || cw) && !rpv && !pv {
-            let act = s.customWellnessReminders.filter(\.isEnabled)
-            z(j(&w.b, w.b + el), j(&w.p, w.p + el), act.map { w.c[$0.id, default: 0] += el })
+            w.b += el
+            w.p += el
+            for cr in s.customWellnessReminders where cr.isEnabled { w.c[cr.id, default: 0] += el }
             if rt == nil {
                 let p = s.postureReminderEnabled && w.p >= Double(s.postureIntervalMinutes * 60)
                 let b = !p && s.blinkReminderEnabled && w.b >= Double(s.blinkIntervalMinutes * 60)
                 p ? z(j(&w.p, 0), showReminder(.posture, now: n)) : b ? z(j(&w.b, 0), showReminder(.blink, now: n)) : ()
-                if !p, !b, let r = act.first(where: { w.c[$0.id, default: 0] >= Double($0.intervalMinutes * 60) }) {
-                    z(j(&w.c[r.id], 0), showReminder(.custom(r), now: n))
+                if !p, !b,
+                    let cr = s.customWellnessReminders.first(where: {
+                        $0.isEnabled && w.c[$0.id, default: 0] >= Double($0.intervalMinutes * 60)
+                    })
+                {
+                    z(j(&w.c[cr.id], 0), showReminder(.custom(cr), now: n))
                 }
             }
         }
         if let e = d.re, n >= e || dt(e, n) > 10 { dismissReminder(previewExpired: rpv, now: n) }
-        z(d.ee.map { n >= $0 || dt($0, n) > 2 } == true ? z(j(&d.ee, nil), j(&escapeArmed, false)) : (), ui(n))
+        z(
+            d.ee.map { n >= $0 || dt($0, n) > 2 } == true ? z(j(&d.ee, nil), j(&escapeArmed, false)) : (),
+            ui(n, idle: isec))
+    }
+    private func fastCountdownTick(now n: Date = Date()) {
+        let k = sched.sysCal
+        guard sched.run, fc, !pd, !pv, rt == nil, c.cal == k, n < sched.nextMid,
+            sched.fullAt.map({ n < $0 }) ?? true
+        else { return pulse(now: n) }
+        var u = e
+        let p = npb(n, k)
+        let ev = u.tick(now: n, allowAutomaticBreak: false, deferRegularBreak: p != nil)
+        if !ev.isEmpty || u.phase != e.phase { return pulse(now: n) }
+        let zf = u.phase == .focusing && u.remainingSeconds == 0
+        if u.remainingSeconds != r {
+            engine = u
+        } else if zf, p != nil {
+            objectWillChange.send()
+        }
+        if let cd = coordinator { cd.updateStatusItem(ts(n), fastTick: !cd.st.o && !cd.stW.hv) }
+        rescheduleTimer(now: n, keepFull: true)
+    }
+    private func idleReturnTick(now n: Date = Date()) {
+        guard sched.run, pd, pr == "Away from your Mac", sched.fullAt.map({ n < $0 }) ?? true else {
+            return pulse(now: n)
+        }
+        let isec = prov.idle()
+        let th = Double(s.idleThresholdMinutes * 60)
+        if isec.isFinite && isec >= th {
+            sched.lastIdle = isec
+            return rescheduleTimer(now: n, keepFull: true)
+        }
+        pulse(now: n, inputIdleSeconds: isec)
+    }
+    private func computeFullWake(now n: Date, idle isec: Double) -> (date: Date?, tol: Double, idleReturn: Bool) {
+        if sr {
+            let rem = max(0.05, dl.map { dt($0, n) } ?? Double(r))
+            var next = n + rem
+            if !hidesStrictBreakWindows && svc.br.hasRegisteredBrowser { next = min(next, n + 3.5) }
+            return (next, 0.05, false)
+        }
+        if st.sl || id.ds || id.lk { return (nil, 0, false) }
+        var next: Date?
+        var tight = false
+        func cap(_ d: Date?, _ isTight: Bool = true) {
+            guard let d else { return }
+            if next == nil || d < next! {
+                (next, tight) = (d, isTight)
+            } else if abs(dt(d, next!)) <= 0.1 && isTight {
+                tight = true
+            }
+        }
+        let k = currentCal
+        if let re = d.re { cap(max(n + 0.02, re), true) }
+        if let ee = d.ee { cap(max(n + 0.02, ee), true) }
+        if isStopped && !act { return (next, next != nil ? 0.05 : 0, false) }
+        if st.man, let un = st.un {
+            cap(max(n + 0.02, un), true)
+            if !k.isDate(un, inSameDayAs: n), let mid = k.dateInterval(of: .day, for: n)?.end { cap(mid, true) }
+        }
+        if rs {
+            if !hold { cap(max(n + 0.02, dl ?? n + Double(max(1, r))), true) }
+            if svc.br.hasRegisteredBrowser { cap(n + 3.5, false) }
+            return (next, tight ? 0.05 : 0.2, false)
+        }
+        if e.phase == .preparing && !pd {
+            if r > 0 {
+                let rem = max(0.05, dl.map { dt($0, n) } ?? Double(r))
+                let dropIn = rem - Double(max(0, Int(ceil(rem)) - 1))
+                cap(n + min(0.5, max(0.05, dropIn + 0.02)), true)
+            } else {
+                cap(n + (isec.isFinite ? max(0.25, min(0.5, 3.0 - isec)) : 0.5), true)
+            }
+            return (next, 0.05, false)
+        }
+        if let ae = st.ae, ap.resumeDelaySeconds > 0 {
+            let resumeAt = ae + Double(ap.resumeDelaySeconds)
+            if resumeAt > n { cap(resumeAt, true) }
+        }
+        if !st.man && s.workSchedule.isEnabled { cap(s.workSchedule.nextTransitionDate(after: n, calendar: k), true) }
+        if fc {
+            if let fd = e.focusDeadline { cap(max(n + 0.25, fd - Double(BreakEngine.headsUpSeconds)), true) }
+            if let p = npb(n, k) { cap(max(n + 0.25, p.date - Double(BreakEngine.headsUpSeconds)), true) }
+        }
+        if (fc || cw) && !rpv && !pv && rt == nil {
+            if s.blinkReminderEnabled { cap(n + max(0.25, Double(s.blinkIntervalMinutes * 60) - w.b), false) }
+            if s.postureReminderEnabled { cap(n + max(0.25, Double(s.postureIntervalMinutes * 60) - w.p), false) }
+            for cr in s.customWellnessReminders where cr.isEnabled {
+                cap(n + max(0.25, Double(cr.intervalMinutes * 60) - w.c[cr.id, default: 0]), false)
+            }
+        }
+        var idleReturn = false
+        if s.idlePauseEnabled {
+            let th = Double(s.idleThresholdMinutes * 60)
+            let curIdle = isec.isFinite ? max(0, isec) : 0
+            if fc {
+                cap(n + max(1.0, th - curIdle), false)
+            } else if pd && pr == "Away from your Mac" {
+                idleReturn = true
+            } else if pd && s.resetAfterIdle {
+                let rTh = Double(ap.idleResetThresholdMinutes * 60)
+                let done = id.on && (rTh == 0 || id.mx >= rTh || (id.t0.map { dt(n, $0) >= rTh } ?? false))
+                if !done {
+                    if let t0 = id.t0 {
+                        cap(n + min(10.0, max(1.0, rTh - dt(n, t0))), false)
+                    } else {
+                        cap(n + max(1.0, th - curIdle), false)
+                    }
+                }
+            }
+        }
+        if cf.p && s.recordScreenTime && !pv && fc {
+            let curIdle = isec.isFinite ? max(0, isec) : 0
+            if s.browser.tracksDomains {
+                cap(n + 2.0, false)
+            } else if curIdle < 120 {
+                cap(n + min(60.0, max(2.0, 120.0 - curIdle)), false)
+            }
+        }
+        if svc.br.hasRegisteredBrowser { cap(n + 3.5, false) }
+        if cf.p && cf.foc && (ap.requiresFocusToRun || FPI.pausesCurrentFocus || FPI.enablesCurrentFocus) {
+            cap(max(n + 1.0, f.fa + 60.0), false)
+        }
+        if prov.ad == nil, let monNext = svc.act.nextReevalDate, monNext > n { cap(monNext, true) }
+        guard let next else { return (nil, 0, idleReturn) }
+        let delay = max(0, dt(next, n))
+        return (next, tight ? 0.05 : min(2.0, max(0.15, delay * 0.1)), idleReturn)
+    }
+    func rescheduleTimer(now n: Date = Date(), idle: Double? = nil, keepFull: Bool = false) {
+        guard sched.run else { return }
+        let fullDate: Date?
+        let fullTol: Double
+        let idleRet: Bool
+        if keepFull {
+            (fullDate, fullTol, idleRet) = (sched.fullAt, sched.fullTol, pd && pr == "Away from your Mac")
+        } else {
+            let isec =
+                idle
+                ?? (s.idlePauseEnabled && !isStopped && !act && !(st.sl || id.ds || id.lk)
+                    ? prov.idle() : sched.lastIdle)
+            (fullDate, fullTol, idleRet) = computeFullWake(now: n, idle: isec)
+            (sched.fullAt, sched.fullTol) = (fullDate, fullTol)
+        }
+        var fireAt = fullDate
+        var tol = fullTol
+        var mode = WakeMode.full
+        let cd = coordinator
+        let liveUI =
+            s.showCountdownInMenuBar || cd?.st.o == true || cd?.stW.hv == true
+            || (cd?.dash?.isVisible == true && selectedPage == "general")
+        if rs && !hold && !hidesStrictBreakWindows {
+            let rem = max(0.05, dl.map { dt($0, n) } ?? Double(r))
+            let dropIn = rem - Double(max(0, Int(ceil(rem)) - 1))
+            let secDate = n + max(0.05, dropIn + 0.02)
+            fireAt = fullDate.map { min($0, secDate) } ?? secDate
+            (tol, mode) = (0.05, .full)
+        } else if fc && liveUI && !pv && rt == nil, let due = (pb == nil ? npb(n)?.date : nil) ?? e.focusDeadline {
+            let rem = max(0, dt(due, n))
+            let dropIn = rem - Double(max(0, Int(ceil(rem)) - 1))
+            let secDate = n + max(0.05, dropIn + 0.02)
+            if fullDate == nil || secDate + 0.05 < fullDate! {
+                (fireAt, tol, mode) = (secDate, rem > 10 ? 0.15 : 0.05, .fastCountdown)
+            }
+        } else if idleRet {
+            let retDate = n + 1.5
+            if fullDate == nil || retDate + 0.05 < fullDate! {
+                (fireAt, tol, mode) = (retDate, 0.5, .idleReturn)
+            }
+        }
+        guard let fireAt else {
+            t.pl?.invalidate()
+            (t.pl, sched.wake, sched.mode) = (nil, nil, .full)
+            return
+        }
+        if t.pl != nil, sched.mode == mode, let cur = sched.wake, abs(dt(fireAt, cur)) <= 0.05,
+            abs(sched.tol - tol) <= 0.05
+        {
+            return
+        }
+        t.pl?.invalidate()
+        let delay = max(0.02, dt(fireAt, n))
+        (sched.wake, sched.tol, sched.mode) = (fireAt, tol, mode)
+        t.pl = once(delay, tol) { [weak self] id in
+            guard let self, self.t.pl.map(OI.init) == id else { return }
+            (self.t.pl, self.sched.wake) = (nil, nil)
+            switch mode {
+            case .full: self.pulse()
+            case .fastCountdown: self.fastCountdownTick()
+            case .idleReturn: self.idleReturnTick()
+            }
+        }
     }
     private static var inputIdleSeconds: Double {
         let s = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: .max)!)
@@ -433,14 +858,21 @@ extension URL { fileprivate func sub(_ p: String) -> URL { appendingPathComponen
             if u.remainingSeconds != r || u.phase != e.phase || u.countdownDeadline != dl || !ev.isEmpty { engine = u }
             if us(cs(ev, n), { sr }) { return }
         }
-        let (prev, isec, k, expU) = (d.pl, inputIdle ?? prov.idle(), cal, st.un.flatMap { n >= $0 ? $0 : nil })
-        if expU != nil { (st.man, st.un) = (false, nil) }
+        let (prev, isec, k, expU) = (d.pl, inputIdle ?? prov.idle(), currentCal, st.un.flatMap { n >= $0 ? $0 : nil })
+        if expU != nil { (st.man, st.un, sched.pmCache) = (false, nil, nil) }
+        syncActivityMonitoring(n)
         let (rest, sleep, wasAd, fp) = (act, st.sl || id.ds, q(st.ad, j(&st.ad, false)), cf.p && FPI.pausesCurrentFocus)
         let higher: String? = {
             if sleep || id.lk { return sleep ? "Computer is asleep" : "Screen is locked" }
             if isStopped && !rest { return "Reminders are off" }
-            let pm = st.un.map { "Paused until \(k.isDate($0, inSameDayAs: n) ? "" : "tomorrow at ")\(hm($0))" }
-            if man { return pm ?? "Paused" }
+            if man {
+                guard let un = st.un else { return "Paused" }
+                let day = k.startOfDay(for: n)
+                if let pc = sched.pmCache, pc.un == un && pc.day == day && pc.cal == k { return pc.text }
+                let txt = "Paused until \(k.isDate(un, inSameDayAs: n) ? "" : "tomorrow at ")\(hm(un))"
+                sched.pmCache = (un, day, k, txt)
+                return txt
+            }
             if let r = recordingAwareness.pauseReason { return q(r, j(&st.ad, true)) }
             if rest { return nil }
             let wf = cf.p && cf.foc && ap.requiresFocusToRun && !FPI.enablesCurrentFocus
@@ -453,7 +885,7 @@ extension URL { fileprivate func sub(_ p: String) -> URL { appendingPathComponen
         let nat =
             higher == nil && (fc || (pd && pr == "Away from your Mac")) && s.resetAfterIdle
             && ap.idleResetThresholdMinutes == 0 && !pv && !rpv && !act && !pen && e.currentBreakKind == .short
-            && e.snoozedDurationSeconds == nil && rem <= Double(BreakEngine.headsUpSeconds) && npb(n) == nil
+            && e.snoozedDurationSeconds == nil && rem <= Double(BreakEngine.headsUpSeconds) && npb(n, k) == nil
         let thresh = nat ? min(th, Double(s.breakDurationSeconds)) : th
         let ip = !rest && s.idlePauseEnabled && isec.isFinite && isec >= thresh
         if ip || (sleep && !rest && s.idlePauseEnabled) { (id.on, id.t0) = (true, id.t0 ?? (ip ? n - isec : n)) }
@@ -467,13 +899,20 @@ extension URL { fileprivate func sub(_ p: String) -> URL { appendingPathComponen
             if !pd || pr != rsn { z(cs(engine.pause(now: n, reason: rsn, until: nil), n), dm(n)) }
         } else if pd {
             let (idleDur, pausedFor) = (max(id.mx, id.t0.map { dt(n, $0) } ?? 0), d.fp.map { max(0, dt(n, $0)) } ?? 0)
-            let outC = pr == "Outside scheduled hours" && dt(n, prev) <= 2.0
-            let expC = expU.map { $0 >= prev && $0 <= n && dt(n, $0) <= 2.0 } ?? false
-            (d.fp, d.fl, d.pl) = (nil, outC || expC ? prev : nil, n)
-            let sched = pb != nil || e.snoozedDurationSeconds != nil
+            let outFl: Date? =
+                pr == "Outside scheduled hours"
+                ? (dt(n, prev) <= 2.0
+                    ? prev
+                    : s.workSchedule.nextTransitionDate(after: n - 2.0, calendar: k).flatMap { $0 <= n ? $0 : nil })
+                : nil
+            let expFl: Date? = expU.flatMap {
+                $0 >= prev && $0 <= n && dt(n, $0) <= 2.0 ? (dt(n, prev) <= 2.0 ? prev : $0) : nil
+            }
+            (d.fp, d.fl, d.pl, sched.up) = (nil, outFl ?? expFl, n, ProcessInfo.processInfo.systemUptime)
+            let schedBreak = pb != nil || e.snoozedDurationSeconds != nil
             let rIdle = id.on && s.resetAfterIdle && idleDur >= Double(ap.idleResetThresholdMinutes * 60)
-            let rst = !rest && (sched ? pausedFor >= Double(r) : rIdle)
-            let snz = !rst && !rest && !sched && pausedFor >= 300 && r < 60
+            let rst = !rest && (schedBreak ? pausedFor >= Double(r) : rIdle)
+            let snz = !rst && !rest && !schedBreak && pausedFor >= 300 && r < 60
             if rst { z(pb.map { markPlan($0, n) }, j(&t.snz, 0)) }
             z(snz ? engine.snooze(seconds: 60 - r, now: n) : !rst && pen ? engine.restartWarning(now: n) : ())
             if rst || (!rest && pausedFor >= 300) { w = (0, 0, [:]) }
@@ -484,15 +923,16 @@ extension URL { fileprivate func sub(_ p: String) -> URL { appendingPathComponen
     private func cs(_ events: [EngineEvent], _ n: Date = Date()) {
         for ev in events {
             switch ev {
-            case .headsUp: if !rpv { dm(n) }
+            case .headsUp:
+                if !rpv { dm(n) }
+                prewarmBreakImageAsync()
             case .breakStarted(let k):
                 (t.sc, cx.at, isPreviewing, w.b) = (sr ? prov.clk() : nil, bt(k), false, 0)
                 z(pb.map { markPlan($0, n) }, cf.p ? runBreakShortcut(.started) : (), dm(n), previewBreakSound(.start))
                 coordinator?.announce(ts(n).spokenSummary)
             case .breakFinished(let rec):
                 (t.sc, cx.at, st.af, t.snz) = (nil, nil, false, 0)
-                z(cf.p ? runBreakShortcut(.finished) : (), records.append(rec))
-                z(records.count > 20_000 ? records.removeFirst(records.count - 20_000) : (), sv(records, "history.v1"))
+                z(cf.p ? runBreakShortcut(.finished) : (), appendRecord(rec), sv(records, "history.v1"))
                 if rec.completed { z(previewBreakSound(.end), !qt ? coordinator?.announce("Break complete") : nil) }
                 if st.man || isStopped { syncPause(rec.date) }
             }
@@ -506,12 +946,23 @@ extension URL { fileprivate func sub(_ p: String) -> URL { appendingPathComponen
         if !act, let plan = pb { return plan }
         guard !act, e.snoozedDurationSeconds == nil, !s.plannedBreaks.isEmpty else { return nil }
         let (end, base) = (e.focusDeadline ?? n + Double(r), d.fl.flatMap { dt(n, $0) <= 2.0 ? $0 : nil } ?? d.pl)
-        return BreakPlanner.next(
-            in: s.plannedBreaks, from: max(min(base, n), n - Double(BreakEngine.headsUpSeconds)),
-            through: min(end + 300, n + 8 * 86_400), calendar: k, handled: hp)
+        let (from, through) = (
+            max(min(base, n), n - Double(BreakEngine.headsUpSeconds)), min(end + 300, n + 8 * 86_400)
+        )
+        if let pc = sched.pCache, pc.gen == sched.pGen, pc.cal == k, from >= pc.from {
+            if let occ = pc.occ {
+                if occ.date >= from && occ.date <= through { return occ }
+            } else if through <= pc.through {
+                return nil
+            }
+        }
+        let res = BreakPlanner.next(in: s.plannedBreaks, from: from, through: through, calendar: k, handled: hp)
+        sched.pCache = (sched.pGen, k, from, through, res)
+        return res
     }
     private func markPlan(_ occ: PBO, _ n: Date) {
         t.use.handledPlans = md(hp.filter { $0.value >= n - 172_800 }) { $0[occ.plan.id] = occ.date }
+        (sched.pGen, sched.pCache) = (sched.pGen + 1, nil)
         sv(t.use, "scheduleUsage.v1")
     }
     fileprivate func showReminder(_ k: ReminderKind, now n: Date, preview: Bool = false) {
@@ -520,19 +971,22 @@ extension URL { fileprivate func sub(_ p: String) -> URL { appendingPathComponen
         if case .custom(let r) = k { (show, dur, tone) = (r.showsOnScreen, 4, r.tone) }
         if show {
             (expiredReminderPreview, reminderKind, isReminderPreview) = (false, k, preview)
-            z(j(&reminderText, k.message), j(&d.re, n + dur), coordinator?.synchronizeReminder())
+            z(
+                j(&reminderText, k.message), j(&d.re, n + dur), coordinator?.synchronizeReminder(),
+                rescheduleTimer(now: n))
         }
         if k != .headsUp { svc.snd.playWellnessTone(tone, volume: wp.volume) }
     }
     private func reloadFocus(_ n: Date = Date(), force: Bool = false) {
         let fp = FPI.pausesCurrentFocus || FPI.enablesCurrentFocus
-        guard cf.p, cf.foc, t.pl != nil, f.ft == nil, force || ((ap.requiresFocusToRun || fp) && abs(dt(n, f.fa)) >= 10)
+        guard cf.p, cf.foc, sched.run, f.ft == nil, force || ((ap.requiresFocusToRun || fp) && abs(dt(n, f.fa)) >= 60)
         else { return }
         let gen = q(f.fg + 1, j(&f.fg, f.fg + 1), j(&f.fa, n))
         f.ft = Task { [weak self] in
-            await FPI.reloadCurrent()
+            let changed = await FPI.reloadCurrent()
             guard !Task.isCancelled, let self, self.f.fg == gen else { return }
-            z(j(&self.f.ft, nil), self.t.pl != nil ? self.handleFocusFilterChanged() : ())
+            self.f.ft = nil
+            if self.sched.run, changed { self.handleFocusFilterChanged() }
         }
     }
     func refreshBrowserBridge(now n: Date = Date()) {
@@ -546,18 +1000,32 @@ extension URL { fileprivate func sub(_ p: String) -> URL { appendingPathComponen
         z(s.launchAtLogin != exp ? z(j(&t.sy, true), j(&settings.launchAtLogin, exp), j(&t.sy, false)) : ())
         z(j(&launchAtLoginError, sm == .requiresApproval ? Self.loginTxt : nil))
     }
-    fileprivate func ui(_ n: Date = Date()) {
+    fileprivate func ui(_ n: Date = Date(), idle: Double? = nil) {
         let st = q(ts(n), refreshBrowserBridge(now: n))
         z(cf.wid ? wpb.publish(engine: e, stopped: isStopped, scheduledDate: st.scheduledDate) : ())
         z(!rs || pv || sr ? z(j(&d.ee, nil), escapeArmed ? j(&escapeArmed, false) : ()) : ())
         if let cd = coordinator { z(cd.synchronizeBreakWindows(), cd.synchronizeReminder(), cd.updateStatusItem(st)) }
+        if !hu && !rs && !pv { evictBreakImageIfIdle() }
+        rescheduleTimer(now: n, idle: idle)
     }
     private func onSettings(_ o: AppSettings) {
         guard !t.sy else { return }
         let n = q(Date(), j(&t.sy, true), settings.normalize())
+        if o.plannedBreaks != s.plannedBreaks { (sched.pGen, sched.pCache) = (sched.pGen + 1, nil) }
+        if o.browser != s.browser { svc.br.invalidateRegistrationCache() }
+        if o.recordScreenTime && !s.recordScreenTime { screenTime.save(now: n) }
         if o.breakImagePath != s.breakImagePath {
-            z(j(&breakImage, im(s.breakImagePath)), j(&breakImageError, nil))
+            sched.imgTask?.cancel()
+            (sched.imgTask, sched.imgGen) = (nil, sched.imgGen + 1)
+            let needImg =
+                coordinator == nil || coordinator?.dash?.isVisible == true || !(coordinator?.brk.w.isEmpty ?? true)
+            let img = needImg ? loadBreakImage(at: s.breakImagePath, maxPixelSize: maxBreakImagePixels()) : nil
+            z(j(&breakImage, img), j(&breakImageError, nil))
             z(s.breakImagePath == nil ? try? fm.removeItem(at: cf.dir.sub("break-background")) : nil)
+        } else if o.breakTheme != s.breakTheme && s.breakTheme == "blurImage" {
+            if coordinator == nil || coordinator?.dash?.isVisible == true || !(coordinator?.brk.w.isEmpty ?? true) {
+                ensureBreakImageLoaded()
+            }
         }
         for k in BreakSoundStage.allCases where o.breakSounds[keyPath: k.customName] != nil {
             if s.breakSounds[keyPath: k.customName] == nil { svc.snd.removeCustomSound(k) }
@@ -588,7 +1056,10 @@ extension URL { fileprivate func sub(_ p: String) -> URL { appendingPathComponen
         }
         z(sv(s, "settings.v1"), j(&t.sy, false), o.appearance != s.appearance ? coordinator?.applyAppearance() : nil)
         if o.globalShortcuts != s.globalShortcuts { coordinator?.refreshGlobalShortcuts() }
-        if o.adaptivePause.pauseForDisplayMirroring != ap.pauseForDisplayMirroring { refreshDisplayMirroring() }
+        if o.adaptivePause.pauseForDisplayMirroring != ap.pauseForDisplayMirroring {
+            syncDisplayObserver()
+            refreshDisplayMirroring()
+        }
         fin(n)
     }
     private func sv<T: Encodable>(_ x: T, _ k: String) { if cf.p, let d = try? je.encode(x) { cf.u.set(d, forKey: k) } }
@@ -601,9 +1072,14 @@ extension URL { fileprivate func sub(_ p: String) -> URL { appendingPathComponen
     fileprivate static let gap = NSSize(
         width: ViewSpacing.standardDistance(along: .horizontal), height: ViewSpacing.standardDistance(along: .vertical))
     fileprivate static let strictO: PO = [.hideDock, .hideMenuBar, .disableProcessSwitching, .disableHideApplication]
+    fileprivate struct StatusWidthKey: Hashable {
+        let digits: Int
+        let symbol: String
+    }
     private(set) var model: AppModel!
     private var m: AppModel { model }
     fileprivate var st = (i: NSStatusItem?.none, y: String?.none, o: false, t: String?.none)
+    fileprivate var stW = (hv: false, ta: NSTrackingArea?.none, k: StatusWidthKey?.none, c: [StatusWidthKey: CGFloat]())
     fileprivate var dash: NSWindow?
     fileprivate var brk = (w: [NSWindow](), f: Timer?.none, p: NSRunningApplication?.none, sg: "", id: String?.none)
     private var bSt = (pr: (o: PO, p: NSApplication.ActivationPolicy)?.none, rb: false, dv: false, st: false)
@@ -615,16 +1091,22 @@ extension URL { fileprivate func sub(_ p: String) -> URL { appendingPathComponen
     func applicationDidFinishLaunching(_ notification: Notification) {
         let (a, k, ud) = (CommandLine.arguments, "hasLaunched.v1", UserDefaults.standard)
         let (sm, inter) = (a.contains("--smoke-test"), a.contains("--smoke-test") && a.contains("--interactive"))
-        let m = q(AppModel(persists: !sm), NSApp.setActivationPolicy(.accessory))
+        let m = q(AppModel(persists: !sm, eagerBreakImage: false), NSApp.setActivationPolicy(.accessory))
         (flg.sm, flg.an, model, WinkScriptCommand.model, m.coordinator) = (sm, !sm || inter, m, m, self)
         if !sm { registerShortcutDependencies(m) }
         let off: [WritableKeyPath<AppSettings, Bool>] = [
             \.idlePauseEnabled, \.soundEnabled, \.postureReminderEnabled, \.pauseForMeetings, \.pauseForVideo,
         ]
         if sm { m.settings = md(m.s) { for k in off { $0[keyPath: k] = false } } }
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let f = NSFont.monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
-        item.button.map { z($0.setAccessibilityLabel("Wink"), j(&$0.imagePosition, .imageOnly), j(&$0.font, f)) }
+        item.button.map { b in
+            z(b.setAccessibilityLabel("Wink"), j(&b.imagePosition, .imageOnly), j(&b.font, f))
+            let ta = NSTrackingArea(
+                rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self,
+                userInfo: nil)
+            z(b.addTrackingArea(ta), j(&stW.ta, ta))
+        }
         z(j(&item.menu, md(M()) { $0.delegate = self }), j(&st.i, item), updateStatusItem(m.ts()))
         typealias W = NSWorkspace
         let dc = DistributedNotificationCenter.default()
@@ -635,12 +1117,19 @@ extension URL { fileprivate func sub(_ p: String) -> URL { appendingPathComponen
             obs.append((c, o))
         }
         on(W.didActivateApplicationNotification) { $0.m.activeApplicationChanged() }
+        on(W.activeSpaceDidChangeNotification) { $0.m.activeApplicationChanged() }
         z(on(W.willSleepNotification) { $0.m.sl(true) }, on(W.didWakeNotification) { $0.m.sl(false) })
         z(on(W.screensDidSleepNotification) { $0.m.ds(true) }, on(W.screensDidWakeNotification) { $0.m.ds(false) })
         on(.init("com.apple.screenIsLocked"), dc) { $0.m.setLocked(true) }
         on(.init("com.apple.screenIsUnlocked"), dc) { $0.m.setLocked(false) }
         on(NSApplication.didChangeScreenParametersNotification, .default) {
             z($0.m.refreshDisplayMirroring(), $0.synchronizeBreakWindows(), $0.rem.sh ? $0.rem.p.map($0.placeRem) : nil)
+        }
+        for n in [
+            Notification.Name.NSCalendarDayChanged, .NSSystemTimeZoneDidChange, .NSSystemClockDidChange,
+            NSLocale.currentLocaleDidChangeNotification,
+        ] {
+            on(n, .default) { $0.m.handleClockOrCalendarChange() }
         }
         z(refreshGlobalShortcuts(), applyAppearance(), m.begin(), inter ? j(&m.selectedPage, "general") : ())
         if !ud.bool(forKey: k) || a.contains("--show-dashboard") || flg.op || sm {
@@ -657,8 +1146,18 @@ extension URL { fileprivate func sub(_ p: String) -> URL { appendingPathComponen
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationWillTerminate(_ notification: Notification) {
+        if let ta = stW.ta, let b = st.i?.button { b.removeTrackingArea(ta) }
+        stW.ta = nil
         z(endDashboardEditing(), model?.stop(), keys.invalidate(), closeBrk(restore: false), hideRem())
         z(rem.p.map { z(j(&$0.contentView, nil), $0.close()) }, obs.map { $0.0.removeObserver($0.1) })
+    }
+    @objc func mouseEntered(with _: NSEvent) {
+        stW.hv = true
+        m.refreshForUI()
+    }
+    @objc func mouseExited(with _: NSEvent) {
+        stW.hv = false
+        m.rescheduleTimer()
     }
     func endDashboardEditing() { dash?.endFieldEditing() }
     private func ctr(_ sz: NSSize, in v: NSRect) -> NSRect {
@@ -669,6 +1168,7 @@ extension URL { fileprivate func sub(_ p: String) -> URL { appendingPathComponen
     func showDashboard(page: String? = nil) {
         guard !m.sr else { return }
         if let page { m.selectedPage = page }
+        m.ensureBreakImageLoaded()
         if dash == nil {
             let msk: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
             let r = NSRect(x: 0, y: 0, width: 740, height: 750)
@@ -689,7 +1189,7 @@ extension URL { fileprivate func sub(_ p: String) -> URL { appendingPathComponen
             z(fillDash(w), w.setFrame(f, display: false))
         }
         if dash?.isMiniaturized == true { dash?.deminiaturize(nil) }
-        z(dash?.makeKeyAndOrderFront(nil), NSApp.activate(ignoringOtherApps: true))
+        z(dash?.makeKeyAndOrderFront(nil), NSApp.activate(ignoringOtherApps: true), m.refreshForUI())
     }
     private func fillDash(_ win: NSWindow) {
         let sp = md(NSSplitViewController()) { ($0.splitView.isVertical, $0.splitView.dividerStyle) = (true, .thin) }
@@ -710,6 +1210,8 @@ extension URL { fileprivate func sub(_ p: String) -> URL { appendingPathComponen
     func windowWillClose(_ n: Notification) {
         guard let w = n.object as? NSWindow, w === dash else { return }
         z(endDashboardEditing(), j(&w.contentViewController, nil), j(&w.contentView, nil))
+        m.evictBreakImageIfIdle()
+        m.rescheduleTimer()
     }
     func applyAppearance() {
         let a = m.s.appearance
@@ -746,6 +1248,7 @@ extension URL { fileprivate func sub(_ p: String) -> URL { appendingPathComponen
         let sig = "\(strict)|" + scs.map { "\($0.preferenceID ?? $0.localizedName):\($0.frame)" }.joined(separator: "|")
         if !brk.w.isEmpty && sig == brk.sg { return strict ? enterStrict() : () }
         if !brk.w.isEmpty { closeBrk(restore: false, keepStrict: strict) }
+        if m.s.breakTheme == "blurImage" { m.ensureBreakImageLoaded() }
         if brk.p == nil { brk.p = front ?? ws.frontmostApplication }
         z(j(&brk.sg, sig), st.i?.menu?.cancelTracking(), hideRem())
         let lvl = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
@@ -779,6 +1282,7 @@ extension URL { fileprivate func sub(_ p: String) -> URL { appendingPathComponen
         if !keep && !bSt.st && bSt.dv {
             z(j(&bSt.dv, false), isSelf ? dash?.makeKeyAndOrderFront(nil) : dash?.orderFront(nil))
         }
+        if !keep { m.evictBreakImageIfIdle() }
         guard restore, wasAct, let prev, !isSelf, !prev.isTerminated else { return }
         if #available(macOS 14.0, *) { return z(a.yieldActivation(to: prev), prev.activate()) }
         _ = prev.activate(options: [.activateIgnoringOtherApps])
@@ -789,10 +1293,11 @@ extension URL { fileprivate func sub(_ p: String) -> URL { appendingPathComponen
         let (show, hu) = ((m.hu || m.rt != nil) && may, m.hu && !m.rpv)
         let st = show && hu ? m.ts() : nil
         let topic = show ? (st.map { "headsUp:\($0.title)" } ?? "reminder:\(m.reminderKind.message)") : nil
-        let spoken = st?.spokenSummary ?? m.reminderKind.message
+        let spoken = { st?.spokenSummary ?? self.m.reminderKind.message }
         if show, let p = rem.p {
+            if p.contentView == nil { p.contentView = NSHostingView(rootView: WellnessReminderView(model: m)) }
             z(sizeRem(p), rem.sh ? trackPtr(p) : ())
-            if rem.sh, let topic, topic != rSt.tp { z(j(&rSt.tp, topic), announce(spoken)) }
+            if rem.sh, let topic, topic != rSt.tp { z(j(&rSt.tp, topic), announce(spoken())) }
         }
         guard show != rem.sh else { return }
         z(rSt.f?.invalidate(), j(&rem.sh, show), j(&rSt.f, nil))
@@ -808,14 +1313,15 @@ extension URL { fileprivate func sub(_ p: String) -> URL { appendingPathComponen
             (p.isFloatingPanel, p.hidesOnDeactivate, p.level, p.hasShadow) = (true, false, .floating, true)
             (p.collectionBehavior, p.isOpaque) = ([.canJoinAllSpaces, .fullScreenAuxiliary], false)
             (p.backgroundColor, p.isReleasedWhenClosed) = (.clear, false)
-            (p.contentView, rem.p) = (NSHostingView(rootView: WellnessReminderView(model: m)), p)
+            rem.p = p
         }
+        if rem.p?.contentView == nil { rem.p?.contentView = NSHostingView(rootView: WellnessReminderView(model: m)) }
         let p = us(rem.p!) { q($0, sizeRem($0)) }
         guard let dest = remOrigin(p) else { return z(j(&rem.sh, false), hideRem()) }
         let (vis, bi) = (p.isVisible && p.alphaValue > 0, rSt.k == .blink || rSt.k == .posture)
         let dy: CGFloat = vis || redMot || !flg.an || bi || flg.fl ? 0 : 12
         z(p.setFrameOrigin(.init(x: dest.x, y: dest.y + dy)), !vis ? j(&p.alphaValue, flg.an ? 0 : 1) : ())
-        z(p.orderFrontRegardless(), j(&rSt.tp, topic), announce(spoken), trackPtr(p))
+        z(p.orderFrontRegardless(), j(&rSt.tp, topic), announce(spoken()), trackPtr(p))
         if flg.an { animRem(p, 1, -dy, redMot ? 0.12 : bi ? 0.16 : 0.30) }
     }
     private func fade(_ b: Bool, _ dur: Double, _ hide: Bool = false, _ step: @escaping FA) {
@@ -847,7 +1353,8 @@ extension URL { fileprivate func sub(_ p: String) -> URL { appendingPathComponen
     }
     private func hideRem() {
         z(rem.pt?.invalidate(), rSt.f?.invalidate(), rem.p?.isVisible == true ? rem.p?.orderOut(nil) : ())
-        (rem.pt, rSt.f, rSt.tp) = (nil, nil, nil)
+        if let p = rem.p, p.contentView != nil { p.contentView = nil }
+        (rem.pt, rSt.f, rSt.tp, rSt.k) = (nil, nil, nil, nil)
     }
     private func sizeRem(_ p: NSPanel) {
         let (hu, kind): (Bool, ReminderKind) = us(m.hu && !m.rpv) { ($0, $0 ? .headsUp : m.reminderKind) }
@@ -882,24 +1389,56 @@ extension URL { fileprivate func sub(_ p: String) -> URL { appendingPathComponen
         let (x, y) = (r + sz.width <= v.maxX ? r : pt.x - gap.width - sz.width, b >= v.minY ? b : pt.y + gap.height)
         return .init(x: max(v.minX, min(x, v.maxX - sz.width)), y: max(v.minY, min(y, v.maxY - sz.height)))
     }
-    func updateStatusItem(_ s: TimerStatus) {
-        guard let b = st.i?.button else { return }
+    func updateStatusItem(_ s: TimerStatus, fastTick: Bool = false) {
+        guard let item = st.i, let b = item.button else { return }
         if st.y != s.symbol {
             let img = NSImage(systemSymbolName: s.symbol, accessibilityDescription: nil)
             z(img.map { $0.isTemplate = true }, j(&b.image, img), j(&st.y, s.symbol))
         }
-        let (t, tip) = (m.s.showCountdownInMenuBar ? s.seconds.map(timeString) ?? "" : "", "Wink — \(s.summary)")
+        let t = m.s.showCountdownInMenuBar ? s.seconds.map(timeString) ?? "" : ""
         let pos: NSControl.ImagePosition = t.isEmpty ? .imageOnly : .imageLeading
         z(b.imagePosition != pos ? j(&b.imagePosition, pos) : (), b.title != t ? j(&b.title, t) : ())
-        if b.toolTip != tip { z(j(&b.toolTip, tip), b.setAccessibilityValue(s.spokenSummary)) }
-        guard st.o, let menu = st.i?.menu else { return }
+        let wk = StatusWidthKey(digits: t.count, symbol: s.symbol)
+        if stW.k != wk {
+            let len: CGFloat
+            if t.isEmpty {
+                len = NSStatusItem.squareLength
+            } else if let cached = stW.c[wk] {
+                len = cached
+            } else {
+                let h = NSStatusBar.system.thickness
+                let w = max(
+                    b.fittingSize.width, b.sizeThatFits(.init(width: .greatestFiniteMagnitude, height: h)).width)
+                len = max(h, ceil(w) + 4)
+                stW.c[wk] = len
+            }
+            if item.length != len { item.length = len }
+            stW.k = wk
+        }
+        let vo = ws.isVoiceOverEnabled
+        if !fastTick {
+            let tip = "Wink — \(s.summary)"
+            if b.toolTip != tip {
+                b.toolTip = tip
+                if vo { b.setAccessibilityValue(s.spokenSummary) }
+            }
+        } else if vo {
+            b.setAccessibilityValue(s.spokenSummary)
+        }
+        guard st.o, let menu = item.menu else { return }
         guard st.t == s.title else { return menuNeedsUpdate(menu) }
         if let it = menu.items.first, it.title != s.summary {
-            z(j(&it.title, s.summary), it.setAccessibilityLabel(s.spokenSummary))
+            z(j(&it.title, s.summary), vo ? it.setAccessibilityLabel(s.spokenSummary) : ())
         }
     }
-    func menuWillOpen(_ menu: NSMenu) { st.o = true }
-    func menuDidClose(_ menu: NSMenu) { (st.o, st.t) = (false, nil) }
+    func menuWillOpen(_ menu: NSMenu) {
+        st.o = true
+        m.refreshForUI()
+    }
+    func menuDidClose(_ menu: NSMenu) {
+        (st.o, st.t) = (false, nil)
+        m.rescheduleTimer()
+    }
     func menuNeedsUpdate(_ menu: NSMenu) {
         let s = m.ts()
         func mi(_ t: String, _ sel: String, _ k: String = "", _ sh: Bool = false) { add(menu, t, sel, k, sh) }
@@ -1468,6 +2007,49 @@ private func mkPlan(_ m: Int = 720, _ t: String = "") -> PlannedBreak {
         try z(b.p(now, 1), j(&auto, false), b.p(now, 2, b.pr == "Resuming after automatic pause"), b.p(now, -30, !b.pd))
         try z(b.showReminder(.blink, now: now, preview: true), b.p(now, -30, b.rt == nil), b.sb(), b.esc(false, now))
         try z(rq(b.escapeArmed), b.p(now, -30, !b.escapeArmed))
+    }
+    run("Adaptive scheduler and formatting") {
+        let tsCases = [
+            (-5, "0:00"), (0, "0:00"), (5, "0:05"), (59, "0:59"), (60, "1:00"), (1200, "20:00"), (3665, "1:01:05"),
+        ]
+        try rq(tsCases.allSatisfy { timeString($0.0) == $0.1 })
+        let m = mm(now, false) { $0.showCountdownInMenuBar = false }
+        m.begin()
+        defer { m.stop() }
+        // Countdown hidden & idle off -> deep exact-deadline sleep (~19m55s to heads-up)
+        let wFocus = try rq(m.sched.wake)
+        try rq(m.sched.mode == .full, dt(wFocus, Date()) > 1000)
+        // Reminders stopped -> 0 Hz deep sleep (t.pl == nil)
+        m.en(false)
+        try rq(m.t.pl == nil, m.sched.wake == nil)
+        // Re-enable -> schedules again; indefinite pause without idle -> 0 Hz deep sleep
+        m.en(true)
+        try rq(m.t.pl != nil)
+        m.ps()
+        try rq(m.t.pl == nil, m.sched.wake == nil)
+        // Preview reminder while paused -> arms exact 1.5s expiry wake
+        m.vR(.blink)
+        try rq(m.t.pl != nil, m.sched.wake != nil, dt(try rq(m.sched.wake), Date()) < 2.0)
+        m.dm()
+        try rq(m.t.pl == nil)
+        // Resume + enable countdown -> 1.0 Hz aligned fastCountdown mode
+        m.resume()
+        m.sw(\.showCountdownInMenuBar, true)
+        try rq(m.t.pl != nil, m.sched.mode == .fastCountdown, dt(try rq(m.sched.wake), Date()) <= 1.2)
+        // Screen lock -> 0 Hz deep sleep
+        m.setLocked(true)
+        try rq(m.t.pl == nil)
+        m.setLocked(false)
+        try rq(m.t.pl != nil)
+        // Overnight work-hours open catches exact-minute planned break even after long sleep
+        let n = try noon()
+        let wd = try rq(ScheduleDay(rawValue: cal.component(.weekday, from: n)))
+        let ow = mm(n - 36_000, false, [mkPlan(720, "Noon")]) {
+            ($0.workSchedule.isEnabled, $0.workSchedule.days) = (true, [wd])
+            $0.workSchedule.sharedHours = .init(startMinute: 720, endMinute: 1020)
+        }
+        try ow.p(n - 36_000, ow.pd && ow.pr == "Outside scheduled hours")
+        try ow.p(n + 0.1, ow.e.phase == .preparing && ow.pb?.plan.title == "Noon")
     }
     return fail
 }

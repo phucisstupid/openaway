@@ -19,7 +19,8 @@ private struct Provider: TimelineProvider {
         let b = s.deadline.flatMap {
             s.status.showsCountdown && $0 > a.date ? [E(date: $0, s: s.display(at: $0))] : nil
         }
-        f(Timeline(entries: [a] + (b ?? []), policy: .after(s.deadline ?? a.date + 900)))
+        let policy: TimelineReloadPolicy = s.deadline.map { .after($0) } ?? .never
+        f(Timeline(entries: [a] + (b ?? []), policy: policy))
     }
     private func mk(_ d: Date = Date()) -> E { E(date: d, s: read().display(at: d)) }
     private func read() -> Snap {

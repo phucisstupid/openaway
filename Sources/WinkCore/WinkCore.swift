@@ -264,6 +264,51 @@ public struct WorkSchedule: Val, DR {
         return (days.contains(d) && (s < e ? t >= s && t < e : s > e && t >= s))
             || (days.contains(pv) && ph.startMinute > ph.endMinute && t < ph.endMinute)
     }
+    public func nextTransitionDate(after date: Date, calendar cal: Calendar = .current) -> Date? {
+        guard isEnabled, !days.isEmpty else { return nil }
+        let cur = allowsBreaks(at: date, calendar: cal)
+        var day = cal.startOfDay(for: date)
+        for _ in 0..<9 {
+            guard let nextDay = cal.date(byAdding: .day, value: 1, to: day), nextDay > day else { break }
+            let w = cal.component(.weekday, from: day)
+            guard let d = SD(rawValue: w), let pv = SD(rawValue: w == 1 ? 7 : w - 1) else { break }
+            let (c, ph) = (hr(d), hr(pv))
+            var mins: [Int] = []
+            if days.contains(d) && c.startMinute != c.endMinute {
+                mins.append(c.startMinute)
+                if c.startMinute < c.endMinute { mins.append(c.endMinute) }
+            }
+            if days.contains(pv) && ph.startMinute > ph.endMinute && ph.endMinute > 0 { mins.append(ph.endMinute) }
+            var cands: [Date] = day > date ? [day] : []
+            let probe = day.ad(-1)
+            let dst = cal.timeZone.nextDaylightSavingTimeTransition(after: probe)
+            if let dst, dst >= day && dst < nextDay {
+                if dst > date { cands.append(dst) }
+                for m in mins {
+                    let dc = DateComponents(hour: m / 60, minute: m % 60, second: 0)
+                    for rep in [Calendar.RepeatedTimePolicy.first, .last] {
+                        if let t = cal.nextDate(
+                            after: probe, matching: dc, matchingPolicy: .nextTime, repeatedTimePolicy: rep),
+                            t >= day && t < nextDay && t > date && !cands.contains(t)
+                        {
+                            cands.append(t)
+                        }
+                    }
+                }
+            } else if !mins.isEmpty {
+                let base = cal.dateComponents([.era, .year, .month, .day], from: day)
+                for m in mins {
+                    var dc = base
+                    (dc.hour, dc.minute, dc.second) = (m / 60, m % 60, 0)
+                    if let t = cal.date(from: dc), t >= day && t < nextDay && t > date { cands.append(t) }
+                }
+            }
+            cands.sort()
+            for t in cands where allowsBreaks(at: t, calendar: cal) != cur { return t }
+            day = nextDay
+        }
+        return nil
+    }
     private func hr(_ d: SD) -> WorkHours { usesIndividualHours ? dailyHours[d] ?? sharedHours : sharedHours }
 }
 public struct PlannedBreak: Val, Identifiable, DR {
@@ -287,19 +332,22 @@ public enum BreakPlanner {
         in plans: [PlannedBreak], from start: Date, through end: Date, calendar cal: Calendar,
         handled: [UUID: Date] = [:]
     ) -> PlannedBreakOccurrence? {
+        guard !plans.isEmpty, start <= end else { return nil }
         var day: Date? = cal.startOfDay(for: start)
-        while let cur = day, start <= end, cur <= end {
-            let wd = SD(rawValue: cal.component(.weekday, from: cur))
-            let base = cal.dateComponents([.era, .year, .month, .day], from: cur)
-            let hit = plans.compactMap { p -> PlannedBreakOccurrence? in
-                guard p.isEnabled, let wd, p.days.contains(wd) else { return nil }
-                let dc = mod(base) { ($0.hour, $0.minute, $0.second) = (p.startMinute / 60, p.startMinute % 60, 0) }
-                guard let d = cal.date(from: dc), cal.isDate(d, inSameDayAs: cur), d >= start, d <= end,
-                    handled[p.id].map({ !cal.isDate($0, inSameDayAs: d) }) ?? true
-                else { return nil }
-                return PlannedBreakOccurrence(plan: p, date: d)
-            }.min { $0.date < $1.date }
-            if let hit { return hit }
+        while let cur = day, cur <= end {
+            if let wd = SD(rawValue: cal.component(.weekday, from: cur)) {
+                let base = cal.dateComponents([.era, .year, .month, .day], from: cur)
+                var best: PlannedBreakOccurrence?
+                for p in plans where p.isEnabled && p.days.contains(wd) {
+                    var dc = base
+                    (dc.hour, dc.minute, dc.second) = (p.startMinute / 60, p.startMinute % 60, 0)
+                    guard let d = cal.date(from: dc), cal.isDate(d, inSameDayAs: cur), d >= start, d <= end,
+                        handled[p.id].map({ !cal.isDate($0, inSameDayAs: d) }) ?? true
+                    else { continue }
+                    if best.map({ d < $0.date }) ?? true { best = PlannedBreakOccurrence(plan: p, date: d) }
+                }
+                if let best { return best }
+            }
             day = cal.date(byAdding: .day, value: 1, to: cur).flatMap { $0 > cur ? $0 : nil }
         }
         return nil
@@ -619,6 +667,26 @@ public struct ScreenTimeLog: Codable, Sendable {
             applications = c.ld("applications") ?? [:]
             websiteSeconds = (c.ld("websiteSeconds") as [String: Double]?)?.compactMapValues(pos)
         }
+        fileprivate mutating func add(
+            seconds s: Double, application a: (id: String, name: String)?, website site: String?
+        ) {
+            total += s
+            if let (i, n) = a {
+                if applications[i] != nil {
+                    applications[i]!.name = n
+                    applications[i]!.seconds += s
+                } else {
+                    applications[i] = .init(id: i, name: n, seconds: s)
+                }
+            }
+            if let site {
+                if websiteSeconds == nil {
+                    websiteSeconds = [site: s]
+                } else {
+                    websiteSeconds![site, default: 0] += s
+                }
+            }
+        }
         fileprivate mutating func merge(_ o: Day) {
             total += o.total
             applications.merge(o.applications) {
@@ -650,10 +718,8 @@ public struct ScreenTimeLog: Codable, Sendable {
         while cur < end, let day = c.dateInterval(of: .day, for: cur) {
             let (stop, k, s) = (min(end, day.end), Self.dk(day.start, c), min(end, day.end).gap(cur))
             guard s > 0 else { break }
-            var d = mod(days[k] ?? Day()) { $0.total += s }
-            if let (i, n) = a { map(&d.applications[i]) { .init(id: i, name: n, seconds: ($0?.seconds ?? 0) + s) } }
-            if let site { d.websiteSeconds = (d.websiteSeconds ?? [:]).merging([site: s], uniquingKeysWith: +) }
-            (days[k], cur) = (d, stop)
+            days[k, default: Day()].add(seconds: s, application: a, website: site)
+            cur = stop
         }
     }
     @discardableResult

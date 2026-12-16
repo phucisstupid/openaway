@@ -1,7 +1,9 @@
 import AppKit
 import Carbon
 import Charts
+import Combine
 import EventKit
+import ImageIO
 import SwiftUI
 import WinkCore
 
@@ -29,6 +31,37 @@ private func tap<T>(_ x: T, _ f: (T) -> Void) -> T { ret(f(x), x) }
 @MainActor private let appIconImg: NSImage =
     Bundle.main.url(forResource: "AppIcon", withExtension: "icns").flatMap(NSImage.init(contentsOf:))
     ?? NSApp.applicationIconImage
+private let isPackagedApp = FocusPauseIntent.isPackaged
+@MainActor private var validSymbolCache: [String: Bool] = [:]
+@MainActor private final class PendingGate { var active = false }
+@MainActor private func watchModel(_ m: AppModel, _ onTick: @escaping @MainActor () -> Void) -> AnyCancellable {
+    let gate = PendingGate()
+    return m.objectWillChange.sink { _ in
+        let fire: @MainActor () -> Void = {
+            guard !gate.active else { return }
+            gate.active = true
+            RunLoop.main.perform(inModes: [.common]) {
+                MainActor.assumeIsolated {
+                    gate.active = false
+                    onTick()
+                }
+            }
+        }
+        if Thread.isMainThread { MainActor.assumeIsolated(fire) } else { Task { @MainActor in fire() } }
+    }
+}
+@MainActor private final class Watch<S: Equatable>: ObservableObject {
+    private var last: S
+    private var sub: AnyCancellable?
+    init(_ m: AppModel, _ read: @escaping (AppModel) -> S) {
+        last = read(m)
+        sub = watchModel(m) { [weak self, weak m] in
+            guard let self, let m else { return }
+            let next = read(m)
+            if next != self.last { go(self.objectWillChange.send(), put(&self.last, next)) }
+        }
+    }
+}
 extension String { fileprivate var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) } }
 extension Set { fileprivate mutating func set(_ e: Element, _ on: Bool) { if on { insert(e) } else { remove(e) } } }
 extension Array where Element: Identifiable {
@@ -226,7 +259,8 @@ struct BreakButtonStyle: PrimitiveButtonStyle {
     }
 }
 private struct DF: View {
-    @ObservedObject var m: AppModel
+    let m: AppModel
+    let resetCount: Int
     let cfg: (t: String, p: String, sync: Bool)
     @Binding var v: String
     @Binding var d: String
@@ -237,7 +271,7 @@ private struct DF: View {
         TextField(cfg.t, text: $d, prompt: t(cfg.p)).textFieldStyle(.roundedBorder).focused($ed).onSubmit(commit)
             .onAppear { (rc, d) = (m.settingsResetCount, v) }.onChange(of: v) { if cfg.sync || !ed { d = $0 } }
             .onChange(of: ed) { if $0 { onFocus?() } else if m.settingsResetCount == rc { commit() } }
-            .onChange(of: m.settingsResetCount) { (rc, ed, d) = ($0, false, v) }
+            .onChange(of: resetCount) { (rc, ed, d) = ($0, false, v) }
             .onDisappear { if ed, m.settingsResetCount == rc { commit() } }
     }
     private func commit() { if d != v { go(put(&v, d), put(&d, v)) } }
@@ -280,24 +314,118 @@ private struct NP: View {
         tap(NumberFormatter()) { ($0.numberStyle, $0.allowsFloats, $0.zeroSymbol) = (.none, false, zero) }
     }
 }
-struct BreakBackgroundView: View {
-    @ObservedObject var model: AppModel
-    var isSample = false
+@MainActor private final class BgState: ObservableObject {
+    struct Key: Equatable {
+        let theme: String
+        let blur: Double
+        let imageID: ObjectIdentifier?
+        let path: String?
+    }
+    private let isSample: Bool
+    private var last: Key
+    private var thumb: (id: ObjectIdentifier, path: String?, img: NSImage)?
+    private var sub: AnyCancellable?
+    init(_ m: AppModel, isSample: Bool) {
+        (self.isSample, last) = (isSample, Self.key(m))
+        sub = watchModel(m) { [weak self, weak m] in
+            guard let self, let m else { return }
+            let next = Self.key(m)
+            if next != self.last { go(self.objectWillChange.send(), put(&self.last, next)) }
+        }
+    }
+    private static func key(_ m: AppModel) -> Key {
+        let th = m.settings.breakTheme
+        let id = th == "blurImage" ? m.breakImage.map(ObjectIdentifier.init) : nil
+        return Key(theme: th, blur: m.settings.breakImageBlurRadius, imageID: id, path: m.settings.breakImagePath)
+    }
+    func displayImage(for m: AppModel) -> NSImage? {
+        guard m.settings.breakTheme == "blurImage", let img = m.breakImage else { return ret(put(&thumb, nil), nil) }
+        guard isSample else { return img }
+        let (id, path) = (ObjectIdentifier(img), m.settings.breakImagePath)
+        if let t = thumb, t.id == id, t.path == path { return t.img }
+        let out = Self.thumbnail(for: img, path: path, maxPixels: 600)
+        return ret(put(&thumb, (id, path, out)), out)
+    }
+    private static func thumbnail(for img: NSImage, path: String?, maxPixels: Int) -> NSImage {
+        if let path, let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil) {
+            let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+            let pw = (props?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+            let ph = (props?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+            if pw > 0, ph > 0, max(pw, ph) <= maxPixels { return img }
+            let opts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true, kCGImageSourceThumbnailMaxPixelSize: maxPixels,
+            ]
+            if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
+                return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+            }
+        }
+        guard let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return img }
+        let (w, h) = (cg.width, cg.height)
+        guard max(w, h) > maxPixels else { return img }
+        let sc = CGFloat(maxPixels) / CGFloat(max(w, h))
+        let (tw, th) = (max(1, Int((CGFloat(w) * sc).rounded())), max(1, Int((CGFloat(h) * sc).rounded())))
+        guard
+            let ctx = CGContext(
+                data: nil, width: tw, height: th, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return img }
+        ctx.interpolationQuality = .high
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: tw, height: th))
+        return ctx.makeImage().map { NSImage(cgImage: $0, size: NSSize(width: tw, height: th)) } ?? img
+    }
+}
+private struct BreakBgContent: View, Equatable {
+    let theme: String
+    let image: NSImage?
+    let imageID: ObjectIdentifier?
+    let blurRadius: CGFloat
+    let isSample: Bool
+    let reduceTransparency: Bool
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.theme == rhs.theme && lhs.imageID == rhs.imageID && lhs.blurRadius == rhs.blurRadius
+            && lhs.isSample == rhs.isSample && lhs.reduceTransparency == rhs.reduceTransparency
+    }
     var body: some View {
-        let r = CGFloat(model.settings.breakImageBlurRadius)
+        let r = blurRadius
         let cols: [Color] = [Color(.sRGB, red: 0.58, green: 0.76, blue: 0.84), .gray, .indigo]
         let grad = LinearGradient(colors: cols, startPoint: .topLeading, endPoint: .bottomTrailing)
         Group {
-            if model.settings.breakTheme == "blurImage", let img = model.breakImage {
+            if theme == "blurImage", let img = image {
                 GeometryReader { g in
                     let (w, h) = (g.size.width, g.size.height)
-                    Image(nsImage: img).resizable().scaledToFill().frame(width: w + r * 3, height: h + r * 3)
-                        .blur(radius: r, opaque: true).position(x: w / 2, y: h / 2)
+                    let base = Image(nsImage: img).resizable().scaledToFill()
+                    if r > 0 {
+                        base.frame(width: w + r * 3, height: h + r * 3)
+                            .blur(radius: r, opaque: true).position(x: w / 2, y: h / 2)
+                    } else {
+                        base.frame(width: w, height: h).position(x: w / 2, y: h / 2)
+                    }
                 }.clipped()
             } else {
                 either(isSample, grad, DeskBlur())
             }
         }.overlay(.black.opacity(0.58)).allowsHitTesting(false).a0()
+    }
+}
+struct BreakBackgroundView: View, Equatable {
+    let model: AppModel
+    let isSample: Bool
+    @StateObject private var state: BgState
+    @Environment(\.accessibilityReduceTransparency) private var rt
+    init(model: AppModel, isSample: Bool = false) {
+        (self.model, self.isSample) = (model, isSample)
+        _state = StateObject(wrappedValue: BgState(model, isSample: isSample))
+    }
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model && lhs.isSample == rhs.isSample
+    }
+    var body: some View {
+        let img = state.displayImage(for: model)
+        BreakBgContent(
+            theme: model.settings.breakTheme, image: img, imageID: img.map(ObjectIdentifier.init),
+            blurRadius: CGFloat(model.settings.breakImageBlurRadius), isSample: isSample, reduceTransparency: rt
+        ).equatable()
     }
 }
 private struct DeskBlur: NSViewRepresentable {
@@ -309,21 +437,78 @@ private struct DeskBlur: NSViewRepresentable {
     }
     func updateNSView(_ view: NSVisualEffectView, context: Context) {}
 }
+@MainActor private func breakCountdownText(_ secs: Int, _ sm: Bool, _ anim: Bool) -> some View {
+    t(timeString(secs)).font(.system(size: sm ? 54 : 88, weight: .light, design: .rounded)).mono()
+        .lineLimit(1).minimumScaleFactor(0.5).layoutPriority(1).aL("Time remaining")
+        .aV(spokenDuration(secs)).numAnim(secs, anim)
+}
+private struct BreakCountdownLeaf: View {
+    let model: AppModel
+    let small, animate: Bool
+    @StateObject private var watch: Watch<Int>
+    init(model: AppModel, small: Bool, animate: Bool) {
+        (self.model, self.small, self.animate) = (model, small, animate)
+        _watch = StateObject(wrappedValue: Watch(model) { $0.engine.remainingSeconds })
+    }
+    var body: some View { breakCountdownText(model.engine.remainingSeconds, small, animate) }
+}
+private struct BreakEscapeHintLeaf: View {
+    let model: AppModel
+    let hold: Bool
+    let isPreviewing: Bool
+    let reduceMotion: Bool
+    let contrast: ColorSchemeContrast
+    @StateObject private var watch: Watch<Bool>
+    init(model: AppModel, hold: Bool, isPreviewing: Bool, reduceMotion: Bool, contrast: ColorSchemeContrast) {
+        (self.model, self.hold, self.isPreviewing, self.reduceMotion, self.contrast) = (
+            model, hold, isPreviewing, reduceMotion, contrast
+        )
+        _watch = StateObject(wrappedValue: Watch(model) { $0.escapeArmed })
+    }
+    var body: some View {
+        let armed = model.escapeArmed
+        let esc = "Press Esc \(armed ? "again" : "twice") to \(hold ? "end" : "skip")"
+        let hint = isPreviewing ? "Esc to close preview" : esc
+        t(hint).font(.callout.weight(armed ? .semibold : .regular)).foregroundStyle(.white)
+            .opacity(armed || contrast == .increased ? 1 : 0.8)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: armed)
+    }
+}
 struct BreakOverlayView: View {
-    @ObservedObject var model: AppModel
+    private enum OverlayKey: Equatable {
+        case sample(Bool, Bool, String, String, Int, Int)
+        case live(Bool, BreakKind, BreakKind, Bool, Bool, Bool, Bool, String, Bool, Int)
+    }
+    let model: AppModel
+    var sampleKind: BreakKind?
+    @StateObject private var watch: Watch<OverlayKey>
     @Environment(\.accessibilityReduceMotion) private var rm
     @Environment(\.colorSchemeContrast) private var contrast
-    var sampleKind: BreakKind?
+    init(model: AppModel, sampleKind: BreakKind? = nil) {
+        (self.model, self.sampleKind) = (model, sampleKind)
+        let isSample = sampleKind != nil
+        _watch = StateObject(wrappedValue: Watch(model) { Self.key($0, isSample: isSample) })
+    }
+    private static func key(_ m: AppModel, isSample: Bool) -> OverlayKey {
+        let s = m.settings
+        if isSample {
+            return .sample(
+                m.bp.showsClock, m.bp.showsTitle, s.breakMessage, m.bp.longBreakMessage,
+                s.breakDurationSeconds, s.longBreakDurationMinutes)
+        }
+        let kind = m.isPreviewing ? m.previewBreakKind : m.engine.currentBreakKind
+        let defS = kind == .long ? s.longBreakDurationMinutes * 60 : s.breakDurationSeconds
+        return .live(
+            m.isPreviewing, m.previewBreakKind, m.engine.currentBreakKind, m.engine.isHoldingCompletedBreak,
+            m.engine.isStrictBreak, m.bp.showsClock, m.bp.showsTitle, m.displayBreakMessage, m.canSnooze, defS)
+    }
     var body: some View {
         let (m, live, s) = (model, sampleKind == nil && !model.isPreviewing, model.settings)
         let kind = sampleKind ?? (m.isPreviewing ? m.previewBreakKind : m.engine.currentBreakKind)
         let (hold, strict) = (live && m.engine.isHoldingCompletedBreak, live && m.engine.isStrictBreak)
         let defS = kind == .long ? s.longBreakDurationMinutes * 60 : s.breakDurationSeconds
-        let secs = live ? m.engine.remainingSeconds : defS
         let sMsg = kind == .long ? m.bp.longBreakMessage : s.breakMessage
         let msg = hold ? "Break complete" : (sampleKind == nil ? m.displayBreakMessage : sMsg)
-        let esc = "Press Esc \(m.escapeArmed ? "again" : "twice") to \(hold ? "end" : "skip")"
-        let hint = m.isPreviewing ? "Esc to close preview" : esc
         GeometryReader { geo in
             let (sm, w) = (geo.size.height < 500, min(960, geo.size.width))
             let clock = TimelineView(.everyMinute) { ctx in
@@ -332,9 +517,6 @@ struct BreakOverlayView: View {
                     .foregroundStyle(.white).accessibilityElement(children: .ignore).aL("Current time")
                     .accessibilityValue(time)
             }.padding(.top).mH(.top)
-            let hintV = t(hint).font(.callout.weight(m.escapeArmed ? .semibold : .regular)).foregroundStyle(.white)
-                .opacity(m.escapeArmed || contrast == .increased ? 1 : 0.8)
-                .animation(rm ? nil : .easeInOut(duration: 0.15), value: m.escapeArmed)
             let mid = VStack {
                 when(strict, Label("Strict break", systemImage: "lock.fill").font(sm ? .headline : .title3))
                 if hold || m.bp.showsTitle {
@@ -342,15 +524,21 @@ struct BreakOverlayView: View {
                         .multilineTextAlignment(.center).lineLimit(sm ? 4 : 6).minimumScaleFactor(0.35).aT()
                 }
                 if !hold {
-                    t(timeString(secs)).font(.system(size: sm ? 54 : 88, weight: .light, design: .rounded)).mono()
-                        .lineLimit(1).minimumScaleFactor(0.5).layoutPriority(1).aL("Time remaining")
-                        .aV(spokenDuration(secs)).numAnim(secs, live && !rm)
+                    if live {
+                        BreakCountdownLeaf(model: m, small: sm, animate: !rm)
+                    } else {
+                        breakCountdownText(defS, sm, false)
+                    }
                 }
             }.frame(width: w).foregroundStyle(.white)
+            let hintV = BreakEscapeHintLeaf(
+                model: m, hold: hold, isPreviewing: m.isPreviewing, reduceMotion: rm, contrast: contrast)
             let bot = either(
                 !strict && sampleKind == nil, v(actions(sm, hold), hintV).wraps().mH(.bottom), Spacer().mH())
             v(either(m.bp.showsClock, clock, Spacer().mH()), g(mid, bot)).mInf()
-        }.scenePadding().background { BreakBackgroundView(model: m, isSample: sampleKind != nil).ignoresSafeArea() }
+        }.scenePadding().background {
+            BreakBackgroundView(model: m, isSample: sampleKind != nil).equatable().ignoresSafeArea()
+        }
     }
     @ViewBuilder private func actions(_ sm: Bool, _ hold: Bool) -> some View {
         let snz = bt("Snooze 5 min") { model.snooze(minutes: 5) }.aL("Snooze for 5 minutes").dis(!model.canSnooze)
@@ -369,15 +557,26 @@ struct BreakOverlayView: View {
         #endif
     }
 }
-struct WellnessReminderView: View {
-    @ObservedObject var model: AppModel
-    @ViewState private var r = ViewSpacing.standardDistance(along: .horizontal)
-    var body: some View {
-        let body = either(model.isShowingHeadsUp && !model.isReminderPreview, headsUp, card).padding()
-        body.coordinateSpace(name: "reminder").modifier(ReminderSurface(cornerRadius: r)).padding()
-            .environment(\.controlActiveState, .key)
+private struct HeadsUpLeaf: View {
+    private struct Key: Equatable {
+        let title, symbol, spoken: String
+        let secs: Int
+        let canSnooze: Bool
     }
-    private var headsUp: some View {
+    let model: AppModel
+    let onCorner: (CGFloat) -> Void
+    @StateObject private var watch: Watch<Key>
+    init(model: AppModel, onCorner: @escaping (CGFloat) -> Void) {
+        (self.model, self.onCorner) = (model, onCorner)
+        _watch = StateObject(wrappedValue: Watch(model) { Self.key($0) })
+    }
+    private static func key(_ m: AppModel) -> Key {
+        let st = m.timerStatus()
+        return Key(
+            title: st.title, symbol: st.symbol, spoken: st.spokenSummary, secs: m.engine.remainingSeconds,
+            canSnooze: m.canSnooze)
+    }
+    var body: some View {
         let (st, secs) = (model.timerStatus(), model.engine.remainingSeconds)
         let ttl = t(secs > 0 ? "\(st.title) in \(secs)s" : st.title).font(.title3.weight(.semibold)).mono()
         let snz = ControlGroup {
@@ -386,11 +585,36 @@ struct WellnessReminderView: View {
             }
         }.dis(!model.canSnooze)
         let bot = h(snz, bt("Start Now") { model.startNextBreak() }.pBtn()).controlSize(.large)
-            .onGeometryChange(for: CGFloat.self, of: Self.corner) { r = $0 }
+            .onGeometryChange(for: CGFloat.self, of: WellnessReminderView.corner, action: onCorner)
         let txt = vl(ttl.aL(st.spokenSummary).aT(), t("Starts after 3 seconds without input.").font(.subheadline))
-        return vl(h(img(st.symbol).font(.title).a0(), txt), bot).fz()
+        vl(h(img(st.symbol).font(.title).a0(), txt), bot).fz()
     }
-    @Sendable private nonisolated static func corner(_ p: GeometryProxy) -> CGFloat {
+}
+struct WellnessReminderView: View {
+    private struct RemKey: Equatable {
+        let headsUp: Bool
+        let kind: ReminderKind
+        let app: WA
+    }
+    let model: AppModel
+    @StateObject private var watch: Watch<RemKey>
+    @ViewState private var r = ViewSpacing.standardDistance(along: .horizontal)
+    init(model: AppModel) {
+        self.model = model
+        _watch = StateObject(
+            wrappedValue: Watch(model) {
+                RemKey(
+                    headsUp: $0.isShowingHeadsUp && !$0.isReminderPreview, kind: $0.reminderKind,
+                    app: $0.wellnessAppearance(for: $0.reminderKind))
+            })
+    }
+    var body: some View {
+        let body = either(model.isShowingHeadsUp && !model.isReminderPreview, headsUp, card).padding()
+        body.coordinateSpace(name: "reminder").modifier(ReminderSurface(cornerRadius: r)).padding()
+            .environment(\.controlActiveState, .key)
+    }
+    private var headsUp: some View { HeadsUpLeaf(model: model) { r = $0 } }
+    @Sendable nonisolated static func corner(_ p: GeometryProxy) -> CGFloat {
         let f = p.frame(in: .named("reminder"))
         return f.minX + f.height / 2
     }
@@ -410,7 +634,12 @@ struct WellnessReminderView: View {
     }
 }
 struct DashboardView: View {
-    @ObservedObject var model: AppModel
+    let model: AppModel
+    @StateObject private var watch: Watch<String>
+    init(model: AppModel) {
+        self.model = model
+        _watch = StateObject(wrappedValue: Watch(model) { $0.selectedPage })
+    }
     static let pages: [(id: String, title: String, symbol: String)] = [
         ("general", "General", "gearshape"), ("breaks", "Breaks", "cup.and.saucer"),
         ("wellness", "Wellness Reminders", "leaf"), ("pauses", "Automation", "bolt"),
@@ -420,94 +649,48 @@ struct DashboardView: View {
     var body: some View { Page(m: model).id(model.selectedPage).formStyle(.grouped).toggleStyle(.switch).mInf() }
 }
 struct DashboardSidebarView: View {
-    @ObservedObject var model: AppModel
+    let model: AppModel
+    @StateObject private var watch: Watch<String>
     @FocusState private var foc: Bool
+    init(model: AppModel) {
+        self.model = model
+        _watch = StateObject(wrappedValue: Watch(model) { $0.selectedPage })
+    }
     var body: some View {
         let hdr = h(appIcon(28), t("Wink").font(.title3.weight(.semibold)).aT()).padding([.horizontal, .top])
-        let list = List(selection: $model.selectedPage) {
+        let sel = bind({ model.selectedPage }, { model.selectedPage = $0 })
+        let list = List(selection: sel) {
             ForEach(DashboardView.pages, id: \.id) { Label($0.title, systemImage: $0.symbol).lineLimit(1).tag($0.id) }
         }.listStyle(.sidebar).scrollContentBackground(.hidden).focused($foc).task { foc = true }
         vl(hdr, list)
     }
 }
-private struct Page: View {
-    private typealias CM = CalendarPauseMonitor
-    private typealias BC = BrowserConnection
-    private typealias CW = CustomWellnessReminder
-    private typealias BS = BreakSoundSettings
-    private typealias PB = PlannedBreak
-    private typealias SA = ShortcutAction
-    private typealias Usage = (id: String, name: String, seconds: TimeInterval)
-    private typealias DayN = (date: Date, completed: Int)
-    @ObservedObject var m: AppModel
+private struct FocusOverviewView: View {
+    private struct Key: Equatable {
+        let title, symbol, spoken: String
+        let seconds: Int?
+        let detail: String?
+        let phase: SessionPhase
+        let hasActive, isHolding, isStrict, isManual, canCustom, canRestart, isStopped, isPreviewing: Bool
+        let plannedTitle: String?
+    }
+    let m: AppModel
+    @StateObject private var watch: Watch<Key>
     @Environment(\.accessibilityReduceMotion) private var rm
-    @Environment(\.colorSchemeContrast) private var contrast
-    @ViewState private var ui = (
-        cf: false, err: nil as String?, k: BreakKind.short, sc: NSScreen.screens, d0: "", d1: "",
-        p: nil as PB?, w: nil as CW?, dt: nil as Date?, sm: nil as (a: SA, t: String)?
-    )
-    @ViewState private var cal = (ok: CM.hasAccess, ask: CM.canRequestAccess, req: false, tok: 0, c: [PauseCalendar]())
-    @ViewState private var br = (b: SupportedBrowser.chrome, st: BrowserRegistrationStatus.notConnected, dom: false)
-    private var s: Binding<AppSettings> { $m.settings }
-    private var ms: AppSettings { m.settings }
-    private var pg: String { m.selectedPage }
-    private var isGen: Bool { !["breaks", "wellness", "pauses", "shortcuts", "insights", "about"].contains(pg) }
-    @ViewBuilder var body: some View {
-        if pg == "about" {
-            let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String).map {
-                "Version \($0)"
-            }
-            let sub = t(ver ?? "Development build").font(.subheadline.monospacedDigit()).muted()
-            let lnk = Link("Wink on GitHub", destination: URL(string: "https://github.com/phucisstupid/wink")!)
-            let desc = g(t("An independent eye break reminder for macOS.").muted(), lnk)
-            v(g(appIcon(78), v(t("Wink").font(.title.bold()).aT(), sub)), desc).multilineTextAlignment(.center)
-                .scenePadding().mInf()
-        } else {
-            Form {
-                switch pg {
-                case "wellness": wellnessSections
-                case "breaks": scheduleSections
-                case "pauses": autoPauseSections
-                case "shortcuts": shortcutsSections
-                case "insights": insightsSections
-                default: generalSections
-                }
-            }
-            .onAppear { if isGen { m.refreshLaunchAtLoginStatus() } else if pg == "pauses" { loadBrowser() } }
-            .onDisappear { if pg == "shortcuts" { m.coordinator?.setShortcutRecording(false) } }
-            .task(id: "\(cal.ok):\(cal.tok)") {
-                let loaded = pg == "pauses" && cal.ok ? await CM.availableCalendars() : []
-                if !Task.isCancelled { cal.c = loaded }
-            }
-            .onNotif(NSApplication.didBecomeActiveNotification) {
-                if isGen { m.refreshLaunchAtLoginStatus() }
-                if pg == "pauses" { go(reloadCal(), put(&br.st, BC.registrationStatus(br.b))) }
-            }
-            .onNotif(NSApplication.didChangeScreenParametersNotification) { if isGen { ui.sc = NSScreen.screens } }
-            .onNotif(.EKEventStoreChanged) { if pg == "pauses" { reloadCal() } }
-            .onChange(of: ms.soundEnabled) { if isGen, !$0 { ui.err = nil } }
-            .onChange(of: br.b) { _ in if pg == "pauses" { loadBrowser() } }
-            .onChange(of: m.settingsResetCount) { _ in if pg == "pauses" { loadBrowser() } else { ui.err = nil } }
-        }
+    init(m: AppModel) {
+        self.m = m
+        _watch = StateObject(wrappedValue: Watch(m, Self.key))
     }
-    @ViewBuilder private var generalSections: some View {
-        let (sched, chev) = (m.eyeBreakSchedule, img("chevron.forward").font(.caption.weight(.semibold)).a0())
-        let row = lc("Eye break schedule", h(t(sched).multilineTextAlignment(.trailing), chev).muted())
-        let sRow = btn({ m.selectedPage = "breaks" }, row.contentShape(Rectangle())).buttonStyle(.plain)
-            .aL("Eye break schedule").aV(sched).aH("Opens Breaks settings").help("Open Breaks settings")
-        let cs = segRow("Color scheme", s.appearance, [("System", "system"), ("Light", "light"), ("Dark", "dark")])
-        Section { g(focusOverview, sRow) }
-        Section { g(tg("Launch at login", s.launchAtLogin), warn(m.launchAtLoginError)) }
-        Section("Appearance") { g(cs, tg("Show countdown in menu bar", s.showCountdownInMenuBar)) }
-        g(breakScreen, breakSounds)
-        let endEd: Fn = { _ = m.coordinator?.endDashboardEditing() }
-        let rst = "This resets all preferences and removes imported images and sounds. Your activity history is kept."
-        Section { bt("Reset to Defaults…") { go(endEd(), put(&ui.cf, true)) } }
-            .cAlert("Reset settings to defaults?", $ui.cf, "Reset to Defaults", true, rst) {
-                go(endEd(), m.resetSettings())
-            }
+    private static func key(_ m: AppModel) -> Key {
+        let st = m.timerStatus()
+        return Key(
+            title: st.title, symbol: st.symbol, spoken: st.spokenSummary, seconds: st.seconds, detail: st.detail,
+            phase: m.engine.phase, hasActive: m.engine.hasActiveBreak, isHolding: m.engine.isHoldingCompletedBreak,
+            isStrict: m.engine.isStrictBreak, isManual: m.isManuallyPaused, canCustom: m.canStartCustomBreak,
+            canRestart: m.canRestartCycle, isStopped: m.isStopped, isPreviewing: m.isPreviewing,
+            plannedTitle: m.canStartCustomBreak ? m.plannedBreakActionTitle : nil)
     }
-    private var focusOverview: some View {
+    var body: some View {
         let st = m.timerStatus()
         let ttl = m.engine.phase == .focusing && st.seconds != nil ? "Next \(st.title.lowercased())" : st.title
         let head = vl(t(ttl).font(.headline), opt(st.detail) { t($0).muted().wraps() })
@@ -535,10 +718,349 @@ private struct Page: View {
         let acts = HStack { either(m.isPreviewing, bt("Close Preview") { m.closePreview() }, hold) }.controlSize(.large)
         let top = h(img(st.symbol).font(.title).foregroundStyle(.tint).a0(), head, g(Spacer(), cd))
             .aI(st.spokenSummary, st.detail ?? "").aT()
-        return vl(top, when(!m.engine.isStrictBreak, acts))
+        vl(top, when(!m.engine.isStrictBreak, acts))
+    }
+}
+@MainActor private final class InsightsStore: ObservableObject {
+    typealias Usage = (id: String, name: String, seconds: TimeInterval)
+    typealias DayN = (date: Date, completed: Int)
+    struct Key: Equatable {
+        let selected: Date?
+        let today: Date
+        let calID: Calendar.Identifier
+        let tzSec: Int
+        let recCount: Int
+        let recFirst, recLast: UUID?
+        let recordST, recordApp, stEmpty: Bool
+        let dayTotalSec, dayAppCount, daySiteCount: Int
+    }
+    struct Snap {
+        let cal: Calendar
+        let today, date: Date
+        let total: TimeInterval
+        let completed, rested, skipped, wkTot: Int
+        let week: [DayN]
+        let recent: [BreakRecord]
+        let apps, sites: [Usage]
+        let isEmpty: Bool
+    }
+    private weak var model: AppModel?
+    private var selected: Date?
+    private var dayEnd: Date?
+    private var lastKey: Key
+    private(set) var snap: Snap
+    private var sub: AnyCancellable?
+    init(_ m: AppModel) {
+        model = m
+        (lastKey, snap, dayEnd) = Self.build(m, selected: nil)
+        sub = watchModel(m) { [weak self] in self?.refreshNow() }
+    }
+    func selectDay(_ d: Date?) { go(put(&selected, d), refreshNow()) }
+    func refreshNow() {
+        guard let m = model else { return }
+        let k = Self.key(m, selected: selected, cachedToday: lastKey.today, dayEnd: dayEnd, last: lastKey)
+        if k != lastKey {
+            objectWillChange.send()
+            (lastKey, snap, dayEnd) = Self.build(m, selected: selected)
+        }
+    }
+    private static func key(
+        _ m: AppModel, selected: Date?, cachedToday: Date?, dayEnd: Date?, last: Key?
+    ) -> Key {
+        let (cal, now) = (Calendar.current, Date())
+        let tzSec = cal.timeZone.secondsFromGMT(for: now)
+        let today: Date =
+            if let ct = cachedToday, let de = dayEnd, let last, now >= ct, now < de,
+                cal.identifier == last.calID, tzSec == last.tzSec
+            { ct } else { cal.startOfDay(for: now) }
+        let date = min(selected ?? today, today)
+        let log = m.screenTime.log.day(containing: date, calendar: cal)
+        return Key(
+            selected: selected, today: today, calID: cal.identifier, tzSec: tzSec,
+            recCount: m.records.count, recFirst: m.records.first?.id, recLast: m.records.last?.id,
+            recordST: m.settings.recordScreenTime, recordApp: m.settings.recordAppUsage,
+            stEmpty: m.screenTime.log.isEmpty, dayTotalSec: Int(log.total), dayAppCount: log.applications.count,
+            daySiteCount: log.websites.count)
+    }
+    private static func rank(_ entries: [Usage]) -> [Usage] {
+        entries.sorted {
+            $0.seconds == $1.seconds
+                ? $0.name.localizedStandardCompare($1.name) == .orderedAscending : $0.seconds > $1.seconds
+        }
+    }
+    private static func build(_ m: AppModel, selected: Date?) -> (Key, Snap, Date?) {
+        let cal = Calendar.current
+        let k = key(m, selected: selected, cachedToday: nil, dayEnd: nil, last: nil)
+        let (today, date) = (k.today, min(selected ?? k.today, k.today))
+        let log = m.screenTime.log.day(containing: date, calendar: cal)
+        let week: [DayN] = (0..<7).reversed().compactMap { o in
+            cal.date(byAdding: .day, value: -o, to: today).map { ($0, m.completedCount(on: $0)) }
+        }
+        let s = Snap(
+            cal: cal, today: today, date: date, total: log.total, completed: m.completedCount(on: date),
+            rested: m.restedSeconds(on: date), skipped: m.skippedCount(on: date),
+            wkTot: week.reduce(0) { $0 + $1.completed }, week: week, recent: m.recentBreaks(on: date),
+            apps: rank(log.applications.values.map { ($0.id, $0.name, $0.seconds) }),
+            sites: rank(log.websites.map { ($0.key, $0.key, $0.value) }),
+            isEmpty: m.records.isEmpty && m.screenTime.log.isEmpty)
+        return (k, s, cal.dateInterval(of: .day, for: today)?.end)
+    }
+}
+private struct InsightsView: View {
+    private typealias Usage = InsightsStore.Usage
+    private typealias DayN = InsightsStore.DayN
+    let m: AppModel
+    @StateObject private var store: InsightsStore
+    @Environment(\.colorSchemeContrast) private var contrast
+    @ViewState private var cf = false
+    init(m: AppModel) {
+        self.m = m
+        _store = StateObject(wrappedValue: InsightsStore(m))
+    }
+    var body: some View {
+        let sn = store.snap
+        let (cal, today, date, total) = (sn.cal, sn.today, sn.date, sn.total)
+        let (completed, skipped) = (sn.completed, sn.skipped)
+        let step = { (d: Int) in if let x = cal.date(byAdding: .day, value: d, to: date) { selectDay(x, today, cal) } }
+        let dB = bind({ date }, { selectDay($0, today, cal) })
+        let pkr = DatePicker("Activity date", selection: dB, in: ...today, displayedComponents: .date).lblH().fz()
+        let prevB = dayBtn("Previous day", "chevron.left") { step(-1) }
+        let nextB = dayBtn("Next day", "chevron.right") { step(1) }.dis(date == today)
+        let hd = dateHeading(date, today, cal).font(.title2.weight(.semibold)).aT()
+        let nav = h(g(hd, Spacer()), prevB, g(pkr, nextB))
+        let fOk = total > 0 || m.settings.recordScreenTime
+        let stats = HStack(alignment: .top) {
+            g(metric("Completed", "\(completed)"), metric("Rest time", dur(TimeInterval(sn.rested))))
+            g(metric("Ended early", "\(skipped)"), when(fOk, metric("Focused time", dur(total))))
+        }
+        let noAct = t(date == today ? "No breaks yet today." : "No breaks recorded on this day.").muted()
+        Section { vl(nav, either(completed + skipped == 0 && total == 0, noAct, stats)) }
+        when(sn.wkTot > 0, weeklyBreaks(sn.week, sn.wkTot, date, today, cal))
+        if !sn.recent.isEmpty {
+            Section("Recent breaks") {
+                ForEach(sn.recent) { r in
+                    let def = r.kind == .long ? ("Long break", "figure.walk") : ("Eye break", "eye")
+                    let (pT, cT) = (("Planned break", "calendar"), ("Custom break", "timer"))
+                    let (ttl, sym) = r.source == .planned ? pT : r.source == .custom ? cT : def
+                    let icon = img(sym).foregroundStyle(r.completed ? Color.accentColor : .secondary).frame(width: 21)
+                        .a0()
+                    let left = vl(t(r.title ?? ttl), Text(r.date, format: .dateTime.hour().minute()).cap())
+                    let dStr = dur(TimeInterval(r.durationSeconds))
+                    let durT = t(dStr).font(.subheadline.weight(.medium).monospacedDigit())
+                    let rLbl = r.completed ? "Completed" : "Ended early"
+                    let right = VStack(alignment: .trailing) { g(durT, t(rLbl).cap()) }
+                    h(h(icon, left), Spacer(), right.fixedSize(horizontal: true, vertical: false)).aX()
+                }
+            }
+        }
+        if !sn.apps.isEmpty { Section("Foreground apps") { usageRanking(sn.apps, total, "More apps") } }
+        if !sn.sites.isEmpty { Section("Websites") { usageRanking(sn.sites, total, "More websites") } }
+        let clrMsg =
+            "This permanently deletes your break history and saved screen time, including app and website activity."
+        let clrB = bt("Clear History…", r: .destructive) { cf = true }.dis(sn.isEmpty)
+        let recST = bind({ m.settings.recordScreenTime }, { m.settings.recordScreenTime = $0 })
+        let recApp = bind({ m.settings.recordAppUsage }, { m.settings.recordAppUsage = $0 })
+        let actR = g(
+            tg("Record focused screen time", recST),
+            tg("Include foreground app names", recApp).dis(!m.settings.recordScreenTime), clrB)
+        fsec("Activity data", "Activity stays on this Mac. Screen time is saved for 90 days.", actR)
+            .cAlert("Clear all activity history?", $cf, "Clear History", true, clrMsg) {
+                go(m.clearHistory(), store.selectDay(nil))
+            }
+            .onNotif(.NSCalendarDayChanged) { store.refreshNow() }
+    }
+    private func selectDay(_ d: Date, _ today: Date, _ cal: Calendar) {
+        let day = min(cal.startOfDay(for: d), today)
+        store.selectDay(day == today ? nil : day)
+    }
+    private func dateHeading(_ d: Date, _ today: Date, _ cal: Calendar) -> Text {
+        if d == today { return t("Today") }
+        if cal.isDateInYesterday(d) { return t("Yesterday") }
+        let dt = Date.FormatStyle.dateTime
+        if let w = cal.date(byAdding: .day, value: -6, to: today), d >= w { return Text(d, format: dt.weekday(.wide)) }
+        let fmt = dt.weekday(.abbreviated).month(.abbreviated).day()
+        return cal.isDate(d, equalTo: today, toGranularity: .year) ? Text(d, format: fmt) : Text(d, format: fmt.year())
+    }
+    private func dayBtn(_ l: String, _ sym: String, _ f: @escaping Fn) -> some View {
+        btn(f, img(sym).frame(width: 12)).controlSize(.small).help(l).aL(l)
+    }
+    private func metric(_ l: String, _ val: String) -> some View {
+        let num = t(val).font(.title3.weight(.semibold).monospacedDigit()).lineLimit(1).minimumScaleFactor(0.7)
+        return vl(num, t(l).cap()).frame(maxWidth: .infinity, alignment: .leading).aI(l, val)
+    }
+    private func weeklyBreaks(_ week: [DayN], _ total: Int, _ sel: Date, _ today: Date, _ cal: Calendar) -> some View {
+        let step = max(1, ((week.map(\.completed).max() ?? 0) + 3) / 4)
+        let (limit, days, xFmt) = (step * 4, week.map(\.date), Date.FormatStyle.dateTime.weekday(.abbreviated))
+        let cLbl = "Completed breaks over the last seven days"
+        let chart = Chart(week, id: \.date) { d in
+            let op = d.date == sel ? 1 : (contrast == .increased ? 0.65 : 0.45)
+            let cnt = d.completed == 1 ? "1 completed break" : "\(d.completed) completed breaks"
+            BarMark(x: .value("Day", d.date, unit: .day), y: .value("Completed breaks", d.completed))
+                .foregroundStyle(Color.accentColor.opacity(op))
+                .accessibilityLabel(Text(d.date, format: .dateTime.weekday(.wide).month().day()))
+                .accessibilityValue(cnt + (d.date == sel ? ", selected" : ""))
+        }.chartYScale(domain: 0...limit)
+            .chartXAxis { AxisMarks(values: days) { AxisValueLabel(format: xFmt, centered: true) } }
+            .chartYAxis {
+                AxisMarks(position: .leading, values: Array(stride(from: 0, through: limit, by: step))) {
+                    AxisGridLine()
+                    AxisValueLabel()
+                }
+            }
+            .chartOverlay { pr in
+                GeometryReader { geo in
+                    Color.clear.contentShape(Rectangle()).onTapGesture { chartTap(pr, geo, $0, week, today, cal) }
+                }.a0()
+            }.frame(height: 126).aC().aL(cLbl).help("Select a day to see its activity.")
+        return Section("Last 7 days") { vl(lcv("Completed breaks", "\(total)"), chart) }
+    }
+    private func chartTap(_ pr: ChartProxy, _ g: GeometryProxy, _ loc: CGPoint, _ wk: [DayN], _ td: Date, _ c: Calendar)
+    {
+        let p: CGRect?
+        if #available(macOS 14, *) { p = pr.plotFrame.map { g[$0] } } else { p = g[pr.plotAreaFrame] }
+        guard let p, p.contains(loc), let d: Date = pr.value(atX: loc.x - p.minX),
+            wk.contains(where: { c.isDate($0.date, inSameDayAs: d) })
+        else { return }
+        selectDay(d, td, c)
+    }
+    @ViewBuilder private func usageRanking(_ ranked: [Usage], _ total: TimeInterval, _ more: String) -> some View {
+        ForEach(ranked.prefix(4), id: \.id) { usageRow($0, total) }
+        if ranked.count > 4 {
+            let rest = ranked.dropFirst(4)
+            DisclosureGroup("\(more) (\(ranked.count - 4))") { ForEach(rest, id: \.id) { usageRow($0, total) } }
+        }
+    }
+    private func usageRow(_ e: Usage, _ total: TimeInterval) -> some View {
+        let bar = ProgressView(value: min(max(e.seconds / max(total, 1), 0), 1)).frame(width: 70).a0()
+        let txt = t(dur(e.seconds)).font(.callout.monospacedDigit()).muted().frame(minWidth: 92, alignment: .trailing)
+        return lc(h(bar, txt), t(e.name).tHelp(e.name)).aX()
+    }
+    private func dur(_ s: TimeInterval) -> String {
+        Swift.Duration.seconds(s).formatted(.units(allowed: [.hours, .minutes, .seconds], maximumUnitCount: 2))
+    }
+}
+private struct Page: View {
+    private typealias CM = CalendarPauseMonitor
+    private typealias BC = BrowserConnection
+    private typealias CW = CustomWellnessReminder
+    private typealias BS = BreakSoundSettings
+    private typealias PB = PlannedBreak
+    private typealias SA = ShortcutAction
+    private enum PageKey: Equatable {
+        case none
+        case general(AppSettings, String?, Bool, Bool, Bool, Bool, String?, Int)
+        case breaks(AppSettings)
+        case wellness(AppSettings, Bool)
+        case pauses(AppSettings, RecordingAwareness, String?, Int)
+        case shortcuts([String: ShortcutBinding], Set<ShortcutAction>)
+    }
+    let m: AppModel
+    @StateObject private var watch: Watch<PageKey>
+    @ViewState private var ui:
+        (
+            cf: Bool, err: String?, k: BreakKind, displays: [(id: String, name: String)], d0: String, d1: String,
+            p: PB?, w: CW?, sm: (a: SA, t: String)?
+        )
+    @ViewState private var cal: (ok: Bool, ask: Bool, req: Bool, tok: Int, c: [PauseCalendar])
+    @ViewState private var appNames: [String: String]
+    @ViewState private var br = (b: SupportedBrowser.chrome, st: BrowserRegistrationStatus.notConnected, dom: false)
+    init(m: AppModel) {
+        let pg = m.selectedPage
+        let isGen = !["breaks", "wellness", "pauses", "shortcuts", "insights", "about"].contains(pg)
+        self.m = m
+        _watch = StateObject(wrappedValue: Watch(m) { Self.key($0, pg: pg, isGen: isGen) })
+        _ui = ViewState(
+            initialValue: (
+                false, nil, .short, isGen ? Self.displayChoices() : [], "", "", nil, nil, nil
+            ))
+        _cal = ViewState(
+            initialValue: (
+                pg == "pauses" ? CM.hasAccess : false, pg == "pauses" ? CM.canRequestAccess : false, false, 0, []
+            ))
+        _appNames = ViewState(initialValue: pg == "pauses" ? Self.resolveAppNames(m.settings.excludedBundleIDs) : [:])
+    }
+    private static func key(_ m: AppModel, pg: String, isGen: Bool) -> PageKey {
+        switch pg {
+        case "about", "insights": .none
+        case "breaks": .breaks(m.settings)
+        case "wellness": .wellness(m.settings, m.noRemPrev)
+        case "pauses": .pauses(m.settings, m.recordingAwareness, m.breakShortcutResult, m.settingsResetCount)
+        case "shortcuts": .shortcuts(m.settings.globalShortcuts, m.unavailableShortcuts)
+        default:
+            .general(
+                m.settings, m.launchAtLoginError, m.isPreviewing, m.isQuietForRecording, m.engine.phase == .resting,
+                m.settings.breakImagePath != nil && m.breakImage != nil, m.breakImageError, m.settingsResetCount)
+        }
+    }
+    private var s: Binding<AppSettings> { bind({ m.settings }, { m.settings = $0 }) }
+    private var ms: AppSettings { m.settings }
+    private var pg: String { m.selectedPage }
+    private var isGen: Bool { !["breaks", "wellness", "pauses", "shortcuts", "insights", "about"].contains(pg) }
+    @ViewBuilder var body: some View {
+        if pg == "about" {
+            let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String).map {
+                "Version \($0)"
+            }
+            let sub = t(ver ?? "Development build").font(.subheadline.monospacedDigit()).muted()
+            let lnk = Link("Wink on GitHub", destination: URL(string: "https://github.com/phucisstupid/wink")!)
+            let desc = g(t("An independent eye break reminder for macOS.").muted(), lnk)
+            v(g(appIcon(78), v(t("Wink").font(.title.bold()).aT(), sub)), desc).multilineTextAlignment(.center)
+                .scenePadding().mInf()
+        } else {
+            Form {
+                switch pg {
+                case "wellness": wellnessSections
+                case "breaks": scheduleSections
+                case "pauses": autoPauseSections
+                case "shortcuts": shortcutsSections
+                case "insights": InsightsView(m: m)
+                default: generalSections
+                }
+            }
+            .onAppear { if isGen { m.refreshLaunchAtLoginStatus() } else if pg == "pauses" { loadBrowser() } }
+            .onDisappear { if pg == "shortcuts" { m.coordinator?.setShortcutRecording(false) } }
+            .task(id: "\(cal.ok):\(cal.tok)") {
+                let loaded = pg == "pauses" && cal.ok ? await CM.availableCalendars() : []
+                if !Task.isCancelled { cal.c = loaded }
+            }
+            .onNotif(NSApplication.didBecomeActiveNotification) {
+                if isGen { m.refreshLaunchAtLoginStatus() }
+                if pg == "pauses" {
+                    reloadCal()
+                    br.st = BC.registrationStatus(br.b)
+                    appNames = Self.resolveAppNames(ms.excludedBundleIDs)
+                }
+            }
+            .onNotif(NSApplication.didChangeScreenParametersNotification) {
+                if isGen { ui.displays = Self.displayChoices() }
+            }
+            .onNotif(.EKEventStoreChanged) { if pg == "pauses" { reloadCal() } }
+            .onChange(of: ms.soundEnabled) { if isGen, !$0 { ui.err = nil } }
+            .onChange(of: ms.excludedBundleIDs) { if pg == "pauses" { syncAppNames($0) } }
+            .onChange(of: br.b) { _ in if pg == "pauses" { loadBrowser() } }
+            .onChange(of: m.settingsResetCount) { _ in if pg == "pauses" { loadBrowser() } else { ui.err = nil } }
+        }
+    }
+    @ViewBuilder private var generalSections: some View {
+        let (sched, chev) = (m.eyeBreakSchedule, img("chevron.forward").font(.caption.weight(.semibold)).a0())
+        let row = lc("Eye break schedule", h(t(sched).multilineTextAlignment(.trailing), chev).muted())
+        let sRow = btn({ m.selectedPage = "breaks" }, row.contentShape(Rectangle())).buttonStyle(.plain)
+            .aL("Eye break schedule").aV(sched).aH("Opens Breaks settings").help("Open Breaks settings")
+        let cs = segRow("Color scheme", s.appearance, [("System", "system"), ("Light", "light"), ("Dark", "dark")])
+        Section { g(FocusOverviewView(m: m), sRow) }
+        Section { g(tg("Launch at login", s.launchAtLogin), warn(m.launchAtLoginError)) }
+        Section("Appearance") { g(cs, tg("Show countdown in menu bar", s.showCountdownInMenuBar)) }
+        g(breakScreen, breakSounds)
+        let endEd: Fn = { _ = m.coordinator?.endDashboardEditing() }
+        let rst = "This resets all preferences and removes imported images and sounds. Your activity history is kept."
+        Section { bt("Reset to Defaults…") { go(endEd(), put(&ui.cf, true)) } }
+            .cAlert("Reset settings to defaults?", $ui.cf, "Reset to Defaults", true, rst) {
+                go(endEd(), m.resetSettings())
+            }
     }
     private var breakScreen: some View {
         let (bp, usesPic) = (s.breakPresentation, ms.breakTheme == "blurImage")
+        let hasImg = ms.breakImagePath != nil && m.breakImage != nil
         let pPick = Picker("Preview break type", selection: $ui.k) {
             g(t("Eye break").tag(BreakKind.short), t("Long break").tag(BreakKind.long))
         }.lblH().pickerStyle(.segmented).fz()
@@ -556,21 +1078,27 @@ private struct Page: View {
         let pBtn = btn(pAct, Label(m.isPreviewing ? "Close Preview" : "Preview", systemImage: pSym))
             .aL(pA11y).dis(!m.isPreviewing && (m.isQuietForRecording || m.engine.phase == .resting))
         let rmImg = when(ms.breakImagePath != nil, iBtn("minus.circle", "Remove image", fl: true, m.removeBreakImage))
-        let imgBtns = h(bt(m.breakImage == nil ? "Choose Image…" : "Change Image…", m.chooseBreakImage), rmImg)
+        let imgBtns = h(bt(!hasImg ? "Choose Image…" : "Change Image…", m.chooseBreakImage), rmImg)
         let noImg =
             ms.breakImagePath == nil
             ? "Using desktop blur until you choose an image." : "Image unavailable. Using desktop blur."
         let imgSub = Group {
-            if m.breakImage != nil, let n = ms.breakImageName { t(n).cap().tHelp(n) } else if usesPic { capText(noImg) }
+            if hasImg, let n = ms.breakImageName { t(n).cap().tHelp(n) } else if usesPic { capText(noImg) }
         }
         let blurVal = "\(ms.breakImageBlurRadius.formatted(.number.precision(.fractionLength(0)))) points"
         let sld = Slider(value: s.breakImageBlurRadius, in: 0...80).aL("Image blur").aV(blurVal)
         let blurRow = lc("Image blur", h(t("None").cap().a0(), sld, t("Strong").cap().a0()).frame(maxWidth: 220))
-            .aC().dis(m.breakImage == nil)
-        let f1 = DF(m: m, cfg: ("Eye break", "Look into the distance", true), v: s.breakMessage, d: $ui.d0) {
+            .aC().dis(!hasImg)
+        let f1 = DF(
+            m: m, resetCount: m.settingsResetCount, cfg: ("Eye break", "Look into the distance", true),
+            v: s.breakMessage, d: $ui.d0
+        ) {
             ui.k = .short
         }
-        let f2 = DF(m: m, cfg: ("Long break", "Stand up and stretch", true), v: bp.longBreakMessage, d: $ui.d1) {
+        let f2 = DF(
+            m: m, resetCount: m.settingsResetCount, cfg: ("Long break", "Stand up and stretch", true),
+            v: bp.longBreakMessage, d: $ui.d1
+        ) {
             ui.k = .long
         }
         return Section("Break screen") {
@@ -603,15 +1131,29 @@ private struct Page: View {
             mini.clipShape(box)
         #endif
     }
-    private var displayPicker: some View {
-        let valid = ui.sc.compactMap { s in s.preferenceID.map { (id: $0, name: s.localizedName) } }
+    private static func displayChoices() -> [(id: String, name: String)] {
+        let valid = NSScreen.screens.compactMap { s in s.preferenceID.map { (id: $0, name: s.localizedName) } }
         let counts = Dictionary(valid.map { ($0.name, 1) }, uniquingKeysWith: +)
         var seen: [String: Int] = [:]
-        let choices = valid.map { e -> (id: String, name: String) in
+        return valid.map { e in
             guard (counts[e.name] ?? 0) > 1 else { return e }
             seen[e.name, default: 0] += 1
             return (e.id, "\(e.name) (\(seen[e.name]!))")
         }
+    }
+    private static func resolveAppName(_ id: String) -> String {
+        NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)?.deletingPathExtension().lastPathComponent ?? id
+    }
+    private static func resolveAppNames(_ ids: [String]) -> [String: String] {
+        Dictionary(uniqueKeysWithValues: ids.map { ($0, resolveAppName($0)) })
+    }
+    private func syncAppNames(_ ids: [String]) {
+        var next: [String: String] = [:]
+        for id in ids { next[id] = appNames[id] ?? Self.resolveAppName(id) }
+        appNames = next
+    }
+    private var displayPicker: some View {
+        let choices = ui.displays
         let sel = m.bp.display
         let miss = sel != "all" && sel != "active" && !choices.contains { $0.id == sel }
         return Picker("Display", selection: s.breakPresentation.display) {
@@ -754,8 +1296,7 @@ private struct Page: View {
         fsec("Pause reminders during", mFoot, g(m1, g(vf, tg("Games", ap.pauseForGames)), del))
         Section("Pause in these apps") {
             ForEach(ms.excludedBundleIDs, id: \.self) { id in
-                let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)
-                let name = url?.deletingPathExtension().lastPathComponent ?? id
+                let name = appNames[id] ?? id
                 let pk = Picker("When to pause for \(name)", selection: setBind(ap.fullscreenOnlyBundleIDs, id)) {
                     g(t("In front").tag(false), t("In front and full screen").tag(true))
                 }.lblH().fz()
@@ -806,12 +1347,14 @@ private struct Page: View {
                 when(cal.ok && cal.c.isEmpty && !usesAll, t("No calendars available").muted())
             }.dis(!m.ap.pauseForCalendar || !cal.ok)
         }
-        if FocusPauseIntent.isPackaged {
+        if isPackagedApp {
             let fHelp = "Add Wink under Focus Filters in System Settings."
             Section("Focus") { tg("Run only during an enabled Focus", ap.requiresFocusToRun).help(fHelp) }
         }
-        let sc1 = ShortcutRow(m: m, cfg: ("When a break starts", .started), name: s.breakStartShortcut)
-        let sc2 = ShortcutRow(m: m, cfg: ("When a break ends", .finished), name: s.breakEndShortcut)
+        let sc1 = ShortcutRow(
+            m: m, resetCount: m.settingsResetCount, cfg: ("When a break starts", .started), name: s.breakStartShortcut)
+        let sc2 = ShortcutRow(
+            m: m, resetCount: m.settingsResetCount, cfg: ("When a break ends", .finished), name: s.breakEndShortcut)
         let scR = opt(m.breakShortcutResult) { capText($0, !$0.hasPrefix("Ran ")) }
         fsec("Apple Shortcuts", "Enter the name of a shortcut from the Shortcuts app.", g(sc1, sc2, scR))
         browserSections
@@ -865,138 +1408,6 @@ private struct Page: View {
             if let folder { NSWorkspace.shared.activateFileViewerSelecting([folder]) }
         } catch { (br.st, ui.err) = (BC.registrationStatus(br.b), error.localizedDescription) }
     }
-    @ViewBuilder private var insightsSections: some View {
-        let cal = Calendar.current
-        let today = cal.startOfDay(for: Date())
-        let date = min(ui.dt ?? today, today)
-        let log = m.screenTime.log.day(containing: date, calendar: cal)
-        let (total, completed, skipped) = (log.total, m.completedCount(on: date), m.skippedCount(on: date))
-        let week: [DayN] = (0..<7).reversed().compactMap { o in
-            cal.date(byAdding: .day, value: -o, to: today).map { ($0, m.completedCount(on: $0)) }
-        }
-        let step = { (d: Int) in if let x = cal.date(byAdding: .day, value: d, to: date) { selectDay(x, today, cal) } }
-        let dB = bind({ date }, { selectDay($0, today, cal) })
-        let pkr = DatePicker("Activity date", selection: dB, in: ...today, displayedComponents: .date).lblH().fz()
-        let prevB = dayBtn("Previous day", "chevron.left") { step(-1) }
-        let nextB = dayBtn("Next day", "chevron.right") { step(1) }.dis(date == today)
-        let hd = dateHeading(date, today, cal).font(.title2.weight(.semibold)).aT()
-        let nav = h(g(hd, Spacer()), prevB, g(pkr, nextB))
-        let fOk = total > 0 || ms.recordScreenTime
-        let stats = HStack(alignment: .top) {
-            g(metric("Completed", "\(completed)"), metric("Rest time", dur(TimeInterval(m.restedSeconds(on: date)))))
-            g(metric("Ended early", "\(skipped)"), when(fOk, metric("Focused time", dur(total))))
-        }
-        let noAct = t(date == today ? "No breaks yet today." : "No breaks recorded on this day.").muted()
-        Section { vl(nav, either(completed + skipped == 0 && total == 0, noAct, stats)) }
-        let wkTot = week.reduce(0) { $0 + $1.completed }
-        when(wkTot > 0, weeklyBreaks(week, wkTot, date, today, cal))
-        let recent = m.recentBreaks(on: date)
-        if !recent.isEmpty {
-            Section("Recent breaks") {
-                ForEach(recent) { r in
-                    let def = r.kind == .long ? ("Long break", "figure.walk") : ("Eye break", "eye")
-                    let (pT, cT) = (("Planned break", "calendar"), ("Custom break", "timer"))
-                    let (ttl, sym) = r.source == .planned ? pT : r.source == .custom ? cT : def
-                    let icon = img(sym).foregroundStyle(r.completed ? Color.accentColor : .secondary).frame(width: 21)
-                        .a0()
-                    let left = vl(t(r.title ?? ttl), Text(r.date, format: .dateTime.hour().minute()).cap())
-                    let dStr = dur(TimeInterval(r.durationSeconds))
-                    let durT = t(dStr).font(.subheadline.weight(.medium).monospacedDigit())
-                    let rLbl = r.completed ? "Completed" : "Ended early"
-                    let right = VStack(alignment: .trailing) { g(durT, t(rLbl).cap()) }
-                    h(h(icon, left), Spacer(), right.fixedSize(horizontal: true, vertical: false)).aX()
-                }
-            }
-        }
-        let apps = log.applications.values.map { ($0.id, $0.name, $0.seconds) }
-        if !apps.isEmpty { Section("Foreground apps") { usageRanking(apps, total, "More apps") } }
-        let sites = log.websites.map { ($0.key, $0.key, $0.value) }
-        if !sites.isEmpty { Section("Websites") { usageRanking(sites, total, "More websites") } }
-        let clrMsg =
-            "This permanently deletes your break history and saved screen time, including app and website activity."
-        let clrB = bt("Clear History…", r: .destructive) { ui.cf = true }.dis(
-            m.records.isEmpty && m.screenTime.log.isEmpty)
-        let actR = g(
-            tg("Record focused screen time", s.recordScreenTime),
-            tg("Include foreground app names", s.recordAppUsage).dis(!ms.recordScreenTime), clrB)
-        fsec("Activity data", "Activity stays on this Mac. Screen time is saved for 90 days.", actR)
-            .cAlert("Clear all activity history?", $ui.cf, "Clear History", true, clrMsg) {
-                go(m.clearHistory(), put(&ui.dt, nil))
-            }
-    }
-    private func selectDay(_ d: Date, _ today: Date, _ cal: Calendar) {
-        let day = min(cal.startOfDay(for: d), today)
-        ui.dt = day == today ? nil : day
-    }
-    private func dateHeading(_ d: Date, _ today: Date, _ cal: Calendar) -> Text {
-        if d == today { return t("Today") }
-        if cal.isDateInYesterday(d) { return t("Yesterday") }
-        let dt = Date.FormatStyle.dateTime
-        if let w = cal.date(byAdding: .day, value: -6, to: today), d >= w { return Text(d, format: dt.weekday(.wide)) }
-        let fmt = dt.weekday(.abbreviated).month(.abbreviated).day()
-        return cal.isDate(d, equalTo: today, toGranularity: .year) ? Text(d, format: fmt) : Text(d, format: fmt.year())
-    }
-    private func dayBtn(_ l: String, _ sym: String, _ f: @escaping Fn) -> some View {
-        btn(f, img(sym).frame(width: 12)).controlSize(.small).help(l).aL(l)
-    }
-    private func metric(_ l: String, _ val: String) -> some View {
-        let num = t(val).font(.title3.weight(.semibold).monospacedDigit()).lineLimit(1).minimumScaleFactor(0.7)
-        return vl(num, t(l).cap()).frame(maxWidth: .infinity, alignment: .leading).aI(l, val)
-    }
-    private func weeklyBreaks(_ week: [DayN], _ total: Int, _ sel: Date, _ today: Date, _ cal: Calendar) -> some View {
-        let step = max(1, ((week.map(\.completed).max() ?? 0) + 3) / 4)
-        let (limit, days, xFmt) = (step * 4, week.map(\.date), Date.FormatStyle.dateTime.weekday(.abbreviated))
-        let cLbl = "Completed breaks over the last seven days"
-        let chart = Chart(week, id: \.date) { d in
-            let op = d.date == sel ? 1 : (contrast == .increased ? 0.65 : 0.45)
-            let cnt = d.completed == 1 ? "1 completed break" : "\(d.completed) completed breaks"
-            BarMark(x: .value("Day", d.date, unit: .day), y: .value("Completed breaks", d.completed))
-                .foregroundStyle(Color.accentColor.opacity(op))
-                .accessibilityLabel(Text(d.date, format: .dateTime.weekday(.wide).month().day()))
-                .accessibilityValue(cnt + (d.date == sel ? ", selected" : ""))
-        }.chartYScale(domain: 0...limit)
-            .chartXAxis { AxisMarks(values: days) { AxisValueLabel(format: xFmt, centered: true) } }
-            .chartYAxis {
-                AxisMarks(position: .leading, values: Array(stride(from: 0, through: limit, by: step))) {
-                    AxisGridLine()
-                    AxisValueLabel()
-                }
-            }
-            .chartOverlay { pr in
-                GeometryReader { geo in
-                    Color.clear.contentShape(Rectangle()).onTapGesture { chartTap(pr, geo, $0, week, today, cal) }
-                }.a0()
-            }.frame(height: 126).aC().aL(cLbl).help("Select a day to see its activity.")
-        return Section("Last 7 days") { vl(lcv("Completed breaks", "\(total)"), chart) }
-    }
-    private func chartTap(_ pr: ChartProxy, _ g: GeometryProxy, _ loc: CGPoint, _ wk: [DayN], _ td: Date, _ c: Calendar)
-    {
-        let p: CGRect?
-        if #available(macOS 14, *) { p = pr.plotFrame.map { g[$0] } } else { p = g[pr.plotAreaFrame] }
-        guard let p, p.contains(loc), let d: Date = pr.value(atX: loc.x - p.minX),
-            wk.contains(where: { c.isDate($0.date, inSameDayAs: d) })
-        else { return }
-        selectDay(d, td, c)
-    }
-    @ViewBuilder private func usageRanking(_ entries: [Usage], _ total: TimeInterval, _ more: String) -> some View {
-        let ranked = entries.sorted {
-            $0.seconds == $1.seconds
-                ? $0.name.localizedStandardCompare($1.name) == .orderedAscending : $0.seconds > $1.seconds
-        }
-        ForEach(ranked.prefix(4), id: \.id) { usageRow($0, total) }
-        if ranked.count > 4 {
-            let rest = ranked.dropFirst(4)
-            DisclosureGroup("\(more) (\(ranked.count - 4))") { ForEach(rest, id: \.id) { usageRow($0, total) } }
-        }
-    }
-    private func usageRow(_ e: Usage, _ total: TimeInterval) -> some View {
-        let bar = ProgressView(value: min(max(e.seconds / max(total, 1), 0), 1)).frame(width: 70).a0()
-        let txt = t(dur(e.seconds)).font(.callout.monospacedDigit()).muted().frame(minWidth: 92, alignment: .trailing)
-        return lc(h(bar, txt), t(e.name).tHelp(e.name)).aX()
-    }
-    private func dur(_ s: TimeInterval) -> String {
-        Swift.Duration.seconds(s).formatted(.units(allowed: [.hours, .minutes, .seconds], maximumUnitCount: 2))
-    }
     @ViewBuilder private var shortcutsSections: some View {
         let brkR = g(lcv("Close a preview", "Escape"), lcv("Skip a break", "Escape twice"))
         fsec("During a break", "Press Escape twice within 2 seconds. Strict breaks always run to the end.", brkR)
@@ -1038,12 +1449,27 @@ private struct PlanEd: View {
     }
 }
 private struct WellEd: View {
+    private struct Key: Equatable {
+        let exists, followsPointer, noRemPrev: Bool
+    }
     private static let symbols = [
         ("leaf", "Leaf"), ("drop", "Water"), ("eye", "Eyes"), ("figure.walk", "Walk"),
         ("figure.stand", "Stand"), ("cup.and.saucer", "Coffee"), ("bell", "Bell"),
     ]
-    @ObservedObject var m: AppModel
+    let m: AppModel
+    @StateObject private var watch: Watch<Key>
     @ViewState var r: CustomWellnessReminder
+    init(m: AppModel, r: CustomWellnessReminder) {
+        self.m = m
+        let id = r.id
+        _watch = StateObject(
+            wrappedValue: Watch(m) {
+                Key(
+                    exists: $0.settings.customWellnessReminders.contains { $0.id == id },
+                    followsPointer: $0.wp.followsPointer, noRemPrev: $0.noRemPrev)
+            })
+        _r = ViewState(initialValue: r)
+    }
     var body: some View {
         let (ed, blank) = (m.settings.customWellnessReminders.contains { $0.id == r.id }, r.message.trimmed.isEmpty)
         let ok = !blank && (r.showsOnScreen || r.tone != .none)
@@ -1069,12 +1495,13 @@ private struct WellEd: View {
     }
 }
 private struct ShortcutRow: View {
-    @ObservedObject var m: AppModel
+    let m: AppModel
+    let resetCount: Int
     let cfg: (title: String, event: BreakShortcutEvent)
     @Binding var name: String
     @ViewState private var draft = ""
     var body: some View {
-        let tf = DF(m: m, cfg: (cfg.title, "Shortcut name", false), v: $name, d: $draft)
+        let tf = DF(m: m, resetCount: resetCount, cfg: (cfg.title, "Shortcut name", false), v: $name, d: $draft)
             .lblH().frame(minWidth: 140, maxWidth: 220)
         let run = bt("Run") {
             if draft != name { go(put(&name, draft), put(&draft, name)) }
@@ -1121,7 +1548,11 @@ extension WA.Position {
 }
 extension CustomWellnessReminder {
     @MainActor fileprivate var resolvedIcon: String {
-        NSImage(systemSymbolName: icon, accessibilityDescription: nil) == nil ? "leaf" : icon
+        if let ok = validSymbolCache[icon] { return ok ? icon : "leaf" }
+        if validSymbolCache.count >= 128 { validSymbolCache.removeAll() }
+        let ok = NSImage(systemSymbolName: icon, accessibilityDescription: nil) != nil
+        validSymbolCache[icon] = ok
+        return ok ? icon : "leaf"
     }
 }
 extension ShortcutAction {

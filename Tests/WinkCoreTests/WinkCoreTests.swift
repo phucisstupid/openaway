@@ -537,4 +537,64 @@ final class WinkCoreTests: XCTestCase {
         }
         go(BE(settings: bS, now: fr), { _ = $0.startBreak(now: fr) }, { fin($0.skipBreak(now: ad(fr, 5)), 5) })
     }
+    func testWorkScheduleNextTransitionDate() {
+        let (utc, ny) = (cal(), cal(0, "America/New_York"))
+        func uD(_ mo: I, _ d: I, _ h: I = 0, _ m: I = 0) -> Date { d26(mo, d, h, m, utc) }
+        func nD(_ mo: I, _ d: I, _ h: I = 0, _ m: I = 0) -> Date { d26(mo, d, h, m, ny) }
+        var ws = WorkSchedule()
+        ok(ws.nextTransitionDate(after: uD(12, 7, 10), calendar: utc) == nil)
+        ws.isEnabled = true
+        ws.days = []
+        ok(ws.nextTransitionDate(after: uD(12, 7, 10), calendar: utc) == nil)
+        ws.days = [.monday]
+        ws.sharedHours = wh(540, 540)
+        ok(ws.nextTransitionDate(after: uD(12, 7, 10), calendar: utc) == nil)
+        // Mon–Fri 09:00–17:00 (2026-12-07 is Monday, 12-11 is Friday, 12-14 is next Monday)
+        ws.days = [.monday, .tuesday, .wednesday, .thursday, .friday]
+        ws.sharedHours = wh(540, 1020)
+        ok(
+            ws.nextTransitionDate(after: uD(12, 7, 8, 59), calendar: utc) == uD(12, 7, 9, 0),
+            ws.nextTransitionDate(after: uD(12, 7, 9, 0), calendar: utc) == uD(12, 7, 17, 0),
+            ws.nextTransitionDate(after: uD(12, 7, 12, 30), calendar: utc) == uD(12, 7, 17, 0),
+            ws.nextTransitionDate(after: uD(12, 11, 17, 0), calendar: utc) == uD(12, 14, 9, 0),
+            ws.nextTransitionDate(after: uD(12, 12, 15, 0), calendar: utc) == uD(12, 14, 9, 0))
+        // Overnight wrap: Monday 22:00–02:00
+        ws.days = [.monday]
+        ws.sharedHours = wh(1320, 120)
+        ok(
+            ws.nextTransitionDate(after: uD(12, 7, 21, 59), calendar: utc) == uD(12, 7, 22, 0),
+            ws.nextTransitionDate(after: uD(12, 7, 22, 0), calendar: utc) == uD(12, 8, 2, 0),
+            ws.nextTransitionDate(after: uD(12, 8, 1, 59), calendar: utc) == uD(12, 8, 2, 0),
+            ws.nextTransitionDate(after: uD(12, 8, 2, 0), calendar: utc) == uD(12, 14, 22, 0))
+        // Contiguous individual hours across midnight: Sun 12:00–00:00 + Mon 00:00–12:00 (2026-12-06 is Sunday)
+        var cw = WorkSchedule()
+        (cw.isEnabled, cw.usesIndividualHours, cw.days) = (true, true, [.sunday, .monday])
+        (cw.dailyHours[.sunday], cw.dailyHours[.monday]) = (wh(720, 0), wh(0, 720))
+        ok(
+            cw.nextTransitionDate(after: uD(12, 6, 11, 59), calendar: utc) == uD(12, 6, 12, 0),
+            cw.nextTransitionDate(after: uD(12, 6, 12, 0), calendar: utc) == uD(12, 7, 12, 0),
+            cw.nextTransitionDate(after: uD(12, 6, 23, 59), calendar: utc) == uD(12, 7, 12, 0),
+            cw.nextTransitionDate(after: uD(12, 7, 0, 0), calendar: utc) == uD(12, 7, 12, 0))
+        // DST Spring Forward: 2026-03-08 America/New_York (02:00–02:59 skipped; 01:59 EST -> 03:00 EDT)
+        var sp = WorkSchedule()
+        (sp.isEnabled, sp.days, sp.sharedHours) = (true, [.sunday, .monday], wh(150, 300))
+        ok(
+            sp.nextTransitionDate(after: nD(3, 8, 1, 59), calendar: ny) == nD(3, 8, 3, 0),
+            sp.nextTransitionDate(after: nD(3, 8, 3, 0), calendar: ny) == nD(3, 8, 5, 0))
+        sp.sharedHours = wh(150, 170)  // 02:30–02:50 entirely inside skipped hour -> jumps to Monday 02:30
+        ok(sp.nextTransitionDate(after: nD(3, 8, 1, 59), calendar: ny) == nD(3, 9, 2, 30))
+        sp.sharedHours = wh(0, 150)  // 00:00–02:30 closes at 03:00 EDT
+        ok(sp.nextTransitionDate(after: nD(3, 8, 1, 59), calendar: ny) == nD(3, 8, 3, 0))
+        // DST Fall Back: 2026-11-01 America/New_York (01:00–01:59 repeated: EDT then EST)
+        var fb = WorkSchedule()
+        (fb.isEnabled, fb.days, fb.sharedHours) = (true, [.sunday], wh(90, 300))
+        let est1 = ad(nD(11, 1, 0, 0), 7200)  // 01:00 EST (2h after 00:00 EDT)
+        let edt130 = ad(nD(11, 1, 0, 0), 5400)  // 01:30 EDT (first pass)
+        let est130 = ad(est1, 1800)  // 01:30 EST (second pass)
+        ok(
+            fb.nextTransitionDate(after: nD(11, 1, 1, 0), calendar: ny) == edt130,
+            fb.nextTransitionDate(after: edt130, calendar: ny) == est1,
+            fb.nextTransitionDate(after: est1, calendar: ny) == est130,
+            fb.nextTransitionDate(after: est130, calendar: ny) == nD(11, 1, 5, 0))
+    }
 }
