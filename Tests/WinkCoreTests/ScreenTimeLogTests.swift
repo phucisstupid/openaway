@@ -258,4 +258,62 @@ final class ScreenTimeLogTests: XCTestCase {
             }
         }
     }
+
+    func testInPlaceRecordAccumulatesApplicationsWebsitesAndNormalizationLimits() throws {
+        let dayStart = dayDate(2026, 6, 15, hour: 10, in: calendar)
+        let midnight = dayDate(2026, 6, 16, hour: 0, in: calendar)
+        var log = ScreenTimeLog()
+
+        // First sample with no website keeps websiteSeconds omitted from encoded JSON.
+        log.record(
+            from: dayStart, to: dayStart.addingTimeInterval(120),
+            application: ("org.example.Browser", "Browser"), website: nil, calendar: calendar)
+        let withoutWebsitesJSON = String(decoding: try JSONEncoder().encode(log), as: UTF8.self)
+        XCTAssertFalse(withoutWebsitesJSON.contains("websiteSeconds"))
+
+        // Subsequent in-place updates accumulate seconds, refresh display name, and ignore invalid/overlong domains.
+        let overlongLabel = String(repeating: "a", count: 64) + ".example.com"
+        log.record(
+            from: dayStart.addingTimeInterval(120), to: dayStart.addingTimeInterval(180),
+            application: ("org.example.Browser", "Browser Nightly"), website: overlongLabel, calendar: calendar)
+        log.record(
+            from: dayStart.addingTimeInterval(180), to: dayStart.addingTimeInterval(240),
+            application: ("org.example.Browser", "Browser Nightly"), website: "Docs.Example.ORG.", calendar: calendar)
+        log.record(
+            from: dayStart.addingTimeInterval(240), to: dayStart.addingTimeInterval(330),
+            application: ("org.example.Browser", "Browser Nightly"), website: "docs.example.org", calendar: calendar)
+        log.record(
+            from: dayStart.addingTimeInterval(330), to: dayStart.addingTimeInterval(390),
+            application: ("org.example.Editor", "Editor"), website: "code.example.com", calendar: calendar)
+
+        // Empty and reversed intervals are ignored.
+        log.record(
+            from: dayStart.addingTimeInterval(390), to: dayStart.addingTimeInterval(390),
+            application: ("org.example.Editor", "Editor"), website: "ignored.example", calendar: calendar)
+        log.record(
+            from: dayStart.addingTimeInterval(450), to: dayStart.addingTimeInterval(400),
+            application: ("org.example.Editor", "Editor"), website: "ignored.example", calendar: calendar)
+
+        // Sample spanning midnight splits app and website attribution cleanly into both days.
+        log.record(
+            from: midnight.addingTimeInterval(-30), to: midnight.addingTimeInterval(45),
+            application: ("org.example.Browser", "Browser Nightly"), website: "docs.example.org", calendar: calendar)
+
+        let roundTripped = try JSONDecoder().decode(ScreenTimeLog.self, from: JSONEncoder().encode(log))
+        for candidate in [log, roundTripped] {
+            let june15 = candidate.day(containing: dayStart, calendar: calendar)
+            XCTAssertEqual(june15.total, 420)
+            XCTAssertEqual(june15.applications["org.example.Browser"]?.name, "Browser Nightly")
+            XCTAssertEqual(june15.applications["org.example.Browser"]?.seconds, 360)
+            XCTAssertEqual(june15.applications["org.example.Editor"]?.name, "Editor")
+            XCTAssertEqual(june15.applications["org.example.Editor"]?.seconds, 60)
+            XCTAssertEqual(june15.websites, ["docs.example.org": 180, "code.example.com": 60])
+
+            let june16 = candidate.day(containing: midnight, calendar: calendar)
+            XCTAssertEqual(june16.total, 45)
+            XCTAssertEqual(june16.applications["org.example.Browser"]?.name, "Browser Nightly")
+            XCTAssertEqual(june16.applications["org.example.Browser"]?.seconds, 45)
+            XCTAssertEqual(june16.websites, ["docs.example.org": 45])
+        }
+    }
 }

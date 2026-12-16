@@ -1,10 +1,34 @@
 import SwiftUI
 
 struct GeneralView: View {
-    @ObservedObject var model: AppModel
+    private struct Slice: Equatable {
+        let breakDurationSeconds: Int
+        let breakIntervalMinutes: Int
+        let launchAtLogin: Bool
+        let launchAtLoginError: String?
+        let settingsRevision: UInt64
+
+        @MainActor init(_ model: AppModel) {
+            breakDurationSeconds = model.settings.breakDurationSeconds
+            breakIntervalMinutes = model.settings.breakIntervalMinutes
+            launchAtLogin = model.settings.launchAtLogin
+            launchAtLoginError = model.launchAtLoginError
+            settingsRevision = model.settingsRevision
+        }
+    }
+
+    let model: AppModel
+    @StateObject private var observer: ModelSliceObserver<Slice>
     @ViewState private var showingReset = false
+    @ViewState private var launchAtLoginRevertGeneration = 0
+
+    init(model: AppModel) {
+        self.model = model
+        _observer = StateObject(wrappedValue: ModelSliceObserver(model, select: Slice.init))
+    }
 
     var body: some View {
+        let state = observer.state
         let schedule = model.eyeBreakSchedule
         Form {
             Section {
@@ -31,8 +55,21 @@ struct GeneralView: View {
                 .help("Open Breaks settings")
             }
             Section {
-                Toggle("Launch at login", isOn: $model.settings.launchAtLogin)
-                if let error = model.launchAtLoginError {
+                Toggle(
+                    "Launch at login",
+                    isOn: Binding(
+                        get: { model.settings.launchAtLogin },
+                        set: { enabled in
+                            model.settings.launchAtLogin = enabled
+                            // Re-sync the switch when ServiceManagement synchronously reverts the value.
+                            if model.settings.launchAtLogin != enabled {
+                                launchAtLoginRevertGeneration &+= 1
+                            }
+                        }
+                    )
+                )
+                .id(launchAtLoginRevertGeneration)
+                if let error = state.launchAtLoginError {
                     Text(error).font(.caption).foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
                 }

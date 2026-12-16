@@ -30,7 +30,14 @@ private struct BreakStatusProvider: TimelineProvider {
         if snapshot.status.showsCountdown, let deadline = snapshot.deadline, deadline > now {
             entries.append(BreakStatusEntry(date: deadline, snapshot: snapshot.display(at: deadline)))
         }
-        completion(Timeline(entries: entries, policy: .after(snapshot.deadline ?? now.addingTimeInterval(900))))
+        let policy: TimelineReloadPolicy =
+            if let deadline = snapshot.deadline {
+                .after(deadline)
+            } else {
+                // Keep a conservative hourly reload so WidgetKit self-heals if a background reload is throttled.
+                .after(now.addingTimeInterval(3600))
+            }
+        completion(Timeline(entries: entries, policy: policy))
     }
 
     private func readSnapshot() -> BreakWidgetSnapshot {

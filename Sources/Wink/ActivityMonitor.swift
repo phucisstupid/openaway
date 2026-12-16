@@ -2,22 +2,922 @@ import AVFoundation
 import AppKit
 import CoreAudio
 import CoreGraphics
+import CoreMediaIO
 import WinkCore
+
+/// Caches the active application via `NSWorkspace` notifications to avoid per-tick LaunchServices XPC.
+@MainActor
+final class FrontmostAppCache {
+    struct AppInfo: Equatable, Sendable {
+        let pid: pid_t
+        let bundleIdentifier: String?
+        let localizedName: String?
+        let bundleURL: URL?
+
+        init(pid: pid_t, bundleIdentifier: String?, localizedName: String?, bundleURL: URL?) {
+            self.pid = pid
+            self.bundleIdentifier = bundleIdentifier
+            self.localizedName = localizedName
+            self.bundleURL = bundleURL
+        }
+
+        nonisolated init(application: NSRunningApplication?) {
+            self.pid = application?.processIdentifier ?? 0
+            self.bundleIdentifier = application?.bundleIdentifier
+            self.localizedName = application?.localizedName
+            self.bundleURL = application?.bundleURL
+        }
+    }
+
+    static let shared = FrontmostAppCache()
+
+    private var cachedCurrent: AppInfo?
+    private(set) var previous: AppInfo?
+    nonisolated(unsafe) private var observerTokens: [NSObjectProtocol] = []
+
+    var current: AppInfo {
+        ensureObservers()
+        if let cachedCurrent { return cachedCurrent }
+        let fresh = AppInfo(application: NSWorkspace.shared.frontmostApplication)
+        cachedCurrent = fresh
+        return fresh
+    }
+
+    private func ensureObservers() {
+        guard observerTokens.isEmpty else { return }
+        let center = NSWorkspace.shared.notificationCenter
+        observerTokens = [
+            center.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] notification in
+                let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                let activated = app.map(AppInfo.init(application:))
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if let existing = self.cachedCurrent {
+                        self.previous = existing
+                    }
+                    self.cachedCurrent = activated ?? AppInfo(application: NSWorkspace.shared.frontmostApplication)
+                }
+            },
+            center.addObserver(
+                forName: NSWorkspace.didTerminateApplicationNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] notification in
+                let terminatedPID =
+                    (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?
+                    .processIdentifier
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if terminatedPID == nil || terminatedPID == self.cachedCurrent?.pid {
+                        if let existing = self.cachedCurrent {
+                            self.previous = existing
+                        }
+                        self.cachedCurrent = nil
+                    }
+                }
+            },
+        ]
+    }
+
+    deinit {
+        let center = NSWorkspace.shared.notificationCenter
+        for token in observerTokens {
+            center.removeObserver(token)
+        }
+    }
+}
+
+/// Caches display bounds and invalidates them when macOS reports a screen parameter change.
+@MainActor
+private final class DisplayBoundsCache {
+    static let shared = DisplayBoundsCache()
+
+    private var cachedBounds: [CGRect]?
+    nonisolated(unsafe) private var observerToken: NSObjectProtocol?
+
+    var bounds: [CGRect] {
+        if let cachedBounds { return cachedBounds }
+        if observerToken == nil {
+            observerToken = NotificationCenter.default.addObserver(
+                forName: NSApplication.didChangeScreenParametersNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.cachedBounds = nil
+                }
+            }
+        }
+        let fresh = NSScreen.screens.compactMap { screen -> CGRect? in
+            guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+            else { return nil }
+            return CGDisplayBounds(id.uint32Value)
+        }
+        cachedBounds = fresh
+        return fresh
+    }
+
+    deinit {
+        if let observerToken {
+            NotificationCenter.default.removeObserver(observerToken)
+        }
+    }
+}
+
+private struct MediaSnapshot: Equatable, Sendable {
+    var microphoneRunning = false
+    var cameraRunning = false
+    var usesProcessList = false
+    var outputBundleIDs: Set<String> = []
+    var fallbackOutputRunning = false
+}
+
+/// Routes CoreAudio and CoreMediaIO C-proc callbacks to registered utility-queue handlers via opaque integer IDs.
+private final class MediaListenerRegistry: @unchecked Sendable {
+    static let shared = MediaListenerRegistry()
+
+    private struct Entry {
+        let queue: DispatchQueue
+        let handler: @Sendable () -> Void
+    }
+
+    private let lock = NSLock()
+    private var nextID = 1
+    private var entries: [Int: Entry] = [:]
+
+    func register(queue: DispatchQueue, handler: @escaping @Sendable () -> Void) -> Int {
+        lock.withLock {
+            let id = nextID
+            nextID += 1
+            entries[id] = Entry(queue: queue, handler: handler)
+            return id
+        }
+    }
+
+    func unregister(_ id: Int) {
+        lock.withLock {
+            _ = entries.removeValue(forKey: id)
+        }
+    }
+
+    func isRegistered(_ id: Int) -> Bool {
+        lock.withLock { entries[id] != nil }
+    }
+
+    func dispatch(_ id: Int) {
+        let entry: Entry? = lock.withLock { entries[id] }
+        guard let entry else { return }
+        entry.queue.async { [weak self] in
+            guard let self, self.isRegistered(id) else { return }
+            entry.handler()
+        }
+    }
+}
+
+private let audioPropertyListenerProc: AudioObjectPropertyListenerProc = { _, _, _, clientData in
+    guard let clientData else { return noErr }
+    MediaListenerRegistry.shared.dispatch(Int(bitPattern: clientData))
+    return noErr
+}
+
+private let cmioPropertyListenerProc: CMIOObjectPropertyListenerProc = { _, _, _, clientData in
+    guard let clientData else { return noErr }
+    MediaListenerRegistry.shared.dispatch(Int(bitPattern: clientData))
+    return noErr
+}
+
+/// Event-driven CoreAudio and passive CoreMediaIO sensor running on a dedicated utility queue.
+/// Uses C function pointers (`AudioObjectAddPropertyListener` / `CMIOObjectAddPropertyListener`) rather than
+/// block APIs, because Swift bridges new block copies on every call and prevents removal by block identity.
+private final class MediaSensor: @unchecked Sendable {
+    private struct DesiredState: Equatable {
+        var active = false
+        var meetings = false
+        var video = false
+    }
+
+    private struct QueueState {
+        var active = false
+        var meetings = false
+        var video = false
+        var usesProcessList = false
+    }
+
+    private struct ProcessEntry {
+        var bundleID: String?
+        var inputRunning: Bool
+        var outputRunning: Bool
+        var inputListenerID: Int?
+        var outputListenerID: Int?
+    }
+
+    private struct FallbackDeviceEntry {
+        var isInput: Bool
+        var isOutput: Bool
+        var listenerID: Int
+    }
+
+    private struct CameraEntry {
+        var isRunning: Bool
+        var listenerID: Int
+    }
+
+    private let queue = DispatchQueue(label: "org.wink.media-monitor", qos: .utility)
+    private let lock = NSLock()
+    private var currentSnapshot = MediaSnapshot()
+    private var desired = DesiredState()
+    private var configGeneration: UInt64 = 0
+    private var onChange: (@MainActor @Sendable (MediaSnapshot) -> Void)?
+
+    // Queue-owned state (and torn down in deinit once uniquely owned).
+    private var queueState = QueueState()
+    private var systemAudioListeners: [(selector: AudioObjectPropertySelector, id: Int)] = []
+    private var processMap: [AudioObjectID: ProcessEntry] = [:]
+    private var fallbackDeviceMap: [AudioObjectID: FallbackDeviceEntry] = [:]
+    private var cmioDeviceListListenerID: Int?
+    private var cameraMap: [CMIODeviceID: CameraEntry] = [:]
+
+    deinit {
+        tearDownAudio()
+        tearDownCMIO()
+    }
+
+    func setHandler(_ handler: @escaping @MainActor @Sendable (MediaSnapshot) -> Void) {
+        lock.withLock { onChange = handler }
+    }
+
+    func snapshot() -> MediaSnapshot {
+        lock.withLock { currentSnapshot }
+    }
+
+    func configure(active: Bool, meetings: Bool, video: Bool) {
+        let next = DesiredState(
+            active: active && (meetings || video),
+            meetings: active && meetings,
+            video: active && video
+        )
+        let (changed, needsSyncRefresh, generation): (Bool, Bool, UInt64) = lock.withLock {
+            guard desired != next else { return (false, false, configGeneration) }
+            let wasActive = desired.active
+            let wasMeetings = desired.meetings
+            desired = next
+            configGeneration &+= 1
+            if !next.active {
+                currentSnapshot = MediaSnapshot()
+            }
+            let shouldRefresh = next.active && (!wasActive || (next.meetings && !wasMeetings))
+            return (true, shouldRefresh, configGeneration)
+        }
+        guard changed else { return }
+
+        // Synchronously seed the snapshot when transitioning active (or enabling meetings) so
+        // unlock/wake/resume does not momentarily see an empty snapshot and spuriously unpause.
+        if needsSyncRefresh {
+            let fresh = Self.readSnapshot(meetings: next.meetings)
+            lock.withLock {
+                if configGeneration == generation && desired.active {
+                    currentSnapshot = fresh
+                }
+            }
+        }
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            let target = self.lock.withLock { self.desired }
+            self.apply(target)
+        }
+    }
+
+    func stop() {
+        configure(active: false, meetings: false, video: false)
+    }
+
+    // MARK: - CoreAudio / CoreMediaIO C-Proc Registration
+
+    private static func audioAddress(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(
+            mSelector: selector,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+    }
+
+    private static func cmioAddress(
+        _ selector: UInt32,
+        scope: UInt32 = UInt32(kCMIOObjectPropertyScopeGlobal)
+    ) -> CMIOObjectPropertyAddress {
+        CMIOObjectPropertyAddress(
+            mSelector: CMIOObjectPropertySelector(selector),
+            mScope: CMIOObjectPropertyScope(scope),
+            mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain)
+        )
+    }
+
+    private func addAudioListener(
+        object: AudioObjectID,
+        selector: AudioObjectPropertySelector,
+        handler: @escaping @Sendable () -> Void
+    ) -> Int? {
+        let id = MediaListenerRegistry.shared.register(queue: queue, handler: handler)
+        var address = Self.audioAddress(selector)
+        let status = AudioObjectAddPropertyListener(
+            object, &address, audioPropertyListenerProc, UnsafeMutableRawPointer(bitPattern: id)
+        )
+        guard status == noErr else {
+            MediaListenerRegistry.shared.unregister(id)
+            return nil
+        }
+        return id
+    }
+
+    private func removeAudioListener(
+        object: AudioObjectID,
+        selector: AudioObjectPropertySelector,
+        id: Int?
+    ) {
+        guard let id else { return }
+        MediaListenerRegistry.shared.unregister(id)
+        var address = Self.audioAddress(selector)
+        _ = AudioObjectRemovePropertyListener(
+            object, &address, audioPropertyListenerProc, UnsafeMutableRawPointer(bitPattern: id)
+        )
+    }
+
+    private func addCMIOListener(
+        object: CMIOObjectID,
+        selector: UInt32,
+        handler: @escaping @Sendable () -> Void
+    ) -> Int? {
+        let id = MediaListenerRegistry.shared.register(queue: queue, handler: handler)
+        var address = Self.cmioAddress(selector)
+        let status = CMIOObjectAddPropertyListener(
+            object, &address, cmioPropertyListenerProc, UnsafeMutableRawPointer(bitPattern: id)
+        )
+        guard status == noErr else {
+            MediaListenerRegistry.shared.unregister(id)
+            return nil
+        }
+        return id
+    }
+
+    private func removeCMIOListener(
+        object: CMIOObjectID,
+        selector: UInt32,
+        id: Int?
+    ) {
+        guard let id else { return }
+        MediaListenerRegistry.shared.unregister(id)
+        var address = Self.cmioAddress(selector)
+        _ = CMIOObjectRemovePropertyListener(
+            object, &address, cmioPropertyListenerProc, UnsafeMutableRawPointer(bitPattern: id)
+        )
+    }
+
+    // MARK: - Passive HAL Queries
+
+    private static func readUInt32(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) -> UInt32? {
+        var address = audioAddress(selector)
+        var value: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(object, &address, 0, nil, &size, &value) == noErr else { return nil }
+        return value
+    }
+
+    private static func defaultDeviceRunning(_ selector: AudioObjectPropertySelector) -> Bool {
+        guard let device = readUInt32(AudioObjectID(kAudioObjectSystemObject), selector),
+            device != kAudioObjectUnknown
+        else { return false }
+        return readUInt32(device, kAudioDevicePropertyDeviceIsRunningSomewhere) == 1
+    }
+
+    @available(macOS 14.2, *)
+    private static func audioProcesses() -> [AudioObjectID]? {
+        var address = audioAddress(kAudioHardwarePropertyProcessObjectList)
+        var size: UInt32 = 0
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        let stride = MemoryLayout<AudioObjectID>.stride
+        guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr else { return nil }
+        guard Int(size) >= stride else { return [] }
+        var processes = [AudioObjectID](repeating: 0, count: Int(size) / stride)
+        let status = processes.withUnsafeMutableBytes { buffer -> OSStatus in
+            guard let baseAddress = buffer.baseAddress else { return OSStatus(kAudioHardwareUnspecifiedError) }
+            return AudioObjectGetPropertyData(system, &address, 0, nil, &size, baseAddress)
+        }
+        guard status == noErr else { return nil }
+        return Array(processes.prefix(min(processes.count, Int(size) / stride)))
+    }
+
+    @available(macOS 14.2, *)
+    private static func bundleID(for process: AudioObjectID) -> String? {
+        var address = audioAddress(kAudioProcessPropertyBundleID)
+        var value: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(process, &address, 0, nil, &size, &value) == noErr else { return nil }
+        // CoreAudio explicitly transfers ownership of this CFString to the caller.
+        return value.map { $0.takeRetainedValue() as String }
+    }
+
+    private static func cmioInputDevices() -> [CMIODeviceID]? {
+        var address = cmioAddress(UInt32(kCMIOHardwarePropertyDevices))
+        var size: UInt32 = 0
+        let system = CMIOObjectID(kCMIOObjectSystemObject)
+        let stride = MemoryLayout<CMIODeviceID>.stride
+        guard CMIOObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr else { return nil }
+        guard Int(size) >= stride else { return [] }
+        var devices = [CMIODeviceID](repeating: 0, count: Int(size) / stride)
+        var used: UInt32 = 0
+        let status = devices.withUnsafeMutableBytes { buffer -> OSStatus in
+            guard let baseAddress = buffer.baseAddress else { return OSStatus(kCMIOHardwareUnspecifiedError) }
+            return CMIOObjectGetPropertyData(system, &address, 0, nil, size, &used, baseAddress)
+        }
+        guard status == noErr else { return nil }
+        let count = min(devices.count, Int(used) / stride)
+        return devices.prefix(count).filter { device in
+            var streamAddress = cmioAddress(
+                UInt32(kCMIODevicePropertyStreams),
+                scope: UInt32(kCMIODevicePropertyScopeInput)
+            )
+            var streamSize: UInt32 = 0
+            return CMIOObjectGetPropertyDataSize(device, &streamAddress, 0, nil, &streamSize) == noErr
+                && streamSize > 0
+        }
+    }
+
+    private static func isCameraRunning(_ device: CMIODeviceID) -> Bool {
+        var address = cmioAddress(UInt32(kCMIODevicePropertyDeviceIsRunningSomewhere))
+        var value: UInt32 = 0
+        var used: UInt32 = 0
+        let size = UInt32(MemoryLayout<UInt32>.size)
+        return CMIOObjectGetPropertyData(device, &address, 0, nil, size, &used, &value) == noErr && value != 0
+    }
+
+    private static func readSnapshot(meetings: Bool) -> MediaSnapshot {
+        var snapshot = MediaSnapshot()
+        if #available(macOS 14.2, *), let processes = audioProcesses() {
+            snapshot.usesProcessList = true
+            for process in processes {
+                if meetings && readUInt32(process, kAudioProcessPropertyIsRunningInput) == 1 {
+                    snapshot.microphoneRunning = true
+                }
+                if readUInt32(process, kAudioProcessPropertyIsRunningOutput) == 1,
+                    let bundleID = bundleID(for: process)
+                {
+                    snapshot.outputBundleIDs.insert(bundleID)
+                }
+            }
+        } else {
+            snapshot.usesProcessList = false
+            if meetings {
+                snapshot.microphoneRunning = defaultDeviceRunning(kAudioHardwarePropertyDefaultInputDevice)
+            }
+            snapshot.fallbackOutputRunning = defaultDeviceRunning(kAudioHardwarePropertyDefaultOutputDevice)
+        }
+        if meetings, let cameras = cmioInputDevices() {
+            snapshot.cameraRunning = cameras.contains(where: isCameraRunning)
+        }
+        return snapshot
+    }
+
+    // MARK: - Queue-Owned Lifecycle
+
+    private func apply(_ target: DesiredState) {
+        guard target.active else {
+            if queueState.active { tearDownAll() }
+            return
+        }
+        if queueState.active && queueState.meetings == target.meetings && queueState.video == target.video {
+            return
+        }
+        let wasActive = queueState.active
+        let wasMeetings = queueState.meetings
+        queueState.active = true
+        queueState.meetings = target.meetings
+        queueState.video = target.video
+
+        if !wasActive {
+            startAudio()
+        } else if queueState.usesProcessList, wasMeetings != target.meetings {
+            if #available(macOS 14.2, *) {
+                syncProcessInputListeners()
+            }
+        } else if !queueState.usesProcessList, wasMeetings != target.meetings {
+            syncFallbackDevices()
+        }
+
+        if target.meetings && cmioDeviceListListenerID == nil {
+            startCMIO()
+        } else if !target.meetings && (cmioDeviceListListenerID != nil || !cameraMap.isEmpty) {
+            tearDownCMIO()
+        }
+
+        publish()
+    }
+
+    private func tearDownAll() {
+        tearDownAudio()
+        tearDownCMIO()
+        queueState = QueueState()
+        publish()
+    }
+
+    private func startAudio() {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        if let restartID = addAudioListener(
+            object: system,
+            selector: kAudioHardwarePropertyServiceRestarted,
+            handler: { [weak self] in
+                guard let self, self.queueState.active else { return }
+                self.tearDownAudio()
+                self.startAudio()
+                self.publish()
+            }
+        ) {
+            systemAudioListeners.append((kAudioHardwarePropertyServiceRestarted, restartID))
+        }
+
+        if #available(macOS 14.2, *) {
+            let listID = addAudioListener(
+                object: system,
+                selector: kAudioHardwarePropertyProcessObjectList,
+                handler: { [weak self] in
+                    guard let self, self.queueState.active, self.queueState.usesProcessList else { return }
+                    self.syncProcesses()
+                    self.publish()
+                }
+            )
+            if let listID {
+                systemAudioListeners.append((kAudioHardwarePropertyProcessObjectList, listID))
+                if Self.audioProcesses() != nil {
+                    queueState.usesProcessList = true
+                    syncProcesses()
+                    return
+                }
+            }
+        }
+
+        queueState.usesProcessList = false
+        for selector in [kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDefaultOutputDevice] {
+            if let id = addAudioListener(
+                object: system,
+                selector: selector,
+                handler: { [weak self] in
+                    guard let self, self.queueState.active, !self.queueState.usesProcessList else { return }
+                    self.syncFallbackDevices()
+                    self.publish()
+                }
+            ) {
+                systemAudioListeners.append((selector, id))
+            }
+        }
+        syncFallbackDevices()
+    }
+
+    private func tearDownAudio() {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        for listener in systemAudioListeners {
+            removeAudioListener(object: system, selector: listener.selector, id: listener.id)
+        }
+        systemAudioListeners.removeAll()
+
+        if #available(macOS 14.2, *) {
+            for (process, entry) in processMap {
+                removeAudioListener(
+                    object: process, selector: kAudioProcessPropertyIsRunningInput, id: entry.inputListenerID)
+                removeAudioListener(
+                    object: process, selector: kAudioProcessPropertyIsRunningOutput, id: entry.outputListenerID)
+            }
+        }
+        processMap.removeAll()
+
+        for (device, entry) in fallbackDeviceMap {
+            removeAudioListener(
+                object: device, selector: kAudioDevicePropertyDeviceIsRunningSomewhere, id: entry.listenerID)
+        }
+        fallbackDeviceMap.removeAll()
+    }
+
+    @available(macOS 14.2, *)
+    private func addProcessInputListener(for process: AudioObjectID) -> Int? {
+        addAudioListener(
+            object: process,
+            selector: kAudioProcessPropertyIsRunningInput,
+            handler: { [weak self] in
+                guard let self, self.queueState.active, var entry = self.processMap[process] else { return }
+                let running = Self.readUInt32(process, kAudioProcessPropertyIsRunningInput) == 1
+                if entry.inputRunning != running {
+                    entry.inputRunning = running
+                    self.processMap[process] = entry
+                    self.publish()
+                }
+            }
+        )
+    }
+
+    @available(macOS 14.2, *)
+    private func syncProcesses() {
+        guard let processes = Self.audioProcesses() else { return }
+        let activeSet = Set(processes)
+        for stale in processMap.keys where !activeSet.contains(stale) {
+            if let entry = processMap.removeValue(forKey: stale) {
+                removeAudioListener(
+                    object: stale, selector: kAudioProcessPropertyIsRunningInput, id: entry.inputListenerID)
+                removeAudioListener(
+                    object: stale, selector: kAudioProcessPropertyIsRunningOutput, id: entry.outputListenerID)
+            }
+        }
+        for process in processes where processMap[process] == nil {
+            let bundle = Self.bundleID(for: process)
+            let inputListenerID = queueState.meetings ? addProcessInputListener(for: process) : nil
+            let inputRunning = queueState.meetings && Self.readUInt32(process, kAudioProcessPropertyIsRunningInput) == 1
+            let outputListenerID = addAudioListener(
+                object: process,
+                selector: kAudioProcessPropertyIsRunningOutput,
+                handler: { [weak self] in
+                    guard let self, self.queueState.active, var entry = self.processMap[process] else { return }
+                    let running = Self.readUInt32(process, kAudioProcessPropertyIsRunningOutput) == 1
+                    if running && entry.bundleID == nil {
+                        entry.bundleID = Self.bundleID(for: process)
+                    }
+                    if entry.outputRunning != running {
+                        entry.outputRunning = running
+                        self.processMap[process] = entry
+                        self.publish()
+                    }
+                }
+            )
+            let outputRunning = Self.readUInt32(process, kAudioProcessPropertyIsRunningOutput) == 1
+            processMap[process] = ProcessEntry(
+                bundleID: bundle,
+                inputRunning: inputRunning,
+                outputRunning: outputRunning,
+                inputListenerID: inputListenerID,
+                outputListenerID: outputListenerID
+            )
+        }
+    }
+
+    @available(macOS 14.2, *)
+    private func syncProcessInputListeners() {
+        for (process, var entry) in processMap {
+            if queueState.meetings {
+                if entry.inputListenerID == nil {
+                    entry.inputListenerID = addProcessInputListener(for: process)
+                }
+                entry.inputRunning = Self.readUInt32(process, kAudioProcessPropertyIsRunningInput) == 1
+            } else {
+                removeAudioListener(
+                    object: process, selector: kAudioProcessPropertyIsRunningInput, id: entry.inputListenerID)
+                entry.inputListenerID = nil
+                entry.inputRunning = false
+            }
+            processMap[process] = entry
+        }
+    }
+
+    private func syncFallbackDevices() {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        let inputDevice: AudioObjectID? =
+            queueState.meetings
+            ? Self.readUInt32(system, kAudioHardwarePropertyDefaultInputDevice).flatMap {
+                $0 != kAudioObjectUnknown ? $0 : nil
+            }
+            : nil
+        let outputDevice: AudioObjectID? = Self.readUInt32(system, kAudioHardwarePropertyDefaultOutputDevice).flatMap {
+            $0 != kAudioObjectUnknown ? $0 : nil
+        }
+        let wantedDevices = Set([inputDevice, outputDevice].compactMap { $0 })
+
+        for stale in fallbackDeviceMap.keys where !wantedDevices.contains(stale) {
+            if let entry = fallbackDeviceMap.removeValue(forKey: stale) {
+                removeAudioListener(
+                    object: stale, selector: kAudioDevicePropertyDeviceIsRunningSomewhere, id: entry.listenerID)
+            }
+        }
+        for device in wantedDevices {
+            let isInput = device == inputDevice
+            let isOutput = device == outputDevice
+            if var existing = fallbackDeviceMap[device] {
+                existing.isInput = isInput
+                existing.isOutput = isOutput
+                fallbackDeviceMap[device] = existing
+            } else if let listenerID = addAudioListener(
+                object: device,
+                selector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+                handler: { [weak self] in
+                    guard let self, self.queueState.active, !self.queueState.usesProcessList else { return }
+                    self.publish()
+                }
+            ) {
+                fallbackDeviceMap[device] = FallbackDeviceEntry(
+                    isInput: isInput, isOutput: isOutput, listenerID: listenerID
+                )
+            }
+        }
+    }
+
+    private func startCMIO() {
+        let system = CMIOObjectID(kCMIOObjectSystemObject)
+        cmioDeviceListListenerID = addCMIOListener(
+            object: system,
+            selector: UInt32(kCMIOHardwarePropertyDevices),
+            handler: { [weak self] in
+                guard let self, self.queueState.active, self.queueState.meetings else { return }
+                self.syncCameras()
+                self.publish()
+            }
+        )
+        syncCameras()
+    }
+
+    private func syncCameras() {
+        // Preserve existing camera tracking if CMIO returns an error (e.g., transient hot-plug size mismatch).
+        guard let devices = Self.cmioInputDevices() else { return }
+        let activeSet = Set(devices)
+        for stale in cameraMap.keys where !activeSet.contains(stale) {
+            if let entry = cameraMap.removeValue(forKey: stale) {
+                removeCMIOListener(
+                    object: stale, selector: UInt32(kCMIODevicePropertyDeviceIsRunningSomewhere), id: entry.listenerID)
+            }
+        }
+        for device in activeSet where cameraMap[device] == nil {
+            if let listenerID = addCMIOListener(
+                object: device,
+                selector: UInt32(kCMIODevicePropertyDeviceIsRunningSomewhere),
+                handler: { [weak self] in
+                    guard let self, self.queueState.active, self.queueState.meetings,
+                        var entry = self.cameraMap[device]
+                    else { return }
+                    let running = Self.isCameraRunning(device)
+                    if entry.isRunning != running {
+                        entry.isRunning = running
+                        self.cameraMap[device] = entry
+                        self.publish()
+                    }
+                }
+            ) {
+                cameraMap[device] = CameraEntry(isRunning: Self.isCameraRunning(device), listenerID: listenerID)
+            }
+        }
+    }
+
+    private func tearDownCMIO() {
+        removeCMIOListener(
+            object: CMIOObjectID(kCMIOObjectSystemObject),
+            selector: UInt32(kCMIOHardwarePropertyDevices),
+            id: cmioDeviceListListenerID
+        )
+        cmioDeviceListListenerID = nil
+        for (device, entry) in cameraMap {
+            removeCMIOListener(
+                object: device, selector: UInt32(kCMIODevicePropertyDeviceIsRunningSomewhere), id: entry.listenerID)
+        }
+        cameraMap.removeAll()
+    }
+
+    private func publish() {
+        var next = MediaSnapshot()
+        if queueState.active {
+            next.usesProcessList = queueState.usesProcessList
+            next.cameraRunning = queueState.meetings && cameraMap.values.contains { $0.isRunning }
+            if queueState.usesProcessList {
+                for entry in processMap.values {
+                    if queueState.meetings && entry.inputRunning {
+                        next.microphoneRunning = true
+                    }
+                    if entry.outputRunning, let bundleID = entry.bundleID {
+                        next.outputBundleIDs.insert(bundleID)
+                    }
+                }
+            } else {
+                for (device, entry) in fallbackDeviceMap {
+                    let running = Self.readUInt32(device, kAudioDevicePropertyDeviceIsRunningSomewhere) == 1
+                    if entry.isInput && running { next.microphoneRunning = true }
+                    if entry.isOutput && running { next.fallbackOutputRunning = true }
+                }
+            }
+        }
+
+        let callback: (@MainActor @Sendable (MediaSnapshot) -> Void)? = lock.withLock {
+            // Never allow an in-flight publish to overwrite the cleared snapshot once inactive.
+            guard desired.active || next == MediaSnapshot() else { return nil }
+            guard currentSnapshot != next else { return nil }
+            currentSnapshot = next
+            return onChange
+        }
+        if let callback {
+            Task { @MainActor in callback(next) }
+        }
+    }
+
+    /// Verifies that CoreAudio C-proc listener add/remove stops callbacks cleanly without leaking registrations.
+    static func smokeCheckListenerRemoval() -> Bool {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        let selector = kAudioHardwarePropertyPowerHint
+        var address = audioAddress(selector)
+        var originalHint: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &originalHint) == noErr else {
+            return true
+        }
+        defer {
+            var restore = originalHint
+            _ = AudioObjectSetPropertyData(
+                system, &address, 0, nil, UInt32(MemoryLayout<UInt32>.size), &restore
+            )
+        }
+
+        final class FireTracker: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            let semaphore = DispatchSemaphore(value: 0)
+
+            func increment() {
+                lock.withLock { value += 1 }
+                semaphore.signal()
+            }
+
+            func reset() {
+                lock.withLock { value = 0 }
+            }
+
+            var count: Int {
+                lock.withLock { value }
+            }
+        }
+
+        let testQueue = DispatchQueue(label: "org.wink.media-smoke-test")
+        let tracker = FireTracker()
+        let id = MediaListenerRegistry.shared.register(queue: testQueue) {
+            tracker.increment()
+        }
+        let addStatus = AudioObjectAddPropertyListener(
+            system, &address, audioPropertyListenerProc, UnsafeMutableRawPointer(bitPattern: id)
+        )
+        guard addStatus == noErr else {
+            MediaListenerRegistry.shared.unregister(id)
+            return false
+        }
+
+        var toggled: UInt32 = originalHint == 0 ? 1 : 0
+        let setStatus = AudioObjectSetPropertyData(
+            system, &address, 0, nil, UInt32(MemoryLayout<UInt32>.size), &toggled
+        )
+        if setStatus == noErr {
+            _ = tracker.semaphore.wait(timeout: .now() + .milliseconds(300))
+            testQueue.sync {}
+        }
+
+        MediaListenerRegistry.shared.unregister(id)
+        let removeStatus = AudioObjectRemovePropertyListener(
+            system, &address, audioPropertyListenerProc, UnsafeMutableRawPointer(bitPattern: id)
+        )
+        guard removeStatus == noErr, !MediaListenerRegistry.shared.isRegistered(id) else { return false }
+
+        testQueue.sync {}
+        tracker.reset()
+
+        var restore = originalHint
+        _ = AudioObjectSetPropertyData(system, &address, 0, nil, UInt32(MemoryLayout<UInt32>.size), &restore)
+        _ = AudioObjectSetPropertyData(system, &address, 0, nil, UInt32(MemoryLayout<UInt32>.size), &toggled)
+        _ = AudioObjectSetPropertyData(system, &address, 0, nil, UInt32(MemoryLayout<UInt32>.size), &restore)
+        _ = tracker.semaphore.wait(timeout: .now() + .milliseconds(100))
+        testQueue.sync {}
+
+        return tracker.count == 0
+    }
+}
 
 /// Reads activity metadata only: no capture session, audio tap, or permission request.
 @MainActor
 final class ActivityMonitor {
-    private var nextPoll = Date.distantPast
+    var onChange: (() -> Void)?
+
     private var meetingUntil = Date.distantPast
     private var videoUntil = Date.distantPast
     private var meetingReason = "Microphone in use"
     private var lastVideoForeground: String?
-    private var gameApp: (pid: pid_t, bundleID: String)?
-    private var isGame = false
-    private var fullscreenApp: (pid: pid_t, bundleID: String)?
-    private var nextFullscreenPoll = Date.distantPast
-    private var isFullscreen = false
+    private var meetingActive = false
+    private var videoActive = false
+
+    private var isMonitoringActive = true
+    private var monitorsMeetings = false
+    private var monitorsVideo = false
+    private var videoFrontmostOnly = false
+    private var calendarEnabled = false
+    private var calendarAcceptedOnly = false
+    private var calendarSelectedIDs: Set<String>?
+
+    private var gameApp: (pid: pid_t, bundleID: String, isGame: Bool)?
+    private var gameBundleCache: [URL: Bool] = [:]
+    private var fullscreenCache: (pid: pid_t, bundleID: String, until: Date, coversDisplay: Bool)?
+
     private let calendar = CalendarPauseMonitor()
+    private let sensor = MediaSensor()
+    nonisolated(unsafe) private var spaceObserverToken: NSObjectProtocol?
 
     private static let browsers = [
         "com.apple.Safari", "com.apple.SafariTechnologyPreview", "com.google.Chrome",
@@ -28,39 +928,126 @@ final class ActivityMonitor {
     private static let videoApps = [
         "com.apple.TV", "com.apple.QuickTimePlayerX", "org.videolan.vlc", "com.colliderli.iina",
     ]
-    private static let videoPlayers = browsers + videoApps
     private static let meetingApps = [
         "us.zoom.xos", "com.microsoft.teams", "com.microsoft.teams2", "com.apple.FaceTime",
         "com.cisco.webexmeetingsapp", "com.webex.meetingmanager", "com.tinyspeck.slackmacgap",
         "com.hnc.Discord",
     ]
 
-    private lazy var cameras: AVCaptureDevice.DiscoverySession = {
-        let external: AVCaptureDevice.DeviceType
-        if #available(macOS 14, *) { external = .external } else { external = .externalUnknown }
-        return AVCaptureDevice.DiscoverySession(
-            deviceTypes: [.builtInWideAngleCamera, external], mediaType: .video, position: .unspecified
-        )
-    }()
+    init() {
+        sensor.setHandler { [weak self] snapshot in
+            self?.handleSensorUpdate(snapshot)
+        }
+        calendar.onChange = { [weak self] in
+            self?.onChange?()
+        }
+    }
+
+    deinit {
+        sensor.stop()
+        if let spaceObserverToken {
+            NSWorkspace.shared.notificationCenter.removeObserver(spaceObserverToken)
+        }
+    }
+
+    func setMonitoring(active: Bool, meetings: Bool, video: Bool, calendar pauseForCalendar: Bool? = nil) {
+        isMonitoringActive = active
+        monitorsMeetings = meetings
+        monitorsVideo = video
+        sensor.configure(active: active, meetings: meetings, video: video)
+
+        if let pauseForCalendar {
+            calendarEnabled = pauseForCalendar
+            if !pauseForCalendar {
+                calendar.stop(releaseStore: true)
+            }
+        }
+        if !active {
+            // Preserve cached calendar events across transient pause/lock when pauseForCalendar is enabled.
+            calendar.stop(releaseStore: false)
+            fullscreenCache = nil
+        }
+        if !active || !meetings {
+            meetingUntil = .distantPast
+            meetingActive = false
+        }
+        if !active || !video {
+            videoUntil = .distantPast
+            videoActive = false
+        }
+    }
+
+    func stop() {
+        setMonitoring(active: false, meetings: false, video: false, calendar: false)
+        calendar.stop(releaseStore: true)
+        if let token = spaceObserverToken {
+            NSWorkspace.shared.notificationCenter.removeObserver(token)
+            spaceObserverToken = nil
+        }
+    }
+
+    var nextReevalDate: Date? {
+        let now = Date()
+        var earliest: Date?
+        func consider(_ date: Date?) {
+            if let date, date > now {
+                earliest = earliest.map { min($0, date) } ?? date
+            }
+        }
+        if !meetingActive { consider(meetingUntil) }
+        if !videoActive { consider(videoUntil) }
+        if calendarEnabled {
+            consider(
+                calendar.nextBoundaryDate(
+                    after: now, acceptedOnly: calendarAcceptedOnly, selectedIDs: calendarSelectedIDs
+                ))
+        }
+        if let cached = fullscreenCache, cached.until > now {
+            consider(cached.until)
+        }
+        return earliest
+    }
 
     func pauseReason(settings: AppSettings, now: Date = Date(), focusIsPaused: Bool = false) -> String? {
-        let foreground = NSWorkspace.shared.frontmostApplication
         let preferences = settings.adaptivePause
+        calendarEnabled = preferences.pauseForCalendar
+        calendarAcceptedOnly = preferences.acceptedCalendarEventsOnly
+        calendarSelectedIDs = preferences.selectedCalendarIDs
+        videoFrontmostOnly = preferences.videoFrontmostOnly
+
         let calendarBusy =
             preferences.pauseForCalendar
             && calendar.isBusy(
                 now: now, acceptedOnly: preferences.acceptedCalendarEventsOnly,
-                selectedIDs: preferences.selectedCalendarIDs)
-        if !preferences.pauseForCalendar { calendar.stop() }
+                selectedIDs: preferences.selectedCalendarIDs
+            )
+        if !preferences.pauseForCalendar {
+            calendar.stop(releaseStore: true)
+        }
+        if !settings.pauseForMeetings {
+            meetingUntil = .distantPast
+            meetingActive = false
+        }
+        if !settings.pauseForVideo {
+            videoUntil = .distantPast
+            videoActive = false
+        }
+        if !settings.pauseForMeetings && !settings.pauseForVideo {
+            monitorsMeetings = false
+            monitorsVideo = false
+            sensor.configure(active: false, meetings: false, video: false)
+        }
 
         if focusIsPaused { return "Paused for your Focus" }
-        if let foreground, let id = foreground.bundleIdentifier {
-            if fullscreenApp?.pid != foreground.processIdentifier || fullscreenApp?.bundleID != id {
-                fullscreenApp = nil
-                nextFullscreenPoll = .distantPast
+
+        let foreground = FrontmostAppCache.shared.current
+        if let id = foreground.bundleIdentifier {
+            if fullscreenCache?.pid != foreground.pid || fullscreenCache?.bundleID != id {
+                fullscreenCache = nil
             }
             if settings.excludedBundleIDs.contains(id),
-                !preferences.fullscreenOnlyBundleIDs.contains(id) || occupiesDisplay(foreground, bundleID: id, now: now)
+                !preferences.fullscreenOnlyBundleIDs.contains(id)
+                    || occupiesDisplay(pid: foreground.pid, bundleID: id, now: now)
             {
                 return "Paused for \(foreground.localizedName ?? "an excluded app")"
             }
@@ -68,112 +1055,211 @@ final class ActivityMonitor {
                 return "Paused while playing a game"
             }
         } else {
-            fullscreenApp = nil
-            nextFullscreenPoll = .distantPast
+            fullscreenCache = nil
         }
+
         if calendarBusy { return "Paused for a calendar event" }
-        return mediaPauseReason(settings: settings, foreground: foreground?.bundleIdentifier ?? "", now: now)
+        return mediaPauseReason(settings: settings, foreground: foreground.bundleIdentifier ?? "", now: now)
+    }
+
+    private func evaluateMedia(
+        _ snapshot: MediaSnapshot,
+        meetings: Bool,
+        video: Bool,
+        foreground: String,
+        videoForeground: String?
+    ) -> (microphone: Bool, camera: Bool, meetingAudio: Bool, videoAudio: Bool) {
+        let microphone = meetings && snapshot.microphoneRunning
+        let camera = meetings && !microphone && snapshot.cameraRunning
+        var meetingAudio = false
+        var videoAudio = false
+
+        if snapshot.usesProcessList {
+            for bundleID in snapshot.outputBundleIDs {
+                if meetings && !meetingAudio && Self.matches(bundleID, apps: Self.meetingApps) {
+                    meetingAudio = true
+                }
+                if video && !videoAudio {
+                    // Safari can route sound through a WebKit helper shared with other apps.
+                    let browserHelper =
+                        bundleID.hasPrefix("com.apple.WebKit.") && Self.matches(foreground, apps: Self.browsers)
+                    let isVideoPlayer =
+                        Self.matches(bundleID, apps: Self.browsers) || Self.matches(bundleID, apps: Self.videoApps)
+                    let foregroundMatches = videoForeground.map { Self.matchesPrefix(bundleID, target: $0) } ?? true
+                    if browserHelper || (foregroundMatches && isVideoPlayer) {
+                        videoAudio = true
+                    }
+                }
+                if (!meetings || meetingAudio) && (!video || videoAudio) { break }
+            }
+        } else if snapshot.fallbackOutputRunning {
+            meetingAudio = meetings && Self.matches(foreground, apps: Self.meetingApps)
+            videoAudio =
+                video
+                && (Self.matches(foreground, apps: Self.browsers) || Self.matches(foreground, apps: Self.videoApps))
+        }
+
+        return (microphone, camera, meetingAudio, videoAudio)
+    }
+
+    private func handleSensorUpdate(_ snapshot: MediaSnapshot) {
+        guard isMonitoringActive && (monitorsMeetings || monitorsVideo) else { return }
+        let now = Date()
+        let foreground = FrontmostAppCache.shared.current.bundleIdentifier ?? ""
+        let hit = evaluateMedia(
+            snapshot,
+            meetings: monitorsMeetings,
+            video: monitorsVideo,
+            foreground: foreground,
+            videoForeground: videoFrontmostOnly ? foreground : nil
+        )
+
+        if monitorsMeetings {
+            if hit.microphone || hit.camera || hit.meetingAudio {
+                meetingReason =
+                    hit.microphone ? "Microphone in use" : hit.camera ? "Camera in use" : "Meeting app audio"
+                meetingUntil = now.addingTimeInterval(5)
+                meetingActive = true
+            } else if meetingActive {
+                meetingUntil = now.addingTimeInterval(5)
+                meetingActive = false
+            }
+        } else {
+            meetingUntil = .distantPast
+            meetingActive = false
+        }
+
+        if monitorsVideo {
+            if hit.videoAudio {
+                videoUntil = now.addingTimeInterval(5)
+                videoActive = true
+            } else if videoActive {
+                videoUntil = now.addingTimeInterval(5)
+                videoActive = false
+            }
+        } else {
+            videoUntil = .distantPast
+            videoActive = false
+        }
+
+        onChange?()
     }
 
     private func mediaPauseReason(settings: AppSettings, foreground: String, now: Date) -> String? {
         guard settings.pauseForMeetings || settings.pauseForVideo else {
-            nextPoll = .distantPast
+            monitorsMeetings = false
+            monitorsVideo = false
+            sensor.configure(active: false, meetings: false, video: false)
             meetingUntil = .distantPast
             videoUntil = .distantPast
+            meetingActive = false
+            videoActive = false
             return nil
         }
+
+        monitorsMeetings = settings.pauseForMeetings
+        monitorsVideo = settings.pauseForVideo
+        sensor.configure(active: isMonitoringActive, meetings: settings.pauseForMeetings, video: settings.pauseForVideo)
+
         let videoForeground = settings.adaptivePause.videoFrontmostOnly ? foreground : nil
         if videoForeground != lastVideoForeground {
             lastVideoForeground = videoForeground
             videoUntil = .distantPast
-            nextPoll = .distantPast
+            videoActive = false
         }
-        if nextPoll.timeIntervalSince(now) > 2 { nextPoll = .distantPast }
         if meetingUntil.timeIntervalSince(now) > 5 { meetingUntil = .distantPast }
         if videoUntil.timeIntervalSince(now) > 5 { videoUntil = .distantPast }
-        if now >= nextPoll {
-            nextPoll = now.addingTimeInterval(2)
-            var microphone = false
-            var meetingAudio = false
-            var videoAudio = false
 
-            if #available(macOS 14.2, *), let processes = audioProcesses() {
-                for process in processes {
-                    if settings.pauseForMeetings, readUInt32(process, kAudioProcessPropertyIsRunningInput) == 1 {
-                        microphone = true
-                    }
-                    guard readUInt32(process, kAudioProcessPropertyIsRunningOutput) == 1,
-                        let bundleID = bundleID(for: process)
-                    else { continue }
-                    meetingAudio = meetingAudio || Self.matches(bundleID, apps: Self.meetingApps)
-                    // Safari can route sound through a WebKit helper shared with other apps.
-                    let browserHelper =
-                        bundleID.hasPrefix("com.apple.WebKit.") && Self.matches(foreground, apps: Self.browsers)
-                    let foregroundMatch = videoForeground.map { Self.matches(bundleID, apps: [$0]) } ?? true
-                    videoAudio =
-                        videoAudio || browserHelper
-                        || (foregroundMatch && Self.matches(bundleID, apps: Self.videoPlayers))
-                }
-            } else {
-                // Older macOS exposes device-level activity, not its owner.
-                // This can include duplex-device output; per-process checks need macOS 14.2+.
-                microphone = defaultDeviceRunning(kAudioHardwarePropertyDefaultInputDevice)
-                let output = defaultDeviceRunning(kAudioHardwarePropertyDefaultOutputDevice)
-                meetingAudio = output && Self.matches(foreground, apps: Self.meetingApps)
-                videoAudio = output && Self.matches(foreground, apps: Self.videoPlayers)
-            }
+        let hit = evaluateMedia(
+            sensor.snapshot(),
+            meetings: settings.pauseForMeetings,
+            video: settings.pauseForVideo,
+            foreground: foreground,
+            videoForeground: videoForeground
+        )
 
-            if settings.pauseForMeetings {
-                // Device discovery and this property do not open a capture input.
-                let camera = !microphone && cameras.devices.contains { $0.isInUseByAnotherApplication }
-                if microphone || camera || meetingAudio {
-                    meetingReason = microphone ? "Microphone in use" : camera ? "Camera in use" : "Meeting app audio"
-                    meetingUntil = now.addingTimeInterval(5)
-                }
+        if settings.pauseForMeetings {
+            if hit.microphone || hit.camera || hit.meetingAudio {
+                meetingReason =
+                    hit.microphone ? "Microphone in use" : hit.camera ? "Camera in use" : "Meeting app audio"
+                meetingUntil = now.addingTimeInterval(5)
+                meetingActive = true
+            } else if meetingActive {
+                meetingUntil = now.addingTimeInterval(5)
+                meetingActive = false
             }
-            // Audio I/O from known browsers/players is a video heuristic.
-            // Muted video may be missed; music or idle audio streams may match. Exact
-            // browser playback would require an optional browser extension.
-            if settings.pauseForVideo && videoAudio { videoUntil = now.addingTimeInterval(5) }
+        } else {
+            meetingUntil = .distantPast
+            meetingActive = false
         }
+
+        if settings.pauseForVideo {
+            if hit.videoAudio {
+                videoUntil = now.addingTimeInterval(5)
+                videoActive = true
+            } else if videoActive {
+                videoUntil = now.addingTimeInterval(5)
+                videoActive = false
+            }
+        } else {
+            videoUntil = .distantPast
+            videoActive = false
+        }
+
         if settings.pauseForMeetings && now < meetingUntil { return meetingReason }
         if settings.pauseForVideo && now < videoUntil { return "Video or browser audio" }
         return nil
     }
 
-    private func isGameApplication(_ application: NSRunningApplication, bundleID: String) -> Bool {
-        let pid = application.processIdentifier
-        if gameApp?.pid != pid || gameApp?.bundleID != bundleID {
-            gameApp = (pid, bundleID)
-            let category =
-                application.bundleURL.flatMap(Bundle.init(url:))?
-                .object(forInfoDictionaryKey: "LSApplicationCategoryType") as? String ?? ""
-            isGame =
-                category == "public.app-category.games"
-                || (category.hasPrefix("public.app-category.") && category.hasSuffix("-games"))
+    private func isGameApplication(_ application: FrontmostAppCache.AppInfo, bundleID: String) -> Bool {
+        if let cached = gameApp, cached.pid == application.pid && cached.bundleID == bundleID {
+            return cached.isGame
         }
+        let isGame = isGameBundle(at: application.bundleURL)
+        gameApp = (application.pid, bundleID, isGame)
         return isGame
     }
 
-    private func occupiesDisplay(_ application: NSRunningApplication, bundleID: String, now: Date) -> Bool {
-        let pid = application.processIdentifier
-        if fullscreenApp?.pid == pid && fullscreenApp?.bundleID == bundleID,
-            now < nextFullscreenPoll, nextFullscreenPoll.timeIntervalSince(now) <= 1
+    private func isGameBundle(at url: URL?) -> Bool {
+        guard let url else { return false }
+        if let cached = gameBundleCache[url] { return cached }
+        let info = CFBundleCopyInfoDictionaryForURL(url as CFURL) as? [String: Any]
+        let category = info?["LSApplicationCategoryType"] as? String ?? ""
+        let isGame =
+            category == "public.app-category.games"
+            || (category.hasPrefix("public.app-category.") && category.hasSuffix("-games"))
+        if gameBundleCache.count >= 64 {
+            gameBundleCache.removeAll(keepingCapacity: true)
+        }
+        gameBundleCache[url] = isGame
+        return isGame
+    }
+
+    private func occupiesDisplay(pid: pid_t, bundleID: String, now: Date) -> Bool {
+        if let cached = fullscreenCache, cached.pid == pid && cached.bundleID == bundleID,
+            now < cached.until, cached.until.timeIntervalSince(now) <= 2
         {
-            return isFullscreen
+            return cached.coversDisplay
         }
-        fullscreenApp = (pid, bundleID)
-        nextFullscreenPoll = now.addingTimeInterval(1)
-        let displayBounds = NSScreen.screens.compactMap { screen -> CGRect? in
-            guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
-            else { return nil }
-            return CGDisplayBounds(id.uint32Value)
+        if spaceObserverToken == nil {
+            spaceObserverToken = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.activeSpaceDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.fullscreenCache = nil
+                    self.onChange?()
+                }
+            }
         }
+        let displayBounds = DisplayBoundsCache.shared.bounds
         // Query window geometry without reading names or capturing window contents.
         let windows =
             CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] ?? []
-        isFullscreen = windows.contains { window in
+        let covers = windows.contains { window in
             guard window[kCGWindowOwnerPID as String] as? pid_t == pid,
                 window[kCGWindowLayer as String] as? Int == 0,
                 (window[kCGWindowAlpha as String] as? Double ?? 0) > 0,
@@ -182,7 +1268,8 @@ final class ActivityMonitor {
             else { return false }
             return displayBounds.contains { Self.coversDisplay(frame, display: $0) }
         }
-        return isFullscreen
+        fullscreenCache = (pid, bundleID, now.addingTimeInterval(2), covers)
+        return covers
     }
 
     private static func coversDisplay(_ frame: CGRect, display: CGRect) -> Bool {
@@ -190,27 +1277,68 @@ final class ActivityMonitor {
             && abs(frame.minY - display.minY) <= 2 && abs(frame.maxY - display.maxY) <= 2
     }
 
+    private static func matchesPrefix(_ bundleID: String, target: String) -> Bool {
+        let idBytes = bundleID.utf8
+        let targetBytes = target.utf8
+        guard idBytes.count >= targetBytes.count, idBytes.starts(with: targetBytes) else { return false }
+        return idBytes.count == targetBytes.count
+            || idBytes[idBytes.index(idBytes.startIndex, offsetBy: targetBytes.count)] == 0x2E
+    }
+
     private static func matches(_ bundleID: String, apps: [String]) -> Bool {
-        apps.contains { bundleID == $0 || bundleID.hasPrefix($0 + ".") }
+        apps.contains { matchesPrefix(bundleID, target: $0) }
     }
 
     static func smokeCheck() -> Bool {
         let cameraPermission = AVCaptureDevice.authorizationStatus(for: .video)
         let microphonePermission = AVCaptureDevice.authorizationStatus(for: .audio)
         let monitor = ActivityMonitor()
+        defer { monitor.stop() }
         var settings = AppSettings()
         let now = Date()
-        monitor.nextPoll = now.addingTimeInterval(60)
         monitor.meetingUntil = now.addingTimeInterval(60)
         monitor.videoUntil = now.addingTimeInterval(60)
         _ = monitor.pauseReason(settings: settings, now: now)
-        guard monitor.nextPoll <= now.addingTimeInterval(2.5),
-            monitor.meetingUntil <= now.addingTimeInterval(5.5),
+        guard monitor.meetingUntil <= now.addingTimeInterval(5.5),
             monitor.videoUntil <= now.addingTimeInterval(5.5)
         else { return false }
+
+        // Active -> inactive transition via mediaPauseReason preserves the 5s holdover.
+        let holdoverMonitor = ActivityMonitor()
+        defer { holdoverMonitor.stop() }
+        var holdoverSettings = AppSettings()
+        holdoverSettings.pauseForMeetings = true
+        holdoverSettings.pauseForVideo = true
+        holdoverSettings.adaptivePause.videoFrontmostOnly = false
+        holdoverMonitor.isMonitoringActive = false
+        holdoverMonitor.meetingActive = true
+        holdoverMonitor.meetingUntil = now.addingTimeInterval(-10)
+        holdoverMonitor.videoActive = true
+        holdoverMonitor.videoUntil = now.addingTimeInterval(-10)
+        let holdoverReason = holdoverMonitor.mediaPauseReason(
+            settings: holdoverSettings, foreground: "com.apple.Notes", now: now
+        )
+        guard holdoverReason == "Microphone in use",
+            !holdoverMonitor.meetingActive,
+            abs(holdoverMonitor.meetingUntil.timeIntervalSince(now) - 5) < 0.1,
+            !holdoverMonitor.videoActive,
+            abs(holdoverMonitor.videoUntil.timeIntervalSince(now) - 5) < 0.1
+        else { return false }
+
+        // Disabling only pauseForMeetings while pauseForVideo stays on clears meeting holdover state.
+        holdoverMonitor.meetingActive = true
+        holdoverMonitor.meetingUntil = now.addingTimeInterval(5)
+        holdoverMonitor.videoActive = true
+        holdoverMonitor.videoUntil = now.addingTimeInterval(5)
+        holdoverMonitor.setMonitoring(active: true, meetings: false, video: true)
+        guard !holdoverMonitor.meetingActive, holdoverMonitor.meetingUntil == .distantPast,
+            holdoverMonitor.videoActive, holdoverMonitor.videoUntil > now
+        else { return false }
+
         settings.pauseForMeetings = false
         settings.pauseForVideo = false
         return monitor.pauseReason(settings: settings) == nil
+            && monitor.nextReevalDate == nil
             && monitor.pauseReason(settings: settings, focusIsPaused: true) == "Paused for your Focus"
             && matches("com.google.Chrome.helper", apps: browsers)
             && !matches("com.google.ChromeOther", apps: browsers)
@@ -221,51 +1349,8 @@ final class ActivityMonitor {
             && !coversDisplay(
                 CGRect(x: 0, y: 24, width: 1920, height: 1056),
                 display: CGRect(x: 0, y: 0, width: 1920, height: 1080))
+            && MediaSensor.smokeCheckListenerRemoval()
             && AVCaptureDevice.authorizationStatus(for: .video) == cameraPermission
             && AVCaptureDevice.authorizationStatus(for: .audio) == microphonePermission
-    }
-
-    private func defaultDeviceRunning(_ selector: AudioObjectPropertySelector) -> Bool {
-        guard let device = readUInt32(AudioObjectID(kAudioObjectSystemObject), selector), device != kAudioObjectUnknown
-        else { return false }
-        return readUInt32(device, kAudioDevicePropertyDeviceIsRunningSomewhere) == 1
-    }
-
-    private func readUInt32(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) -> UInt32? {
-        var address = AudioObjectPropertyAddress(
-            mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-        var value: UInt32 = 0
-        var size = UInt32(MemoryLayout<UInt32>.size)
-        guard AudioObjectGetPropertyData(object, &address, 0, nil, &size, &value) == noErr else { return nil }
-        return value
-    }
-
-    @available(macOS 14.2, *)
-    private func audioProcesses() -> [AudioObjectID]? {
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyProcessObjectList, mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain)
-        var size: UInt32 = 0
-        let system = AudioObjectID(kAudioObjectSystemObject)
-        guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr else { return nil }
-        guard size > 0 else { return [] }
-        var processes = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.stride)
-        let status = processes.withUnsafeMutableBytes { buffer in
-            AudioObjectGetPropertyData(system, &address, 0, nil, &size, buffer.baseAddress!)
-        }
-        guard status == noErr else { return nil }
-        return Array(processes.prefix(Int(size) / MemoryLayout<AudioObjectID>.stride))
-    }
-
-    @available(macOS 14.2, *)
-    private func bundleID(for process: AudioObjectID) -> String? {
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioProcessPropertyBundleID, mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain)
-        var value: Unmanaged<CFString>?
-        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-        guard AudioObjectGetPropertyData(process, &address, 0, nil, &size, &value) == noErr else { return nil }
-        // CoreAudio explicitly transfers ownership of this CFString to the caller.
-        return value.map { $0.takeRetainedValue() as String }
     }
 }

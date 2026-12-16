@@ -19,8 +19,8 @@ enum BrowserNativeMessage {
         return data
     }
 
-    static func frame(_ value: some Encodable) throws -> Data {
-        let payload = try JSONEncoder().encode(value)
+    static func frame(_ value: some Encodable, encoder: JSONEncoder? = nil) throws -> Data {
+        let payload = try (encoder ?? JSONEncoder()).encode(value)
         guard payload.count <= 1_048_576 else { throw CocoaError(.coderInvalidValue) }
         var size = UInt32(payload.count).littleEndian
         var frame = withUnsafeBytes(of: &size) { Data($0) }
@@ -33,6 +33,39 @@ enum BrowserNativeHost {
     private struct Input: Decodable {
         let type: String
         let domain: String?
+    }
+
+    private struct FileStamp: Equatable, Sendable {
+        let inode: UInt64
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let size: Int64
+
+        static func capture(at url: URL) -> FileStamp? {
+            var info = stat()
+            guard stat(url.path, &info) == 0 else { return nil }
+            return FileStamp(
+                inode: info.st_ino,
+                mtimeSec: info.st_mtimespec.tv_sec,
+                mtimeNsec: info.st_mtimespec.tv_nsec,
+                size: info.st_size
+            )
+        }
+    }
+
+    /// Metadata snapshot of Wink-owned files so the native host avoids self-waking on its own report writes.
+    private struct HostFilesStamp: Equatable, Sendable {
+        let state: FileStamp?
+        let host: FileStamp?
+        let wrapper: FileStamp?
+
+        static func capture(state: URL, host: URL, wrapper: URL) -> HostFilesStamp {
+            HostFilesStamp(
+                state: FileStamp.capture(at: state),
+                host: FileStamp.capture(at: host),
+                wrapper: FileStamp.capture(at: wrapper)
+            )
+        }
     }
 
     private final class Inbox: @unchecked Sendable {
@@ -110,24 +143,88 @@ enum BrowserNativeHost {
         }
     }
 
-    private final class DirectoryWatcher {
+    private final class DirectoryWatcher: @unchecked Sendable {
+        private let lock = NSLock()
+        private let queue = DispatchQueue(label: "org.wink.browser.watch", qos: .utility)
         private var source: DispatchSourceFileSystemObject?
-        private let queue = DispatchQueue(label: "org.wink.browser.watch")
+        private var generation: UInt64 = 0
+        private var lastStamp: HostFilesStamp?
 
-        func startIfNeeded(directory: URL, onChange: @escaping @Sendable () -> Void) {
-            guard source == nil else { return }
-            let fd = Darwin.open(directory.path, O_EVTONLY)
-            guard fd >= 0 else { return }
-            let watch = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: .write, queue: queue)
-            watch.setEventHandler(handler: onChange)
-            watch.setCancelHandler { Darwin.close(fd) }
-            watch.resume()
-            source = watch
+        var isWatching: Bool {
+            lock.withLock { source != nil }
+        }
+
+        func recordStamp(_ stamp: HostFilesStamp) {
+            lock.withLock { lastStamp = stamp }
+        }
+
+        func startIfNeeded(
+            directory: URL,
+            stateURL: URL,
+            hostURL: URL,
+            wrapperURL: URL,
+            onChange: @escaping @Sendable () -> Void
+        ) {
+            lock.withLock {
+                guard source == nil else { return }
+                let fd = Darwin.open(directory.path, O_EVTONLY)
+                guard fd >= 0 else { return }
+                generation &+= 1
+                let currentGeneration = generation
+                let watch = DispatchSource.makeFileSystemObjectSource(
+                    fileDescriptor: fd,
+                    eventMask: [.write, .delete, .rename],
+                    queue: queue
+                )
+                watch.setEventHandler { [weak self] in
+                    guard let self else { return }
+                    var cancelledSource: DispatchSourceFileSystemObject?
+                    var unlinked = false
+                    var stillActive = false
+                    self.lock.withLock {
+                        guard self.generation == currentGeneration, let activeSource = self.source else { return }
+                        stillActive = true
+                        let events = activeSource.data
+                        if events.contains(.delete) || events.contains(.rename) {
+                            unlinked = true
+                            cancelledSource = activeSource
+                            self.source = nil
+                            self.lastStamp = nil
+                        }
+                    }
+                    guard stillActive else { return }
+                    if let cancelledSource {
+                        cancelledSource.cancel()
+                    }
+                    if unlinked {
+                        onChange()
+                        return
+                    }
+                    let current = HostFilesStamp.capture(state: stateURL, host: hostURL, wrapper: wrapperURL)
+                    let hostFilesChanged: Bool = self.lock.withLock {
+                        guard self.generation == currentGeneration, self.lastStamp != current else { return false }
+                        self.lastStamp = current
+                        return true
+                    }
+                    if hostFilesChanged {
+                        onChange()
+                    }
+                }
+                watch.setCancelHandler { Darwin.close(fd) }
+                source = watch
+                watch.resume()
+            }
         }
 
         func stop() {
-            source?.cancel()
-            source = nil
+            let oldSource: DispatchSourceFileSystemObject? = lock.withLock {
+                generation &+= 1
+                let existing = source
+                source = nil
+                lastStamp = nil
+                return existing
+            }
+            oldSource?.cancel()
         }
 
         deinit { stop() }
@@ -144,10 +241,11 @@ enum BrowserNativeHost {
         let watcher = DirectoryWatcher()
         defer { watcher.stop() }
         DispatchQueue(label: "org.wink.browser.input").async {
+            let inputDecoder = JSONDecoder()
             defer { inbox.close() }
             let handle = FileHandle.standardInput
             while let payload = try? BrowserNativeMessage.read(from: handle) {
-                guard let input = try? JSONDecoder().decode(Input.self, from: payload) else { continue }
+                guard let input = try? inputDecoder.decode(Input.self, from: payload) else { continue }
                 if input.type == "hello" {
                     inbox.requestSync()
                 } else if input.type == "activeDomain" {
@@ -156,20 +254,31 @@ enum BrowserNativeHost {
             }
         }
 
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
         var lastSentState: BrowserBridgeState?
         var lastStateWrite = Date.distantPast
         var lastWrittenDomain: String?
         var lastReportWrite = Date.distantPast
         while inbox.isOpen && FileManager.default.isExecutableFile(atPath: wrapper.path) {
             inbox.clearWakeup()
-            watcher.startIfNeeded(directory: files.directory) { inbox.signalWakeup() }
+            let stamp = HostFilesStamp.capture(state: files.state, host: files.host, wrapper: wrapper)
+            watcher.recordStamp(stamp)
+            watcher.startIfNeeded(
+                directory: files.directory,
+                stateURL: files.state,
+                hostURL: files.host,
+                wrapperURL: wrapper
+            ) {
+                inbox.signalWakeup()
+            }
             let now = Date()
             let state: BrowserBridgeState
-            if let published = BrowserBridgeFiles.read(BrowserBridgeState.self, at: files.state),
+            if let published = BrowserBridgeFiles.read(BrowserBridgeState.self, at: files.state, decoder: decoder),
                 published.isCurrent(at: now)
             {
                 state = published
-            } else if let host = BrowserBridgeFiles.read(BrowserHostHeartbeat.self, at: files.host),
+            } else if let host = BrowserBridgeFiles.read(BrowserHostHeartbeat.self, at: files.host, decoder: decoder),
                 host.isCurrent(at: now)
             {
                 state = BrowserBridgeState(
@@ -188,7 +297,8 @@ enum BrowserNativeHost {
             let needsLeaseRefresh = state.connected && abs(now.timeIntervalSince(lastStateWrite)) >= 1.5
             if forceSend || stateChanged || leaseShortened || needsLeaseRefresh {
                 do {
-                    try FileHandle.standardOutput.write(contentsOf: BrowserNativeMessage.frame(state))
+                    try FileHandle.standardOutput.write(
+                        contentsOf: BrowserNativeMessage.frame(state, encoder: encoder))
                     lastSentState = state
                     lastStateWrite = now
                 } catch {
@@ -198,7 +308,9 @@ enum BrowserNativeHost {
             if let domain {
                 if domain != lastWrittenDomain || abs(now.timeIntervalSince(lastReportWrite)) >= 1.5 {
                     try? BrowserBridgeFiles.write(
-                        BrowserDomainReport(date: now, hostname: domain, changedAt: changedAt ?? now), at: report)
+                        BrowserDomainReport(date: now, hostname: domain, changedAt: changedAt ?? now),
+                        at: report,
+                        encoder: encoder)
                     lastWrittenDomain = domain
                     lastReportWrite = now
                 }
@@ -207,8 +319,17 @@ enum BrowserNativeHost {
                 lastWrittenDomain = nil
                 lastReportWrite = .distantPast
             }
-            let waitInterval: DispatchTimeInterval = state.connected ? .milliseconds(500) : .seconds(1)
-            inbox.wait(timeout: waitInterval)
+            let waitSeconds: Double
+            if state.connected {
+                let leaseExpiry = Date(timeIntervalSince1970: state.expiresAt / 1_000)
+                let nextHeartbeat = lastStateWrite.addingTimeInterval(1.5)
+                let nextReport = domain != nil ? lastReportWrite.addingTimeInterval(1.5) : Date.distantFuture
+                let target = min(leaseExpiry, min(nextHeartbeat, nextReport))
+                waitSeconds = min(5.0, max(0.05, target.timeIntervalSince(now)))
+            } else {
+                waitSeconds = watcher.isWatching ? 5.0 : 2.0
+            }
+            inbox.wait(timeout: .milliseconds(Int(waitSeconds * 1_000)))
         }
     }
 }

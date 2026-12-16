@@ -15,20 +15,24 @@ enum BreakSoundStage: String, CaseIterable, Identifiable {
 }
 
 @MainActor
-final class BreakSoundPlayer {
+final class BreakSoundPlayer: NSObject, NSSoundDelegate {
+    private static let maximumFileSize = 15 * 1024 * 1024
+
     private let directory: URL
-    private var playing: NSSound?
-    private var cachedCustomData: [BreakSoundStage: Data] = [:]
+    private var currentSound: NSSound?
 
     init(directory: URL) {
         self.directory = directory
+        super.init()
     }
 
     func play(_ stage: BreakSoundStage, settings: BreakSoundSettings) {
         guard settings.volume > 0 else { return }
         let custom = settings[keyPath: stage.customName] == nil ? nil : loadCustomSound(stage)
         let pairName = settings.pair.systemSound(for: stage)
-        if let sound = custom ?? systemSound(named: pairName) { play(sound, volume: settings.volume) }
+        if let sound = custom ?? systemSound(named: pairName) {
+            play(sound, volume: settings.volume)
+        }
     }
 
     func playWellnessTone(_ tone: CustomWellnessReminder.Tone, volume: Double) {
@@ -37,8 +41,18 @@ final class BreakSoundPlayer {
     }
 
     func stop() {
-        playing?.stop()
-        playing = nil
+        currentSound?.delegate = nil
+        currentSound?.stop()
+        currentSound = nil
+    }
+
+    nonisolated func sound(_ sound: NSSound, didFinishPlaying flag: Bool) {
+        MainActor.assumeIsolated {
+            if currentSound === sound {
+                sound.delegate = nil
+                currentSound = nil
+            }
+        }
     }
 
     private func systemSound(named name: String) -> NSSound? {
@@ -49,31 +63,34 @@ final class BreakSoundPlayer {
         guard volume > 0 else { return }
         stop()
         sound.volume = Float(volume)
-        playing = sound
-        sound.play()
+        sound.delegate = self
+        currentSound = sound
+        if !sound.play() {
+            sound.delegate = nil
+            currentSound = nil
+        }
     }
 
     func importSound(from source: URL, for stage: BreakSoundStage) throws {
-        let limit = 15 * 1024 * 1024
         let accessing = source.startAccessingSecurityScopedResource()
         defer { if accessing { source.stopAccessingSecurityScopedResource() } }
         let info = try source.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-        guard info.isRegularFile == true, let size = info.fileSize, 0 < size, size <= limit else {
+        guard info.isRegularFile == true, let size = info.fileSize, 0 < size, size <= Self.maximumFileSize else {
             throw ImportError.invalidSize
         }
         let handle = try FileHandle(forReadingFrom: source)
         defer { try? handle.close() }
-        guard let data = try handle.read(upToCount: limit + 1), !data.isEmpty, data.count <= limit else {
+        guard let data = try handle.read(upToCount: Self.maximumFileSize + 1),
+            !data.isEmpty, data.count <= Self.maximumFileSize
+        else {
             throw ImportError.invalidSize
         }
         guard NSSound(data: data) != nil else { throw ImportError.invalidSound }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try data.write(to: path(for: stage), options: .atomic)
-        cachedCustomData[stage] = data
     }
 
     func removeCustomSound(_ stage: BreakSoundStage) {
-        cachedCustomData.removeValue(forKey: stage)
         try? FileManager.default.removeItem(at: path(for: stage))
     }
 
@@ -90,34 +107,39 @@ final class BreakSoundPlayer {
                 try player.importSound(from: invalid, for: .start)
                 return false
             } catch ImportError.invalidSound {
-                guard player.loadCustomSound(.start) != nil, player.loadCustomSound(.end) == nil else {
+                guard let loaded = player.loadCustomSound(.start), player.loadCustomSound(.end) == nil else {
                     return false
                 }
+                player.currentSound = loaded
+                player.sound(loaded, didFinishPlaying: true)
+                guard player.currentSound == nil else { return false }
             }
             var silent = BreakSoundSettings()
             silent.volume = 0
             player.play(.start, settings: silent)
-            guard player.playing == nil else { return false }
+            guard player.currentSound == nil else { return false }
             player.removeCustomSound(.start)
-            return player.loadCustomSound(.start) == nil && player.cachedCustomData[.start] == nil
+            return player.loadCustomSound(.start) == nil
         } catch {
             return false
         }
     }
 
     private func loadCustomSound(_ stage: BreakSoundStage) -> NSSound? {
-        if let cached = cachedCustomData[stage] {
-            return NSSound(data: cached)
-        }
         let url = path(for: stage)
+        guard let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+            info.isRegularFile == true, let size = info.fileSize,
+            0 < size, size <= Self.maximumFileSize
+        else { return nil }
+        if let referenced = NSSound(contentsOf: url, byReference: true) {
+            return referenced
+        }
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
-        let limit = 15 * 1024 * 1024
-        guard let contents = try? handle.read(upToCount: limit + 1), !contents.isEmpty, contents.count <= limit,
-            let sound = NSSound(data: contents)
+        guard let contents = try? handle.read(upToCount: Self.maximumFileSize + 1),
+            !contents.isEmpty, contents.count <= Self.maximumFileSize
         else { return nil }
-        cachedCustomData[stage] = contents
-        return sound
+        return NSSound(data: contents)
     }
 
     private func path(for stage: BreakSoundStage) -> URL {

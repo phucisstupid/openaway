@@ -1,17 +1,36 @@
 import SwiftUI
 
 struct RecordingSettingsSection: View {
-    @ObservedObject var model: AppModel
+    private struct Slice: Equatable {
+        let recordingAwareness: RecordingAwareness
+        let pauseForDisplayMirroring: Bool
+
+        @MainActor init(_ model: AppModel) {
+            recordingAwareness = model.recordingAwareness
+            pauseForDisplayMirroring = model.settings.adaptivePause.pauseForDisplayMirroring
+        }
+    }
+
+    let model: AppModel
+    @StateObject private var observer: ModelSliceObserver<Slice>
+
+    init(model: AppModel) {
+        self.model = model
+        _observer = StateObject(wrappedValue: ModelSliceObserver(model, select: Slice.init))
+    }
 
     var body: some View {
+        let state = observer.state
         Section {
             Toggle(
                 "Recording Mode",
                 isOn: Binding(
                     get: { model.recordingAwareness.manualModeEnabled },
                     set: { model.setManualRecordingMode($0) }))
-            Toggle("Pause while a display is mirrored", isOn: $model.settings.adaptivePause.pauseForDisplayMirroring)
-            let sessions = model.recordingAwareness.reportedSessionNames
+            Toggle(
+                "Pause while a display is mirrored",
+                isOn: model.settingsBinding(\.adaptivePause.pauseForDisplayMirroring))
+            let sessions = state.recordingAwareness.reportedSessionNames
             if !sessions.isEmpty {
                 let summary =
                     sessions.count == 1

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import WinkCore
 
@@ -98,29 +99,205 @@ struct BrowserBridgeFiles {
         }
     }
 
-    static func write<T: Encodable>(_ payload: T, at url: URL) throws {
-        try JSONEncoder().encode(payload).write(to: url, options: .atomic)
+    func directoryModTime() -> (sec: Int, nsec: Int)? {
+        var info = stat()
+        guard stat(directory.path, &info) == 0 else { return nil }
+        return (info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec)
     }
 
-    static func read<T: Decodable>(_ type: T.Type, at url: URL) -> T? {
+    static func write<T: Encodable>(_ payload: T, at url: URL, encoder: JSONEncoder? = nil) throws {
+        let data = try (encoder ?? JSONEncoder()).encode(payload)
+        try data.write(to: url, options: .atomic)
+    }
+
+    static func read<T: Decodable>(_ type: T.Type, at url: URL, decoder: JSONDecoder? = nil) -> T? {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
         guard let payload = try? handle.read(upToCount: 65_537), payload.count <= 65_536 else { return nil }
-        return try? JSONDecoder().decode(type, from: payload)
+        return try? (decoder ?? JSONDecoder()).decode(type, from: payload)
+    }
+}
+
+/// Tracks browser registration mutations across `BrowserConnection` and directory delete/rename events.
+final class BrowserRegistrationTracker: @unchecked Sendable {
+    static let shared = BrowserRegistrationTracker()
+
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+
+    var current: UInt64 {
+        lock.withLock { generation }
+    }
+
+    func bump() {
+        lock.withLock { generation &+= 1 }
+    }
+}
+
+/// Watches the browser bridge directory for domain-report writes and directory delete/rename events.
+private final class BrowserDirectoryWatcher: @unchecked Sendable {
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "org.wink.browser.dir", qos: .utility)
+    private var source: DispatchSourceFileSystemObject?
+    private var generation: UInt64 = 0
+    private var isDirtyFlag = true
+
+    var isWatching: Bool {
+        lock.withLock { source != nil }
+    }
+
+    var isDirty: Bool {
+        lock.withLock { isDirtyFlag }
+    }
+
+    func clearDirty() {
+        lock.withLock { isDirtyFlag = false }
+    }
+
+    func start(path: String, onDeleteOrRename: @escaping @Sendable () -> Void) {
+        lock.withLock {
+            guard source == nil else { return }
+            let fd = Darwin.open(path, O_EVTONLY)
+            guard fd >= 0 else { return }
+            generation &+= 1
+            let currentGeneration = generation
+            let watcher = DispatchSource.makeFileSystemObjectSource(
+                fileDescriptor: fd,
+                eventMask: [.write, .delete, .rename],
+                queue: queue
+            )
+            watcher.setEventHandler { [weak self] in
+                guard let self else { return }
+                var cancelledSource: DispatchSourceFileSystemObject?
+                var unlinked = false
+                self.lock.withLock {
+                    guard self.generation == currentGeneration, let activeSource = self.source else { return }
+                    self.isDirtyFlag = true
+                    let events = activeSource.data
+                    if events.contains(.delete) || events.contains(.rename) {
+                        unlinked = true
+                        cancelledSource = activeSource
+                        self.source = nil
+                    }
+                }
+                if let cancelledSource {
+                    cancelledSource.cancel()
+                }
+                if unlinked {
+                    onDeleteOrRename()
+                }
+            }
+            watcher.setCancelHandler {
+                Darwin.close(fd)
+            }
+            source = watcher
+            watcher.resume()
+        }
+    }
+
+    func stop() {
+        let oldSource: DispatchSourceFileSystemObject? = lock.withLock {
+            generation &+= 1
+            let existing = source
+            source = nil
+            isDirtyFlag = true
+            return existing
+        }
+        oldSource?.cancel()
+    }
+
+    deinit {
+        stop()
     }
 }
 
 @MainActor
 final class BrowserBridge {
+    private static let heartbeatInterval: TimeInterval = 2.0
+
     private let files: BrowserBridgeFiles?
+    private let watcher = BrowserDirectoryWatcher()
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
+
     private var lastState: BrowserBridgeState?
     private var lastWrite = Date.distantPast
     private var lastHostWrite = Date.distantPast
+    private var lastHostAttempt = Date.distantPast
     private var lastCleanup = Date.distantPast
     private var checkedInactiveState = false
+    private var directoryPrepared = false
+    private var cachedRegistration: (hasRegistered: Bool, generation: UInt64)?
+    private var domainCache: (mtime: (sec: Int, nsec: Int)?, reports: [SupportedBrowser: [BrowserDomainReport]]) = (
+        nil, [:]
+    )
 
     init(dataDirectory: URL?) {
         files = dataDirectory.map { BrowserBridgeFiles(dataDirectory: $0) }
+    }
+
+    var hasRegisteredBrowser: Bool {
+        checkHasRegisteredBrowser()
+    }
+
+    func invalidateRegistrationCache() {
+        cachedRegistration = nil
+    }
+
+    /// Returns the next heartbeat write deadline derived from the actual last write timestamp,
+    /// or `nil` when no browser is registered.
+    func nextHeartbeatDate(now: Date = Date()) -> Date? {
+        guard files != nil, hasRegisteredBrowser else { return nil }
+        let base: Date
+        if lastState != nil {
+            base = lastWrite
+        } else if lastHostWrite != .distantPast {
+            base = lastHostWrite
+        } else if lastHostAttempt != .distantPast {
+            base = lastHostAttempt
+        } else if lastWrite != .distantPast {
+            base = lastWrite
+        } else {
+            return now
+        }
+        if base == .distantPast || abs(now.timeIntervalSince(base)) >= Self.heartbeatInterval {
+            return now
+        }
+        return base.addingTimeInterval(Self.heartbeatInterval)
+    }
+
+    private func checkHasRegisteredBrowser() -> Bool {
+        guard let files else { return false }
+        let generation = BrowserRegistrationTracker.shared.current
+        if let cached = cachedRegistration, cached.generation == generation {
+            return cached.hasRegistered
+        }
+        let hasRegistered = files.hasRegisteredBrowser
+        cachedRegistration = (hasRegistered, generation)
+        if hasRegistered {
+            watcher.start(path: files.directory.path) {
+                BrowserRegistrationTracker.shared.bump()
+            }
+        } else {
+            watcher.stop()
+            directoryPrepared = false
+        }
+        return hasRegistered
+    }
+
+    private func writeFile<T: Encodable>(_ payload: T, to url: URL, files: BrowserBridgeFiles) -> Bool {
+        if directoryPrepared, (try? BrowserBridgeFiles.write(payload, at: url, encoder: encoder)) != nil {
+            return true
+        }
+        do {
+            try files.prepare()
+            try BrowserBridgeFiles.write(payload, at: url, encoder: encoder)
+            directoryPrepared = true
+            return true
+        } catch {
+            directoryPrepared = false
+            return false
+        }
     }
 
     func publish(
@@ -128,14 +305,16 @@ final class BrowserBridge {
         strict: Bool = false, strictDeadline: Date? = nil, now: Date = Date()
     ) {
         guard let files else { return }
-        guard files.hasRegisteredBrowser else {
+        guard checkHasRegisteredBrowser() else {
             if lastState != nil || lastHostWrite != .distantPast || !checkedInactiveState {
                 try? FileManager.default.removeItem(at: files.state)
                 try? FileManager.default.removeItem(at: files.host)
                 lastState = nil
                 lastWrite = .distantPast
                 lastHostWrite = .distantPast
+                lastHostAttempt = .distantPast
                 checkedInactiveState = true
+                directoryPrepared = false
                 clearReports()
             }
             return
@@ -146,13 +325,12 @@ final class BrowserBridge {
         let blockAll = resting && strict && (strictDeadline.map { $0 > now } ?? true)
         guard tracking || blocking || blockAll else {
             let hadState = lastState != nil || !checkedInactiveState
-            if hadState || abs(now.timeIntervalSince(lastHostWrite)) >= 2 {
+            if hadState || abs(now.timeIntervalSince(lastHostWrite)) >= Self.heartbeatInterval {
                 let heartbeat = BrowserHostHeartbeat(expiresAt: now.addingTimeInterval(6).timeIntervalSince1970 * 1_000)
-                do {
-                    try files.prepare()
-                    try BrowserBridgeFiles.write(heartbeat, at: files.host)
+                lastHostAttempt = now
+                if writeFile(heartbeat, to: files.host, files: files) {
                     lastHostWrite = now
-                } catch {
+                } else {
                     lastHostWrite = .distantPast
                 }
             }
@@ -160,6 +338,7 @@ final class BrowserBridge {
                 let shouldClearReports = lastState?.tracking != false || !checkedInactiveState
                 try? FileManager.default.removeItem(at: files.state)
                 lastState = nil
+                lastWrite = .distantPast
                 checkedInactiveState = true
                 if shouldClearReports { clearReports() }
             }
@@ -172,26 +351,25 @@ final class BrowserBridge {
         let changed =
             lastState?.tracking != tracking || lastState?.blocking != blocking || lastState?.domains != domains
             || lastState?.blockAll != blockAll || shortenedStrictLease
-        guard changed || abs(now.timeIntervalSince(lastWrite)) >= 2 else { return }
+        guard changed || abs(now.timeIntervalSince(lastWrite)) >= Self.heartbeatInterval else { return }
         let state = BrowserBridgeState(
             tracking: tracking, blocking: blocking, blockAll: blockAll, domains: domains, expiresAt: expiresAt)
-        do {
-            let shouldClearReports = !tracking && lastState?.tracking != false
-            try files.prepare()
-            try BrowserBridgeFiles.write(state, at: files.state)
+        let shouldClearReports = !tracking && lastState?.tracking != false
+        if writeFile(state, to: files.state, files: files) {
             if lastHostWrite != .distantPast || FileManager.default.fileExists(atPath: files.host.path) {
                 try? FileManager.default.removeItem(at: files.host)
             }
             lastState = state
             checkedInactiveState = false
             lastHostWrite = .distantPast
+            lastHostAttempt = .distantPast
             if shouldClearReports { clearReports() }
-        } catch {
-            if changed {
-                try? FileManager.default.removeItem(at: files.state)
-                lastState = nil
-                clearReports()
-            }
+        } else if changed {
+            try? FileManager.default.removeItem(at: files.state)
+            lastState = nil
+            lastHostWrite = .distantPast
+            lastHostAttempt = now
+            clearReports()
         }
         lastWrite = now
     }
@@ -203,24 +381,52 @@ final class BrowserBridge {
         }
         if abs(now.timeIntervalSince(lastCleanup)) >= 60 {
             lastCleanup = now
-            for browser in SupportedBrowser.allCases {
-                for url in files.reports(for: browser) {
+            var removedAny = false
+            for candidate in SupportedBrowser.allCases {
+                for url in files.reports(for: candidate) {
                     if let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey])
                         .contentModificationDate,
                         now.timeIntervalSince(modified) > 60
                     {
                         try? FileManager.default.removeItem(at: url)
+                        removedAny = true
                     }
                 }
             }
+            if removedAny {
+                domainCache = (nil, [:])
+            }
         }
-        return files.reports(for: browser).compactMap { BrowserBridgeFiles.read(BrowserDomainReport.self, at: $0) }
+
+        let currentMTime = files.directoryModTime()
+        let sameMTime: Bool =
+            if let currentMTime, let cachedMTime = domainCache.mtime {
+                currentMTime == cachedMTime
+            } else {
+                false
+            }
+        if !sameMTime || watcher.isDirty || !watcher.isWatching {
+            watcher.clearDirty()
+            var refreshed: [SupportedBrowser: [BrowserDomainReport]] = [:]
+            for candidate in SupportedBrowser.allCases {
+                let reports = files.reports(for: candidate).compactMap {
+                    BrowserBridgeFiles.read(BrowserDomainReport.self, at: $0, decoder: decoder)
+                }
+                if !reports.isEmpty {
+                    refreshed[candidate] = reports
+                }
+            }
+            domainCache = (currentMTime, refreshed)
+        }
+
+        return (domainCache.reports[browser] ?? [])
             .filter { abs(now.timeIntervalSince($0.date)) <= 3 }
             .max { ($0.changedAt ?? $0.date) < ($1.changedAt ?? $1.date) }
             .flatMap { BrowserDomain.normalize($0.hostname) }
     }
 
     func clearReports() {
+        domainCache = (nil, [:])
         guard let files else { return }
         for browser in SupportedBrowser.allCases {
             for file in files.reports(for: browser) { try? FileManager.default.removeItem(at: file) }
@@ -228,6 +434,9 @@ final class BrowserBridge {
     }
 
     func stop() {
+        watcher.stop()
+        cachedRegistration = nil
+        directoryPrepared = false
         if let files {
             try? FileManager.default.removeItem(at: files.state)
             try? FileManager.default.removeItem(at: files.host)
@@ -235,6 +444,7 @@ final class BrowserBridge {
         lastState = nil
         lastWrite = .distantPast
         lastHostWrite = .distantPast
+        lastHostAttempt = .distantPast
         checkedInactiveState = false
         clearReports()
     }
@@ -244,6 +454,7 @@ final class BrowserBridge {
         defer { try? FileManager.default.removeItem(at: support) }
         let files = BrowserBridgeFiles(applicationSupport: support)
         let bridge = BrowserBridge(dataDirectory: files.directory.deletingLastPathComponent())
+        defer { bridge.stop() }
         do {
             // Publishing without any registered browser creates neither directory nor files.
             let initialNow = Date()
@@ -254,7 +465,9 @@ final class BrowserBridge {
             bridge.publish(
                 preferences: unregisteredPreferences, tracksScreenTime: true, resting: true, strict: true,
                 now: initialNow)
-            guard !files.hasRegisteredBrowser, !FileManager.default.fileExists(atPath: files.directory.path),
+            guard !files.hasRegisteredBrowser, !bridge.hasRegisteredBrowser,
+                bridge.nextHeartbeatDate(now: initialNow) == nil,
+                !FileManager.default.fileExists(atPath: files.directory.path),
                 !FileManager.default.fileExists(atPath: files.host.path),
                 !FileManager.default.fileExists(atPath: files.state.path)
             else { return false }
@@ -264,6 +477,7 @@ final class BrowserBridge {
                 guard BrowserConnection.registrationStatus(browser, applicationSupport: support) == .connected
                 else { return false }
             }
+            guard bridge.hasRegisteredBrowser else { return false }
             let movedExecutable = support.appendingPathComponent("MovedWink")
             guard
                 BrowserConnection.registrationStatus(
@@ -281,7 +495,8 @@ final class BrowserBridge {
             // Focus tracking never serializes blocked domains while blocking is off.
             bridge.publish(preferences: preferences, tracksScreenTime: true, resting: false, now: now)
             guard let focusingTracking = BrowserBridgeFiles.read(BrowserBridgeState.self, at: files.state),
-                focusingTracking.tracking, !focusingTracking.blocking, focusingTracking.domains.isEmpty
+                focusingTracking.tracking, !focusingTracking.blocking, focusingTracking.domains.isEmpty,
+                bridge.nextHeartbeatDate(now: now.addingTimeInterval(1.5)) == now.addingTimeInterval(2.0)
             else { return false }
             bridge.publish(preferences: preferences, tracksScreenTime: true, resting: true, now: now)
             guard let onBreak = BrowserBridgeFiles.read(BrowserBridgeState.self, at: files.state),
@@ -312,6 +527,7 @@ final class BrowserBridge {
             guard !FileManager.default.fileExists(atPath: files.state.path),
                 let heartbeat = BrowserBridgeFiles.read(BrowserHostHeartbeat.self, at: files.host),
                 heartbeat.isCurrent(at: now),
+                bridge.nextHeartbeatDate(now: now.addingTimeInterval(1.5)) == now.addingTimeInterval(2.0),
                 !FileManager.default.fileExists(atPath: oldProfile.path),
                 !FileManager.default.fileExists(atPath: activeProfile.path)
             else { return false }
@@ -341,10 +557,33 @@ final class BrowserBridge {
             guard FileManager.default.fileExists(atPath: files.state.path),
                 !FileManager.default.fileExists(atPath: files.host.path)
             else { return false }
+
+            // Directory watcher cleanly handles repeated start/stop and unlinked directory recreation.
+            let watchedDir = support.appendingPathComponent("watch-rearm", isDirectory: true)
+            try FileManager.default.createDirectory(at: watchedDir, withIntermediateDirectories: true)
+            let unlinked = DispatchSemaphore(value: 0)
+            let testWatcher = BrowserDirectoryWatcher()
+            defer { testWatcher.stop() }
+            testWatcher.start(path: watchedDir.path) { unlinked.signal() }
+            testWatcher.start(path: watchedDir.path) {}
+            guard testWatcher.isWatching else { return false }
+            try FileManager.default.removeItem(at: watchedDir)
+            guard unlinked.wait(timeout: .now() + .seconds(1)) == .success, !testWatcher.isWatching else {
+                return false
+            }
+            try FileManager.default.createDirectory(at: watchedDir, withIntermediateDirectories: true)
+            testWatcher.start(path: watchedDir.path) {}
+            guard testWatcher.isWatching else { return false }
+            testWatcher.stop()
+            bridge.invalidateRegistrationCache()
+            guard bridge.hasRegisteredBrowser else { return false }
+
             // Unregistering the last browser cleans up active files and stops writing.
             try BrowserConnection.unregister(.chrome, applicationSupport: support)
             bridge.publish(preferences: preferences, tracksScreenTime: false, resting: false, now: now)
-            guard !files.hasRegisteredBrowser, !FileManager.default.fileExists(atPath: files.state.path),
+            guard !files.hasRegisteredBrowser, !bridge.hasRegisteredBrowser,
+                bridge.nextHeartbeatDate(now: now) == nil,
+                !FileManager.default.fileExists(atPath: files.state.path),
                 !FileManager.default.fileExists(atPath: files.host.path)
             else { return false }
             bridge.stop()

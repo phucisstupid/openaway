@@ -2,13 +2,45 @@ import SwiftUI
 import WinkCore
 
 struct WellnessView: View {
-    @ObservedObject var model: AppModel
+    private struct Slice: Equatable {
+        let blinkReminderEnabled: Bool
+        let blinkIntervalMinutes: Int
+        let postureReminderEnabled: Bool
+        let postureIntervalMinutes: Int
+        let wellnessPresentation: WellnessPresentationSettings
+        let keepWellnessReminders: Bool
+        let hasCustomWellnessSound: Bool
+        let previewUnavailable: Bool
+        let settingsRevision: UInt64
+
+        @MainActor init(_ model: AppModel) {
+            let settings = model.settings
+            blinkReminderEnabled = settings.blinkReminderEnabled
+            blinkIntervalMinutes = settings.blinkIntervalMinutes
+            postureReminderEnabled = settings.postureReminderEnabled
+            postureIntervalMinutes = settings.postureIntervalMinutes
+            wellnessPresentation = settings.wellnessPresentation
+            keepWellnessReminders = settings.adaptivePause.keepWellnessReminders
+            hasCustomWellnessSound = settings.customWellnessReminders.contains { $0.tone != .none }
+            previewUnavailable = model.isQuietForRecording || model.isPreviewing || model.engine.phase == .resting
+            settingsRevision = model.settingsRevision
+        }
+    }
+
+    let model: AppModel
+    @StateObject private var observer: ModelSliceObserver<Slice>
+
+    init(model: AppModel) {
+        self.model = model
+        _observer = StateObject(wrappedValue: ModelSliceObserver(model, select: Slice.init))
+    }
 
     var body: some View {
-        let followsPointer = model.settings.wellnessPresentation.followsPointer
+        let state = observer.state
+        let followsPointer = state.wellnessPresentation.followsPointer
         Form {
             Section {
-                Toggle("Follow pointer", isOn: $model.settings.wellnessPresentation.followsPointer)
+                Toggle("Follow pointer", isOn: model.settingsBinding(\.wellnessPresentation.followsPointer))
             } footer: {
                 if followsPointer {
                     Text("Turn this off to choose where each reminder appears.")
@@ -16,40 +48,38 @@ struct WellnessView: View {
             }
             WellnessReminderSection(
                 title: "Blink reminder", icon: .blink, intervalRange: 1...60,
-                previewUnavailable: previewUnavailable, followsPointer: followsPointer,
-                isEnabled: $model.settings.blinkReminderEnabled, interval: $model.settings.blinkIntervalMinutes,
-                appearance: $model.settings.wellnessPresentation.blink,
-                tone: $model.settings.wellnessPresentation.blinkTone
+                previewUnavailable: state.previewUnavailable, followsPointer: followsPointer,
+                isEnabled: model.settingsBinding(\.blinkReminderEnabled),
+                interval: model.settingsBinding(\.blinkIntervalMinutes),
+                appearance: model.settingsBinding(\.wellnessPresentation.blink),
+                tone: model.settingsBinding(\.wellnessPresentation.blinkTone)
             ) { model.previewReminder(.blink) }
             WellnessReminderSection(
                 title: "Posture reminder", icon: .posture, intervalRange: 1...180,
-                previewUnavailable: previewUnavailable, followsPointer: followsPointer,
-                isEnabled: $model.settings.postureReminderEnabled, interval: $model.settings.postureIntervalMinutes,
-                appearance: $model.settings.wellnessPresentation.posture,
-                tone: $model.settings.wellnessPresentation.postureTone
+                previewUnavailable: state.previewUnavailable, followsPointer: followsPointer,
+                isEnabled: model.settingsBinding(\.postureReminderEnabled),
+                interval: model.settingsBinding(\.postureIntervalMinutes),
+                appearance: model.settingsBinding(\.wellnessPresentation.posture),
+                tone: model.settingsBinding(\.wellnessPresentation.postureTone)
             ) { model.previewReminder(.posture) }
             CustomWellnessSection(model: model)
             Section("All reminders") {
                 Toggle(
                     "Keep reminders on during automatic pauses",
-                    isOn: $model.settings.adaptivePause.keepWellnessReminders)
+                    isOn: model.settingsBinding(\.adaptivePause.keepWellnessReminders))
                 VolumePreference(
                     title: "Sound volume", accessibilityLabel: "Wellness reminder volume",
-                    value: $model.settings.wellnessPresentation.volume
+                    value: model.settingsBinding(\.wellnessPresentation.volume)
                 )
                 .disabled(!hasWellnessSound)
             }
         }
     }
 
-    private var previewUnavailable: Bool {
-        model.isQuietForRecording || model.isPreviewing || model.engine.phase == .resting
-    }
-
     private var hasWellnessSound: Bool {
-        let settings = model.settings
-        return settings.wellnessPresentation.blinkTone != .none || settings.wellnessPresentation.postureTone != .none
-            || settings.customWellnessReminders.contains { $0.tone != .none }
+        let state = observer.state
+        return state.wellnessPresentation.blinkTone != .none || state.wellnessPresentation.postureTone != .none
+            || state.hasCustomWellnessSound
     }
 }
 

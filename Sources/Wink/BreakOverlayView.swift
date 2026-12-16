@@ -1,18 +1,135 @@
 import SwiftUI
 import WinkCore
 
+@MainActor
+@ViewBuilder
+private func breakCountdownText(_ seconds: Int, compact: Bool, animate: Bool) -> some View {
+    let countdown = Text(timeString(seconds))
+        .font(.system(size: compact ? 54 : 88, weight: .light, design: .rounded))
+        .monospacedDigit()
+        .lineLimit(1)
+        .minimumScaleFactor(0.5)
+        .layoutPriority(1)
+        .accessibilityLabel("Time remaining")
+        .accessibilityValue(spokenDuration(seconds))
+    if #available(macOS 14.0, *), animate {
+        countdown
+            .contentTransition(.numericText(countsDown: true))
+            .animation(.default, value: seconds)
+    } else {
+        countdown
+    }
+}
+
+private struct BreakCountdownLeaf: View {
+    let compact: Bool
+    let animate: Bool
+    @StateObject private var secondsObserver: ModelSliceObserver<Int>
+
+    init(model: AppModel, compact: Bool, animate: Bool) {
+        self.compact = compact
+        self.animate = animate
+        _secondsObserver = StateObject(wrappedValue: ModelSliceObserver(model) { $0.engine.remainingSeconds })
+    }
+
+    var body: some View {
+        breakCountdownText(secondsObserver.state, compact: compact, animate: animate)
+    }
+}
+
+private struct BreakEscapeHintLeaf: View {
+    let holding: Bool
+    let isPreviewing: Bool
+    let reduceMotion: Bool
+    let contrast: ColorSchemeContrast
+    @StateObject private var escapeObserver: ModelSliceObserver<Bool>
+
+    init(model: AppModel, holding: Bool, isPreviewing: Bool, reduceMotion: Bool, contrast: ColorSchemeContrast) {
+        self.holding = holding
+        self.isPreviewing = isPreviewing
+        self.reduceMotion = reduceMotion
+        self.contrast = contrast
+        _escapeObserver = StateObject(wrappedValue: ModelSliceObserver(model) { $0.escapeArmed })
+    }
+
+    var body: some View {
+        let armed = escapeObserver.state
+        let hint: String =
+            if isPreviewing {
+                "Esc to close preview"
+            } else if armed {
+                holding ? "Press Esc again to end" : "Press Esc again to skip"
+            } else {
+                holding ? "Press Esc twice to end" : "Press Esc twice to skip"
+            }
+        Text(hint)
+            .font(.callout.weight(armed ? .semibold : .regular))
+            .foregroundStyle(.white)
+            .opacity(armed || contrast == .increased ? 1 : 0.8)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: armed)
+    }
+}
+
 struct BreakOverlayView: View {
-    @ObservedObject var model: AppModel
+    private enum OverlaySlice: Equatable {
+        case sample(
+            showsClock: Bool, showsTitle: Bool, breakMessage: String, longBreakMessage: String,
+            breakDurationSeconds: Int, longBreakDurationMinutes: Int)
+        case live(
+            isPreviewing: Bool, previewBreakKind: BreakKind, currentBreakKind: BreakKind,
+            isHoldingCompletedBreak: Bool, isStrictBreak: Bool, showsClock: Bool, showsTitle: Bool,
+            displayBreakMessage: String, canSnooze: Bool, previewDurationSeconds: Int)
+
+        @MainActor init(_ model: AppModel, isSample: Bool) {
+            let settings = model.settings
+            let presentation = settings.breakPresentation
+            if isSample {
+                self = .sample(
+                    showsClock: presentation.showsClock,
+                    showsTitle: presentation.showsTitle,
+                    breakMessage: settings.breakMessage,
+                    longBreakMessage: presentation.longBreakMessage,
+                    breakDurationSeconds: settings.breakDurationSeconds,
+                    longBreakDurationMinutes: settings.longBreakDurationMinutes
+                )
+            } else {
+                let kind = model.isPreviewing ? model.previewBreakKind : model.engine.currentBreakKind
+                let previewSeconds =
+                    kind == .long ? settings.longBreakDurationMinutes * 60 : settings.breakDurationSeconds
+                self = .live(
+                    isPreviewing: model.isPreviewing,
+                    previewBreakKind: model.previewBreakKind,
+                    currentBreakKind: model.engine.currentBreakKind,
+                    isHoldingCompletedBreak: model.engine.isHoldingCompletedBreak,
+                    isStrictBreak: model.engine.isStrictBreak,
+                    showsClock: presentation.showsClock,
+                    showsTitle: presentation.showsTitle,
+                    displayBreakMessage: model.displayBreakMessage,
+                    canSnooze: model.canSnooze,
+                    previewDurationSeconds: previewSeconds
+                )
+            }
+        }
+    }
+
+    let model: AppModel
+    @StateObject private var observer: ModelSliceObserver<OverlaySlice>
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var contrast
     var sampleKind: BreakKind?
 
+    init(model: AppModel, sampleKind: BreakKind? = nil) {
+        self.model = model
+        self.sampleKind = sampleKind
+        let isSample = sampleKind != nil
+        _observer = StateObject(wrappedValue: ModelSliceObserver(model) { OverlaySlice($0, isSample: isSample) })
+    }
+
     private var kind: BreakKind {
         sampleKind ?? (model.isPreviewing ? model.previewBreakKind : model.engine.currentBreakKind)
     }
-    private var seconds: Int {
-        if sampleKind == nil && !model.isPreviewing { return model.engine.remainingSeconds }
-        return kind == .long ? model.settings.longBreakDurationMinutes * 60 : model.settings.breakDurationSeconds
+    private var defaultDurationSeconds: Int {
+        kind == .long ? model.settings.longBreakDurationMinutes * 60 : model.settings.breakDurationSeconds
     }
     private var live: Bool { sampleKind == nil && !model.isPreviewing }
     private var holding: Bool { live && model.engine.isHoldingCompletedBreak }
@@ -22,13 +139,9 @@ struct BreakOverlayView: View {
         guard sampleKind != nil else { return model.displayBreakMessage }
         return kind == .long ? model.settings.breakPresentation.longBreakMessage : model.settings.breakMessage
     }
-    private var escapeHint: String {
-        if model.isPreviewing { return "Esc to close preview" }
-        if model.escapeArmed { return holding ? "Press Esc again to end" : "Press Esc again to skip" }
-        return holding ? "Press Esc twice to end" : "Press Esc twice to skip"
-    }
 
     var body: some View {
+        let _ = observer.state
         GeometryReader { geometry in
             let size = geometry.size
             let compact = size.height < 500
@@ -53,7 +166,13 @@ struct BreakOverlayView: View {
                             .minimumScaleFactor(0.35)
                             .accessibilityAddTraits(.isHeader)
                     }
-                    if !holding { timer(compact: compact) }
+                    if !holding {
+                        if live {
+                            BreakCountdownLeaf(model: model, compact: compact, animate: !reduceMotion)
+                        } else {
+                            breakCountdownText(defaultDurationSeconds, compact: compact, animate: false)
+                        }
+                    }
                 }
                 .frame(width: width)
                 .foregroundStyle(.white)
@@ -61,11 +180,9 @@ struct BreakOverlayView: View {
                 if !strict && sampleKind == nil {
                     VStack {
                         breakActions(compact: compact)
-                        Text(escapeHint)
-                            .font(.callout.weight(model.escapeArmed ? .semibold : .regular))
-                            .foregroundStyle(.white)
-                            .opacity(model.escapeArmed || contrast == .increased ? 1 : 0.8)
-                            .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: model.escapeArmed)
+                        BreakEscapeHintLeaf(
+                            model: model, holding: holding, isPreviewing: model.isPreviewing,
+                            reduceMotion: reduceMotion, contrast: contrast)
                     }
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxHeight: .infinity, alignment: .bottom)
@@ -78,6 +195,7 @@ struct BreakOverlayView: View {
         .scenePadding()
         .background {
             BreakBackgroundView(model: model, isSample: sampleKind != nil)
+                .equatable()
                 .ignoresSafeArea()
         }
     }
@@ -99,25 +217,6 @@ struct BreakOverlayView: View {
         }
         .padding(.top)
         .frame(maxHeight: .infinity, alignment: .top)
-    }
-
-    @ViewBuilder
-    private func timer(compact: Bool) -> some View {
-        let countdown = Text(timeString(seconds))
-            .font(.system(size: compact ? 54 : 88, weight: .light, design: .rounded))
-            .monospacedDigit()
-            .lineLimit(1)
-            .minimumScaleFactor(0.5)
-            .layoutPriority(1)
-            .accessibilityLabel("Time remaining")
-            .accessibilityValue(spokenDuration(seconds))
-        if #available(macOS 14.0, *), live, !reduceMotion {
-            countdown
-                .contentTransition(.numericText(countsDown: true))
-                .animation(.default, value: seconds)
-        } else {
-            countdown
-        }
     }
 
     @ViewBuilder private func breakActions(compact: Bool) -> some View {
@@ -154,8 +253,35 @@ struct BreakOverlayView: View {
 
 /// A scaled, noninteractive preview of the full-screen break.
 struct BreakScreenMiniature: View {
-    @ObservedObject var model: AppModel
+    private struct Slice: Equatable {
+        let showsTitle: Bool
+        let showsClock: Bool
+        let breakMessage: String
+        let longBreakMessage: String
+        let breakDurationSeconds: Int
+        let longBreakDurationMinutes: Int
+
+        @MainActor init(_ model: AppModel) {
+            let settings = model.settings
+            let presentation = settings.breakPresentation
+            showsTitle = presentation.showsTitle
+            showsClock = presentation.showsClock
+            breakMessage = settings.breakMessage
+            longBreakMessage = presentation.longBreakMessage
+            breakDurationSeconds = settings.breakDurationSeconds
+            longBreakDurationMinutes = settings.longBreakDurationMinutes
+        }
+    }
+
+    let model: AppModel
     let kind: BreakKind
+    @StateObject private var observer: ModelSliceObserver<Slice>
+
+    init(model: AppModel, kind: BreakKind) {
+        self.model = model
+        self.kind = kind
+        _observer = StateObject(wrappedValue: ModelSliceObserver(model, select: Slice.init))
+    }
 
     var body: some View {
         GeometryReader { geometry in
@@ -176,44 +302,31 @@ struct BreakScreenMiniature: View {
     }
 
     private var accessibleAppearance: String {
-        let settings = model.settings
-        let presentation = settings.breakPresentation
+        let state = observer.state
         var parts: [String] = []
-        if presentation.showsTitle {
-            parts.append(kind == .long ? presentation.longBreakMessage : settings.breakMessage)
+        if state.showsTitle {
+            parts.append(kind == .long ? state.longBreakMessage : state.breakMessage)
         }
-        let seconds = kind == .long ? settings.longBreakDurationMinutes * 60 : settings.breakDurationSeconds
+        let seconds = kind == .long ? state.longBreakDurationMinutes * 60 : state.breakDurationSeconds
         parts.append("Countdown, \(spokenDuration(seconds))")
-        if presentation.showsClock { parts.append("Time of day shown") }
+        if state.showsClock { parts.append("Time of day shown") }
         return parts.joined(separator: ", ")
     }
 }
 
-struct WellnessReminderView: View {
+private struct HeadsUpLeaf: View {
+    // Observes `AppModel` directly so SwiftUI invalidates synchronously before
+    // `AppDelegate.sizeReminderPanel` measures `fittingSize` on heads-up text
+    // transitions (for example "Eye break in 1s" -> "Waiting for a pause").
+    // Mounted only while the warning panel is showing; `WellnessReminderView`
+    // isolates all non-heads-up states via `ModelSliceObserver`.
     @ObservedObject var model: AppModel
-    @ViewState private var cornerRadius = ViewSpacing.standardDistance(along: .horizontal)
+    let onCorner: (CGFloat) -> Void
 
     var body: some View {
-        let isWarning = model.isShowingHeadsUp && !model.isReminderPreview
-        Group {
-            if isWarning {
-                headsUp
-            } else {
-                wellnessReminder
-            }
-        }
-        .padding()
-        .coordinateSpace(name: "reminder")
-        .modifier(ReminderSurface(cornerRadius: cornerRadius))
-        .padding()
-        // Keep controls legible in the nonactivating panel.
-        .environment(\.controlActiveState, .key)
-    }
-
-    private var headsUp: some View {
         let status = model.timerStatus()
         let seconds = model.engine.remainingSeconds
-        return VStack(alignment: .leading) {
+        VStack(alignment: .leading) {
             HStack {
                 Image(systemName: status.symbol)
                     .font(.title)
@@ -240,21 +353,60 @@ struct WellnessReminderView: View {
                     .buttonStyle(BreakButtonStyle(prominent: true))
             }
             .controlSize(.large)
-            .onGeometryChange(for: CGFloat.self, of: Self.leadingCorner) { cornerRadius = $0 }
+            .onGeometryChange(for: CGFloat.self, of: WellnessReminderView.leadingCorner, action: onCorner)
         }
         .fixedSize()
+    }
+}
+
+struct WellnessReminderView: View {
+    private struct Slice: Equatable {
+        let isWarning: Bool
+        let reminderKind: ReminderKind
+        let appearance: WellnessReminderAppearance
+
+        @MainActor init(_ model: AppModel) {
+            isWarning = model.isShowingHeadsUp && !model.isReminderPreview
+            reminderKind = model.reminderKind
+            appearance = model.wellnessAppearance(for: model.reminderKind)
+        }
+    }
+
+    let model: AppModel
+    @StateObject private var observer: ModelSliceObserver<Slice>
+    @ViewState private var cornerRadius = ViewSpacing.standardDistance(along: .horizontal)
+
+    init(model: AppModel) {
+        self.model = model
+        _observer = StateObject(wrappedValue: ModelSliceObserver(model, select: Slice.init))
+    }
+
+    var body: some View {
+        let state = observer.state
+        Group {
+            if state.isWarning {
+                HeadsUpLeaf(model: model) { cornerRadius = $0 }
+            } else {
+                wellnessReminder(kind: state.reminderKind, appearance: state.appearance)
+            }
+        }
+        .padding()
+        .coordinateSpace(name: "reminder")
+        .modifier(ReminderSurface(cornerRadius: cornerRadius))
+        .padding()
+        // Keep controls legible in the nonactivating panel.
+        .environment(\.controlActiveState, .key)
     }
 
     // A borderless panel has no parent corners. Align its curve with the
     // padded leading symbol or the end of the native large control group.
-    @Sendable private nonisolated static func leadingCorner(_ proxy: GeometryProxy) -> CGFloat {
+    @Sendable fileprivate nonisolated static func leadingCorner(_ proxy: GeometryProxy) -> CGFloat {
         let frame = proxy.frame(in: .named("reminder"))
         return frame.minX + frame.height / 2
     }
 
-    private var wellnessReminder: some View {
-        let kind = model.reminderKind
-        let scale = model.wellnessAppearance(for: kind).size.scale
+    private func wellnessReminder(kind: ReminderKind, appearance: WellnessReminderAppearance) -> some View {
+        let scale = appearance.size.scale
         let custom: Bool
         if case .custom = kind {
             custom = true

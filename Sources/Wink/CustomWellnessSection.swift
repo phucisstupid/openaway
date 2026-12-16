@@ -3,11 +3,28 @@ import SwiftUI
 import WinkCore
 
 struct CustomWellnessSection: View {
-    @ObservedObject var model: AppModel
+    private struct Slice: Equatable {
+        let reminders: [CustomWellnessReminder]
+        let previewUnavailable: Bool
+
+        @MainActor init(_ model: AppModel) {
+            reminders = model.settings.customWellnessReminders
+            previewUnavailable = model.isQuietForRecording || model.isPreviewing || model.engine.phase == .resting
+        }
+    }
+
+    let model: AppModel
+    @StateObject private var observer: ModelSliceObserver<Slice>
     @ViewState private var draft: CustomWellnessReminder?
 
+    init(model: AppModel) {
+        self.model = model
+        _observer = StateObject(wrappedValue: ModelSliceObserver(model, select: Slice.init))
+    }
+
     var body: some View {
-        let reminders = model.settings.customWellnessReminders
+        let state = observer.state
+        let reminders = state.reminders
         Section("Custom reminders") {
             ForEach(reminders) { reminder in
                 LabeledContent {
@@ -19,7 +36,7 @@ struct CustomWellnessSection: View {
                         }
                         .help("Preview reminder")
                         .accessibilityLabel("Preview \(reminder.message)")
-                        .disabled(model.isQuietForRecording || model.isPreviewing || model.engine.phase == .resting)
+                        .disabled(state.previewUnavailable)
                         Button("Edit…") { draft = reminder }
                             .accessibilityLabel("Edit \(reminder.message)")
                     }
@@ -54,14 +71,32 @@ struct CustomWellnessSection: View {
 }
 
 private struct CustomWellnessEditor: View {
+    private struct Slice: Equatable {
+        let followsPointer: Bool
+        let previewUnavailable: Bool
+
+        @MainActor init(_ model: AppModel) {
+            followsPointer = model.settings.wellnessPresentation.followsPointer
+            previewUnavailable = model.isQuietForRecording || model.isPreviewing || model.engine.phase == .resting
+        }
+    }
+
     private static let symbols = [
         ("leaf", "Leaf"), ("drop", "Water"), ("eye", "Eyes"), ("figure.walk", "Walk"),
         ("figure.stand", "Stand"), ("cup.and.saucer", "Coffee"), ("bell", "Bell"),
     ]
-    @ObservedObject var model: AppModel
-    @ViewState var reminder: CustomWellnessReminder
+    let model: AppModel
+    @StateObject private var observer: ModelSliceObserver<Slice>
+    @ViewState private var reminder: CustomWellnessReminder
     @Environment(\.dismiss) private var dismiss
     let existing: Bool
+
+    init(model: AppModel, reminder: CustomWellnessReminder, existing: Bool) {
+        self.model = model
+        self.existing = existing
+        _observer = StateObject(wrappedValue: ModelSliceObserver(model, select: Slice.init))
+        _reminder = ViewState(initialValue: reminder)
+    }
 
     private var canSave: Bool {
         !reminder.message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -69,6 +104,7 @@ private struct CustomWellnessEditor: View {
     }
 
     var body: some View {
+        let state = observer.state
         VStack(alignment: .leading) {
             Text(existing ? "Edit Reminder" : "Add Reminder").font(.headline)
                 .accessibilityAddTraits(.isHeader)
@@ -89,7 +125,7 @@ private struct CustomWellnessEditor: View {
                 }
                 .disabled(!reminder.showsOnScreen)
                 WellnessAppearanceFields(
-                    appearance: $reminder.appearance, followsPointer: model.settings.wellnessPresentation.followsPointer
+                    appearance: $reminder.appearance, followsPointer: state.followsPointer
                 )
                 .disabled(!reminder.showsOnScreen)
                 WellnessTonePicker(tone: $reminder.tone)
@@ -120,7 +156,7 @@ private struct CustomWellnessEditor: View {
                 } label: {
                     Label("Preview", systemImage: "play.fill")
                 }
-                .disabled(!canSave || model.isQuietForRecording || model.isPreviewing || model.engine.phase == .resting)
+                .disabled(!canSave || state.previewUnavailable)
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Button("Save") {
@@ -144,8 +180,21 @@ private struct CustomWellnessEditor: View {
     }
 }
 
+@MainActor
+private enum ValidSymbolCache {
+    private static var cache: [String: Bool] = [:]
+
+    static func isValid(_ name: String) -> Bool {
+        if let valid = cache[name] { return valid }
+        let valid = NSImage(systemSymbolName: name, accessibilityDescription: nil) != nil
+        if cache.count >= 256 { cache.removeAll(keepingCapacity: true) }
+        cache[name] = valid
+        return valid
+    }
+}
+
 extension CustomWellnessReminder {
     @MainActor var resolvedIcon: String {
-        NSImage(systemSymbolName: icon, accessibilityDescription: nil) == nil ? "leaf" : icon
+        ValidSymbolCache.isValid(icon) ? icon : "leaf"
     }
 }

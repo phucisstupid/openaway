@@ -63,9 +63,30 @@ public struct ScreenTimeLog: Codable, Sendable {
             try values.encodeIfPresent(websiteSeconds, forKey: .websiteSeconds)
         }
 
+        fileprivate mutating func record(
+            seconds: TimeInterval, application: (id: String, name: String)?, website: String?
+        ) {
+            total += seconds
+            if let application {
+                if let index = applications.index(forKey: application.id) {
+                    applications.values[index].name = application.name
+                    applications.values[index].seconds += seconds
+                } else {
+                    applications[application.id] = Application(
+                        id: application.id, name: application.name, seconds: seconds)
+                }
+            }
+            if let website {
+                recordWebsite(website, seconds: seconds)
+            }
+        }
+
         fileprivate mutating func recordWebsite(_ website: String, seconds: TimeInterval) {
-            if websiteSeconds == nil { websiteSeconds = [:] }
-            websiteSeconds?[website, default: 0] += seconds
+            if websiteSeconds == nil {
+                websiteSeconds = [website: seconds]
+            } else {
+                websiteSeconds?[website, default: 0] += seconds
+            }
         }
 
         fileprivate mutating func merge(_ other: Day) {
@@ -126,6 +147,7 @@ public struct ScreenTimeLog: Codable, Sendable {
         from start: Date, to end: Date, application: (id: String, name: String)?, website: String? = nil,
         calendar: Calendar
     ) {
+        guard start < end else { return }
         let website = website.flatMap(BrowserDomain.normalize)
         var cursor = start
         while cursor < end, let day = calendar.dateInterval(of: .day, for: cursor) {
@@ -133,16 +155,7 @@ public struct ScreenTimeLog: Codable, Sendable {
             let seconds = stop.timeIntervalSince(cursor)
             guard seconds > 0 else { break }
             let key = Self.dayKey(for: day.start, calendar: calendar)
-            days[key, default: Day()].total += seconds
-            if let application {
-                var entry =
-                    days[key]?.applications[application.id]
-                    ?? Application(id: application.id, name: application.name, seconds: 0)
-                entry.name = application.name
-                entry.seconds += seconds
-                days[key]?.applications[application.id] = entry
-            }
-            if let website { days[key]?.recordWebsite(website, seconds: seconds) }
+            days[key, default: Day()].record(seconds: seconds, application: application, website: website)
             cursor = stop
         }
     }

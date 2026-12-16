@@ -29,24 +29,34 @@ public struct FocusPauseIntent: SetFocusFilterIntent {
     @MainActor
     public func perform() async throws -> some IntentResult {
         Self.revision += 1
+        let changed = Self.pausesCurrentFocus != pauseBreaks || Self.enablesCurrentFocus != enableBreaks
         Self.pausesCurrentFocus = pauseBreaks
         Self.enablesCurrentFocus = enableBreaks
-        Self.onChange?()
+        if changed {
+            Self.onChange?()
+        }
         return .result()
     }
 
+    @discardableResult
     @MainActor
-    static func reloadCurrent() async {
+    static func reloadCurrent() async -> Bool {
         let previousRevision = revision
         let currentFilter = try? await current
-        guard revision == previousRevision else { return }
-        pausesCurrentFocus = currentFilter?.pauseBreaks ?? false
-        enablesCurrentFocus = currentFilter?.enableBreaks ?? false
+        guard revision == previousRevision else { return false }
+        let nextPauses = currentFilter?.pauseBreaks ?? false
+        let nextEnables = currentFilter?.enableBreaks ?? false
+        let changed = pausesCurrentFocus != nextPauses || enablesCurrentFocus != nextEnables
+        if changed {
+            pausesCurrentFocus = nextPauses
+            enablesCurrentFocus = nextEnables
+        }
+        return changed
     }
 
-    static var isPackaged: Bool {
+    static let isPackaged: Bool = {
         guard let resources = Bundle.main.resourceURL else { return false }
         return FileManager.default.fileExists(
             atPath: resources.appendingPathComponent("Metadata.appintents/extract.actionsdata").path)
-    }
+    }()
 }

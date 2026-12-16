@@ -3,23 +3,44 @@ import SwiftUI
 import WinkCore
 
 struct BrowserSettingsView: View {
-    @ObservedObject var model: AppModel
+    private struct Slice: Equatable {
+        let browser: BrowserPreferences
+        let recordScreenTime: Bool
+        let strictLockoutEnabled: Bool
+        let settingsResetCount: Int
+
+        @MainActor init(_ model: AppModel) {
+            browser = model.settings.browser
+            recordScreenTime = model.settings.recordScreenTime
+            strictLockoutEnabled = model.settings.breakPresentation.strictLockoutEnabled
+            settingsResetCount = model.settingsResetCount
+        }
+    }
+
+    let model: AppModel
+    @StateObject private var observer: ModelSliceObserver<Slice>
     @ViewState private var browser: SupportedBrowser = .chrome
     @ViewState private var showingDomains = false
     @ViewState private var registrationError: String?
     @ViewState private var registrationStatus: BrowserRegistrationStatus = .notConnected
 
+    init(model: AppModel) {
+        self.model = model
+        _observer = StateObject(wrappedValue: ModelSliceObserver(model, select: Slice.init))
+    }
+
     var body: some View {
+        let state = observer.state
         connection
             .onAppear { loadConnection() }
             .onChange(of: browser) { _ in loadConnection() }
-            .onChange(of: model.settingsResetCount) { _ in loadConnection() }
+            .onChange(of: state.settingsResetCount) { _ in loadConnection() }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                 registrationStatus = BrowserConnection.registrationStatus(browser)
             }
         websites
             .sheet(isPresented: $showingDomains) {
-                BlockedWebsitesEditor(domains: $model.settings.browser.blockedDomains)
+                BlockedWebsitesEditor(domains: model.settingsBinding(\.browser.blockedDomains))
             }
     }
 
@@ -69,12 +90,13 @@ struct BrowserSettingsView: View {
     }
 
     private var websites: some View {
-        Section {
-            Toggle("Track website domains in Activity", isOn: $model.settings.browser.tracksDomains)
-                .disabled(!model.settings.recordScreenTime)
-            Toggle("Block selected websites during breaks", isOn: $model.settings.browser.blocksDomains)
+        let state = observer.state
+        return Section {
+            Toggle("Track website domains in Activity", isOn: model.settingsBinding(\.browser.tracksDomains))
+                .disabled(!state.recordScreenTime)
+            Toggle("Block selected websites during breaks", isOn: model.settingsBinding(\.browser.blocksDomains))
             LabeledContent("Blocked websites") {
-                let count = model.settings.browser.blockedDomains.count
+                let count = state.browser.blockedDomains.count
                 HStack {
                     Text("\(count)")
                         .foregroundStyle(.secondary)
@@ -86,16 +108,16 @@ struct BrowserSettingsView: View {
                 }
             }
             .accessibilityElement(children: .contain)
-            .disabled(!model.settings.browser.blocksDomains)
+            .disabled(!state.browser.blocksDomains)
         } header: {
             Text("Websites")
         } footer: {
-            if !model.settings.recordScreenTime {
+            if !state.recordScreenTime {
                 Text("Turn on screen time in Activity to track websites.")
-            } else if model.settings.browser.tracksDomains {
+            } else if state.browser.tracksDomains {
                 Text("Grant access from the extension’s toolbar button. Domain totals stay on this Mac.")
             }
-            if model.settings.breakPresentation.strictLockoutEnabled {
+            if state.strictLockoutEnabled {
                 Text("Strict Lockout blocks all new website visits.")
             }
         }

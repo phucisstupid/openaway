@@ -140,6 +140,7 @@ enum BrowserConnection {
             allowedOrigins: browser == .firefox ? nil : ["chrome-extension://ondlkkgoojehpidcppniiegplknkaioa/"],
             allowedExtensions: browser == .firefox ? ["browser@wink.org"] : nil)
         try BrowserBridgeFiles.write(manifest, at: destination)
+        BrowserRegistrationTracker.shared.bump()
     }
 
     static func unregister(
@@ -152,5 +153,6 @@ enum BrowserConnection {
         }
         if FileManager.default.fileExists(atPath: wrapper.path) { try FileManager.default.removeItem(at: wrapper) }
         try FileManager.default.removeItem(at: destination)
+        BrowserRegistrationTracker.shared.bump()
     }
 }

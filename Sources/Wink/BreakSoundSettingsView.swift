@@ -2,40 +2,60 @@ import SwiftUI
 import WinkCore
 
 struct BreakSoundSettingsView: View {
-    @ObservedObject var model: AppModel
+    private struct Slice: Equatable {
+        let soundEnabled: Bool
+        let breakSounds: BreakSoundSettings
+        let settingsResetCount: Int
+
+        @MainActor init(_ model: AppModel) {
+            soundEnabled = model.settings.soundEnabled
+            breakSounds = model.settings.breakSounds
+            settingsResetCount = model.settingsResetCount
+        }
+    }
+
+    let model: AppModel
+    @StateObject private var observer: ModelSliceObserver<Slice>
     @ViewState private var importError: String?
 
+    init(model: AppModel) {
+        self.model = model
+        _observer = StateObject(wrappedValue: ModelSliceObserver(model, select: Slice.init))
+    }
+
     var body: some View {
+        let state = observer.state
         Section("Break sounds") {
-            Toggle("Play break sounds", isOn: $model.settings.soundEnabled)
+            Toggle("Play break sounds", isOn: model.settingsBinding(\.soundEnabled))
             Group {
-                Picker("Sound pair", selection: $model.settings.breakSounds.pair) {
+                Picker("Sound pair", selection: model.settingsBinding(\.breakSounds.pair)) {
                     ForEach(BreakSoundSettings.Pair.allCases, id: \.self) { pair in
                         Text(pair.title).tag(pair)
                     }
                 }
                 VolumePreference(
                     title: "Volume", accessibilityLabel: "Break sounds volume",
-                    value: $model.settings.breakSounds.volume)
+                    value: model.settingsBinding(\.breakSounds.volume))
                 ForEach(BreakSoundStage.allCases) { stage in stageControls(stage) }
             }
-            .disabled(!model.settings.soundEnabled)
+            .disabled(!state.soundEnabled)
             if let importError {
                 Text(importError).font(.caption).foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .onChange(of: model.settings.soundEnabled) { enabled in
+        .onChange(of: state.soundEnabled) { enabled in
             if !enabled { importError = nil }
         }
-        .onChange(of: model.settingsResetCount) { _ in
+        .onChange(of: state.settingsResetCount) { _ in
             importError = nil
         }
     }
 
     private func stageControls(_ stage: BreakSoundStage) -> some View {
-        let name = model.settings.breakSounds[keyPath: stage.customName]
-        let sound = name ?? model.settings.breakSounds.pair.systemSound(for: stage)
+        let sounds = observer.state.breakSounds
+        let name = sounds[keyPath: stage.customName]
+        let sound = name ?? sounds.pair.systemSound(for: stage)
         return HStack {
             Text(stage.title)
             Spacer()
@@ -72,10 +92,13 @@ struct BreakSoundSettingsView: View {
                     .help("Play \(sound)")
                     .accessibilityLabel("Preview \(stage.title.lowercased()) sound")
                 }
-                .disabled(!model.settings.breakSounds[keyPath: stage.enabled])
+                .disabled(!sounds[keyPath: stage.enabled])
                 Toggle(
                     "Play at \(stage.title.lowercased())",
-                    isOn: $model.settings.breakSounds[dynamicMember: stage.enabled]
+                    isOn: Binding(
+                        get: { model.settings.breakSounds[keyPath: stage.enabled] },
+                        set: { model.settings.breakSounds[keyPath: stage.enabled] = $0 }
+                    )
                 )
                 .labelsHidden()
                 .toggleStyle(.switch)
