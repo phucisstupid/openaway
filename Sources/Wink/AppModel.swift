@@ -1320,18 +1320,20 @@ final class AppModel: ObservableObject {
         if (engine.phase == .focusing || canShowWellnessDuringAdaptivePause)
             && !isReminderPreview && !isPreviewing && reminderText == nil
         {
+            let pendingElapsed = liveElapsed(at: now)
             if settings.blinkReminderEnabled {
-                let remaining = max(0.25, Double(settings.blinkIntervalMinutes * 60) - blinkElapsed)
-                cap(now.addingTimeInterval(remaining), tight: false)
+                let remaining = max(0.02, Double(settings.blinkIntervalMinutes * 60) - (blinkElapsed + pendingElapsed))
+                cap(now.addingTimeInterval(remaining), tight: remaining <= 0.25)
             }
             if settings.postureReminderEnabled {
-                let remaining = max(0.25, Double(settings.postureIntervalMinutes * 60) - postureElapsed)
-                cap(now.addingTimeInterval(remaining), tight: false)
+                let remaining = max(
+                    0.02, Double(settings.postureIntervalMinutes * 60) - (postureElapsed + pendingElapsed))
+                cap(now.addingTimeInterval(remaining), tight: remaining <= 0.25)
             }
             for reminder in settings.customWellnessReminders where reminder.isEnabled {
-                let elapsed = customWellnessElapsed[reminder.id, default: 0]
-                let remaining = max(0.25, Double(reminder.intervalMinutes * 60) - elapsed)
-                cap(now.addingTimeInterval(remaining), tight: false)
+                let elapsed = customWellnessElapsed[reminder.id, default: 0] + pendingElapsed
+                let remaining = max(0.02, Double(reminder.intervalMinutes * 60) - elapsed)
+                cap(now.addingTimeInterval(remaining), tight: remaining <= 0.25)
             }
         }
         var idleReturn = false
@@ -3685,7 +3687,61 @@ final class AppModel: ObservableObject {
         let anchorAfterClockChange = clockModel.lastPulseAt
         clockNow = noon.addingTimeInterval(2)
         clockModel.fastCountdownTick(now: clockNow)
-        return clockModel.lastPulseAt == anchorAfterClockChange && clockModel.wakeMode == .fastCountdown
+        guard clockModel.lastPulseAt == anchorAfterClockChange, clockModel.wakeMode == .fastCountdown else {
+            return false
+        }
+
+        // Direct rescheduleTimer() preserves absolute blink, posture, and custom wellness deadlines across unflushed time.
+        var wellnessNow = noon
+        var wellnessUptime: TimeInterval = 20_000
+        var customReminder = CustomWellnessReminder()
+        customReminder.message = "Stretch shoulders"
+        customReminder.intervalMinutes = 7
+        customReminder.isEnabled = true
+        let wellnessModel = AppModel(
+            persists: false, inputIdleSecondsProvider: { 0 }, adaptivePauseReasonProvider: { nil },
+            uptimeProvider: { wellnessUptime }, nowProvider: { wellnessNow }, eagerBreakImage: false)
+        wellnessModel.settings.pauseForMeetings = false
+        wellnessModel.settings.pauseForVideo = false
+        wellnessModel.settings.soundEnabled = false
+        wellnessModel.settings.idlePauseEnabled = false
+        wellnessModel.settings.recordScreenTime = false
+        wellnessModel.settings.showCountdownInMenuBar = true
+        wellnessModel.settings.blinkReminderEnabled = true
+        wellnessModel.settings.blinkIntervalMinutes = 5
+        wellnessModel.settings.postureReminderEnabled = true
+        wellnessModel.settings.postureIntervalMinutes = 6
+        wellnessModel.settings.customWellnessReminders = [customReminder]
+        wellnessModel.begin()
+        defer { wellnessModel.stop() }
+        // Advance 4 minutes without running a full pulse, then trigger rescheduleTimer() (as on sidebar tab switch).
+        wellnessNow = noon.addingTimeInterval(240)
+        wellnessUptime += 240
+        wellnessModel.rescheduleTimer(now: wellnessNow)
+        guard let blinkDue = wellnessModel.fullWakeDate,
+            abs(blinkDue.timeIntervalSince(noon.addingTimeInterval(300))) < 0.05
+        else { return false }
+        // Disable blink to verify posture deadline stays at minute 6 (120s remaining).
+        wellnessModel.settings.blinkReminderEnabled = false
+        wellnessModel.blinkElapsed = 0
+        wellnessModel.postureElapsed = 0
+        wellnessModel.customWellnessElapsed = [:]
+        wellnessModel.lastPulseAt = noon
+        wellnessModel.lastPulseUptime = 20_000
+        wellnessModel.rescheduleTimer(now: wellnessNow)
+        guard let postureDue = wellnessModel.fullWakeDate,
+            abs(postureDue.timeIntervalSince(noon.addingTimeInterval(360))) < 0.05
+        else { return false }
+        // Disable posture to verify custom wellness deadline stays at minute 7 (180s remaining).
+        wellnessModel.settings.postureReminderEnabled = false
+        wellnessModel.customWellnessElapsed = [:]
+        wellnessModel.lastPulseAt = noon
+        wellnessModel.lastPulseUptime = 20_000
+        wellnessModel.rescheduleTimer(now: wellnessNow)
+        guard let customDue = wellnessModel.fullWakeDate,
+            abs(customDue.timeIntervalSince(noon.addingTimeInterval(420))) < 0.05
+        else { return false }
+        return true
     }
 
     private static func elapsedFlushAndScreenTimeSmokeCheck() -> Bool {
