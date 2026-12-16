@@ -5,11 +5,13 @@ struct BreakSoundSettingsView: View {
     private struct Slice: Equatable {
         let soundEnabled: Bool
         let breakSounds: BreakSoundSettings
+        let isQuietForRecording: Bool
         let settingsResetCount: Int
 
         @MainActor init(_ model: AppModel) {
             soundEnabled = model.settings.soundEnabled
             breakSounds = model.settings.breakSounds
+            isQuietForRecording = model.isQuietForRecording
             settingsResetCount = model.settingsResetCount
         }
     }
@@ -91,6 +93,7 @@ struct BreakSoundSettingsView: View {
                     }
                     .help("Play \(sound)")
                     .accessibilityLabel("Preview \(stage.title.lowercased()) sound")
+                    .disabled(observer.state.isQuietForRecording)
                 }
                 .disabled(!sounds[keyPath: stage.enabled])
                 Toggle(

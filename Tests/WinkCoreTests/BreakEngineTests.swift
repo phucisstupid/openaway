@@ -1132,4 +1132,85 @@ final class BreakEngineTests: XCTestCase {
         XCTAssertEqual(finished.durationSeconds, 20)
         XCTAssertEqual(finished.date, jumped.addingTimeInterval(19))
     }
+
+    func testPreparePlannedBreakBeyondHeadsUpPreservesCountdownPauseAndSnooze() {
+        var engine = makeEngine()
+        var plan = PlannedBreak()
+        plan.durationMinutes = 5
+        plan.title = "Standup"
+        let occurrence = PlannedBreakOccurrence(plan: plan, date: time(10))
+        XCTAssertEqual(engine.preparePlannedBreak(occurrence, now: origin), [.headsUp])
+        XCTAssertEqual(engine.phase, .preparing)
+        XCTAssertEqual(engine.remainingSeconds, 10)
+        XCTAssertEqual(engine.progress, 0, accuracy: 0.00001)
+        XCTAssertEqual(engine.tick(now: time(2)), [])
+        XCTAssertEqual(engine.remainingSeconds, 8)
+        XCTAssertEqual(engine.progress, 0.2, accuracy: 0.00001)
+
+        var paused = engine
+        _ = paused.pause(now: time(2))
+        XCTAssertEqual(paused.remainingSeconds, 8)
+        XCTAssertEqual(paused.resume(now: time(50)), [])
+        XCTAssertEqual(paused.remainingSeconds, 8)
+        XCTAssertEqual(paused.tick(now: time(57)), [])
+        XCTAssertEqual(paused.tick(now: time(58)), [.breakStarted(.short)])
+
+        XCTAssertEqual(engine.snooze(seconds: 60, now: time(2)), [])
+        XCTAssertEqual(engine.phase, .focusing)
+        XCTAssertEqual(engine.remainingSeconds, 68)
+    }
+
+    func testShorteningRestAtFractionalTimestampPreservesCompletedAndSnoozedDuration() throws {
+        let fractionalOrigin = Date(timeIntervalSince1970: 1_765_800_000.3)
+        var settings = makeEngine().settings
+        settings.breakDurationSeconds = 20
+        var started = BreakEngine(settings: settings, now: fractionalOrigin)
+        _ = started.startBreak(now: fractionalOrigin)
+        var shortened = settings
+        shortened.breakDurationSeconds = 5
+        let elapsedTime = fractionalOrigin.addingTimeInterval(15.0)
+        started.updateSettings(shortened, now: elapsedTime)
+
+        var completedEngine = started
+        let completed = try finishedRecord(completedEngine.tick(now: elapsedTime))
+        XCTAssertTrue(completed.completed)
+        XCTAssertEqual(completed.durationSeconds, 15)
+
+        var skippedEngine = started
+        let skipped = try finishedRecord(skippedEngine.skipBreak(now: elapsedTime))
+        XCTAssertFalse(skipped.completed)
+        XCTAssertEqual(skipped.durationSeconds, 15)
+
+        var snoozedEngine = started
+        let snoozed = try finishedRecord(snoozedEngine.snooze(minutes: 1, now: elapsedTime))
+        XCTAssertFalse(snoozed.completed)
+        XCTAssertEqual(snoozed.durationSeconds, 15)
+        XCTAssertEqual(snoozedEngine.snoozedDurationSeconds, 15)
+    }
+
+    func testResettingPausedHeldCompletedBreakRecordsCompletionAndAdvancesCadence() throws {
+        var engine = makeEngine()
+        var settings = engine.settings
+        settings.breakPresentation.holdUntilEnded = true
+        engine.updateSettings(settings, now: origin)
+
+        _ = engine.startBreak(now: origin)
+        XCTAssertEqual(engine.tick(now: time(20)), [])
+        XCTAssertTrue(engine.isHoldingCompletedBreak)
+        _ = engine.endHeldBreak(now: time(25))
+        XCTAssertEqual(engine.completedBreaks, 1)
+        XCTAssertEqual(engine.currentBreakKind, .short)
+
+        _ = engine.startBreak(now: time(30))
+        XCTAssertEqual(engine.tick(now: time(50)), [])
+        XCTAssertTrue(engine.isHoldingCompletedBreak)
+        _ = engine.pause(now: time(55))
+        XCTAssertTrue(engine.isHoldingCompletedBreak)
+        let record = try finishedRecord(engine.resume(now: time(100), reset: true))
+        XCTAssertTrue(record.completed)
+        XCTAssertEqual(record.durationSeconds, 20)
+        XCTAssertEqual(engine.completedBreaks, 2)
+        XCTAssertEqual(engine.phase, .focusing)
+        XCTAssertEqual(engine.currentBreakKind, .long)
+    }
 }

@@ -30,13 +30,9 @@ private struct BreakStatusProvider: TimelineProvider {
         if snapshot.status.showsCountdown, let deadline = snapshot.deadline, deadline > now {
             entries.append(BreakStatusEntry(date: deadline, snapshot: snapshot.display(at: deadline)))
         }
-        let policy: TimelineReloadPolicy =
-            if let deadline = snapshot.deadline {
-                .after(deadline)
-            } else {
-                // Keep a conservative hourly reload so WidgetKit self-heals if a background reload is throttled.
-                .after(now.addingTimeInterval(3600))
-            }
+        let hourly = now.addingTimeInterval(3600)
+        // Recover from a throttled update even when the next countdown spans several hours.
+        let policy = TimelineReloadPolicy.after(min(snapshot.deadline ?? hourly, hourly))
         completion(Timeline(entries: entries, policy: policy))
     }
 
@@ -51,10 +47,18 @@ private struct BreakStatusProvider: TimelineProvider {
             else { return nil }
             return URL(fileURLWithPath: String(cString: path), isDirectory: true)
         }
-        guard let file = home?.appendingPathComponent(BreakWidgetSnapshot.relativePath),
-            let handle = try? FileHandle(forReadingFrom: file)
+        guard let file = home?.appendingPathComponent(BreakWidgetSnapshot.relativePath) else {
+            return BreakWidgetSnapshot(status: .unavailable)
+        }
+        let fd = Darwin.open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return BreakWidgetSnapshot(status: .unavailable) }
+        defer { _ = Darwin.close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0,
+            (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+            info.st_size >= 0 && info.st_size <= 65_536
         else { return BreakWidgetSnapshot(status: .unavailable) }
-        defer { try? handle.close() }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
         guard let data = try? handle.read(upToCount: 65_537), data.count <= 65_536,
             let snapshot = try? JSONDecoder().decode(BreakWidgetSnapshot.self, from: data)
         else { return BreakWidgetSnapshot(status: .unavailable) }
@@ -91,6 +95,7 @@ private struct BreakStatusView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
         .accessibilityHint("Opens Wink")
         .widgetURL(BreakWidgetSnapshot.launchURL)
     }

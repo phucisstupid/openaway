@@ -1260,6 +1260,9 @@ final class ActivityMonitor {
             foreground: foreground,
             videoForeground: videoFrontmostOnly ? foreground : nil
         )
+        let wasMeetingActive = meetingActive
+        let oldMeetingReason = meetingReason
+        let wasVideoActive = videoActive
 
         if monitorsMeetings {
             if hit.microphone || hit.camera || hit.meetingAudio {
@@ -1289,7 +1292,12 @@ final class ActivityMonitor {
             videoActive = false
         }
 
-        onChange?()
+        let meetingChanged =
+            meetingActive != wasMeetingActive || (meetingActive && meetingReason != oldMeetingReason)
+        let videoChanged = videoActive != wasVideoActive
+        if meetingChanged || videoChanged {
+            onChange?()
+        }
     }
 
     private func mediaPauseReason(settings: AppSettings, foreground: String, now: Date) -> String? {
@@ -1483,6 +1491,36 @@ final class ActivityMonitor {
         guard !holdoverMonitor.meetingActive, holdoverMonitor.meetingUntil == .distantPast,
             holdoverMonitor.videoActive, holdoverMonitor.videoUntil > now
         else { return false }
+
+        // Unrelated audio process start/stop must not wake AppModel when meeting/video state is unchanged.
+        let sensorMonitor = ActivityMonitor()
+        defer { sensorMonitor.stop() }
+        var sensorChanges = 0
+        sensorMonitor.onChange = { sensorChanges += 1 }
+        sensorMonitor.isMonitoringActive = true
+        sensorMonitor.monitorsMeetings = true
+        sensorMonitor.monitorsVideo = true
+        sensorMonitor.videoFrontmostOnly = false
+        sensorMonitor.handleSensorUpdate(MediaSnapshot(usesProcessList: true, outputBundleIDs: ["com.apple.Music"]))
+        sensorMonitor.handleSensorUpdate(MediaSnapshot(usesProcessList: true))
+        guard sensorChanges == 0 else { return false }
+        sensorMonitor.handleSensorUpdate(MediaSnapshot(microphoneRunning: true, usesProcessList: true))
+        guard sensorChanges == 1, sensorMonitor.meetingActive, sensorMonitor.meetingReason == "Microphone in use"
+        else { return false }
+        sensorMonitor.handleSensorUpdate(
+            MediaSnapshot(microphoneRunning: true, usesProcessList: true, outputBundleIDs: ["com.apple.Music"]))
+        guard sensorChanges == 1 else { return false }
+        sensorMonitor.handleSensorUpdate(MediaSnapshot(cameraRunning: true, usesProcessList: true))
+        guard sensorChanges == 2, sensorMonitor.meetingActive, sensorMonitor.meetingReason == "Camera in use"
+        else { return false }
+        sensorMonitor.handleSensorUpdate(MediaSnapshot(usesProcessList: true))
+        guard sensorChanges == 3, !sensorMonitor.meetingActive else { return false }
+        sensorMonitor.handleSensorUpdate(MediaSnapshot(usesProcessList: true, outputBundleIDs: ["com.apple.Music"]))
+        guard sensorChanges == 3 else { return false }
+        sensorMonitor.handleSensorUpdate(MediaSnapshot(usesProcessList: true, outputBundleIDs: ["org.videolan.vlc"]))
+        guard sensorChanges == 4, sensorMonitor.videoActive else { return false }
+        sensorMonitor.handleSensorUpdate(MediaSnapshot(usesProcessList: true))
+        guard sensorChanges == 5, !sensorMonitor.videoActive else { return false }
 
         settings.pauseForMeetings = false
         settings.pauseForVideo = false

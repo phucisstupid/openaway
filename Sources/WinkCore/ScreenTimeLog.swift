@@ -69,11 +69,13 @@ public struct ScreenTimeLog: Codable, Sendable {
             total += seconds
             if let application {
                 if let index = applications.index(forKey: application.id) {
-                    applications.values[index].name = application.name
+                    if !application.name.isEmpty {
+                        applications.values[index].name = application.name
+                    }
                     applications.values[index].seconds += seconds
                 } else {
-                    applications[application.id] = Application(
-                        id: application.id, name: application.name, seconds: seconds)
+                    let name = application.name.isEmpty ? application.id : application.name
+                    applications[application.id] = Application(id: application.id, name: name, seconds: seconds)
                 }
             }
             if let website {
@@ -119,10 +121,13 @@ public struct ScreenTimeLog: Codable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        let decoded = (try? values.decodeIfPresent(LossyPairDictionary<Date, Day>.self, forKey: .days))?.values ?? [:]
-        let format = try? values.decodeIfPresent(String.self, forKey: .dayKeyFormat)
+        let decoded = try values.decode(LossyPairDictionary<Date, Day>.self, forKey: .days).values
+        let format = try values.decodeIfPresent(String.self, forKey: .dayKeyFormat)
         if format == Self.civilDayKeyFormat {
             days = decoded
+        } else if let format {
+            throw DecodingError.dataCorruptedError(
+                forKey: .dayKeyFormat, in: values, debugDescription: "Unsupported dayKeyFormat: \(format)")
         } else {
             days = decoded.sorted { $0.key < $1.key }.reduce(into: [:]) { migrated, entry in
                 guard let key = Self.legacyDayKey(for: entry.key) else { return }

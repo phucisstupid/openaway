@@ -522,4 +522,80 @@ final class AppSettingsTests: XCTestCase {
             AdaptivePausePreferences.self, from: Data(#"{"selectedCalendarIDs":"corrupt"}"#.utf8))
         XCTAssertNil(corruptCalendars.selectedCalendarIDs)
     }
+
+    func testSoundAndWellnessVolumeNormalizationRejectsNonFiniteAndClampsBounds() {
+        for (input, expected) in [
+            (-0.5, 0.0), (0.0, 0.0), (0.75, 0.75), (1.0, 1.0), (2.5, 1.0),
+            (Double.nan, 0.5), (Double.infinity, 0.5), (-Double.infinity, 0.5),
+        ] {
+            var settings = AppSettings()
+            settings.breakSounds.volume = input
+            settings.normalize()
+            XCTAssertEqual(settings.breakSounds.volume, expected)
+        }
+        for (input, expected) in [
+            (-0.5, 0.0), (0.0, 0.0), (0.4, 0.4), (1.5, 1.0),
+            (Double.nan, 1.0), (Double.infinity, 1.0), (-Double.infinity, 1.0),
+        ] {
+            var settings = AppSettings()
+            settings.wellnessPresentation.volume = input
+            settings.normalize()
+            XCTAssertEqual(settings.wellnessPresentation.volume, expected)
+        }
+    }
+
+    func testCorruptLongBreakEnabledFallsBackToOptInDefaultAndLimitsNormalize() throws {
+        let legacyMissing = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
+        XCTAssertTrue(legacyMissing.longBreakEnabled)
+
+        for payload in [#"{"longBreakEnabled":null}"#, #"{"longBreakEnabled":"yes"}"#] {
+            let decoded = try JSONDecoder().decode(AppSettings.self, from: Data(payload.utf8))
+            XCTAssertFalse(decoded.longBreakEnabled)
+        }
+
+        let displayID = UUID()
+        var settings = AppSettings()
+        settings.snoozesPerBreak = -5
+        settings.snoozesPerDay = 250
+        settings.advanceSkipsPerDay = 120
+        settings.breakStartShortcut = "  " + String(repeating: "a", count: 200) + "  "
+        settings.breakEndShortcut = "  " + String(repeating: "b", count: 200) + "  "
+        settings.breakPresentation.display = displayID.uuidString.lowercased()
+        settings.customWellnessReminders = (0..<25).map { index in
+            var reminder = CustomWellnessReminder()
+            reminder.message = "Reminder \(index)"
+            return reminder
+        }
+        settings.normalize()
+        XCTAssertEqual(settings.snoozesPerBreak, 0)
+        XCTAssertEqual(settings.snoozesPerDay, 99)
+        XCTAssertEqual(settings.advanceSkipsPerDay, 99)
+        XCTAssertEqual(settings.breakStartShortcut.count, 160)
+        XCTAssertEqual(settings.breakEndShortcut.count, 160)
+        XCTAssertEqual(settings.breakPresentation.display, displayID.uuidString)
+        XCTAssertEqual(settings.customWellnessReminders.count, CustomWellnessReminder.limit)
+    }
+
+    func testShortcutBindingValidationEnforcesKeyCodeModifierAndNameBounds() {
+        XCTAssertTrue(ShortcutBinding(keyCode: 127, modifiers: ShortcutBinding.control, keyName: "A").isValid)
+        XCTAssertFalse(ShortcutBinding(keyCode: 128, modifiers: ShortcutBinding.control, keyName: "A").isValid)
+        XCTAssertTrue(ShortcutBinding(keyCode: 0, modifiers: ShortcutBinding.option, keyName: "A").isValid)
+        XCTAssertFalse(ShortcutBinding(keyCode: 0, modifiers: ShortcutBinding.command, keyName: "A").isValid)
+        XCTAssertFalse(ShortcutBinding(keyCode: 0, modifiers: ShortcutBinding.shift, keyName: "A").isValid)
+        XCTAssertTrue(
+            ShortcutBinding(
+                keyCode: 0, modifiers: ShortcutBinding.command | ShortcutBinding.shift, keyName: "A"
+            ).isValid)
+        let allModifiers = ShortcutBinding(keyCode: 0, modifiers: 15, keyName: "A")
+        XCTAssertTrue(allModifiers.isValid)
+        XCTAssertEqual(allModifiers.label, "⌃⌥⇧⌘A")
+        XCTAssertFalse(ShortcutBinding(keyCode: 0, modifiers: 16, keyName: "A").isValid)
+        XCTAssertFalse(ShortcutBinding(keyCode: 0, modifiers: ShortcutBinding.control, keyName: "").isValid)
+        XCTAssertTrue(
+            ShortcutBinding(keyCode: 0, modifiers: ShortcutBinding.control, keyName: String(repeating: "A", count: 12))
+                .isValid)
+        XCTAssertFalse(
+            ShortcutBinding(keyCode: 0, modifiers: ShortcutBinding.control, keyName: String(repeating: "A", count: 13))
+                .isValid)
+    }
 }

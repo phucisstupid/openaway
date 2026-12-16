@@ -261,8 +261,8 @@ public struct BreakEngine: Sendable {
         currentBreakKind = .short
         phase = .preparing
         observedTime = now
-        timerDuration = TimeInterval(Self.headsUpSeconds)
-        deadline = max(occurrence.date, now.addingTimeInterval(timerDuration))
+        deadline = max(occurrence.date, now.addingTimeInterval(TimeInterval(Self.headsUpSeconds)))
+        timerDuration = deadline.timeIntervalSince(now)
         return [.headsUp]
     }
 
@@ -293,7 +293,7 @@ public struct BreakEngine: Sendable {
             if isHoldingCompletedBreak { return [] }
             let record = makeRecord(now: now, completed: false)
             // Keep the original kind, title, source and full duration for the retry.
-            snoozedDurationSeconds = Int(timerDuration)
+            snoozedDurationSeconds = Int(floor(max(0, timerDuration) + 1e-6))
             focusSnoozeSeconds = 0
             clearPause()
             phase = .focusing
@@ -357,6 +357,7 @@ public struct BreakEngine: Sendable {
         observedTime = now
         guard phase == .paused else { return [] }
         if reset {
+            if isHoldingCompletedBreak { return finishBreak(now: now) }
             let events: [EngineEvent] =
                 effectivePhase == .resting
                 ? [.breakFinished(makeRecord(now: now, completed: false))] : []
@@ -453,7 +454,8 @@ public struct BreakEngine: Sendable {
     private func makeRecord(now: Date, completed: Bool) -> BreakRecord {
         BreakRecord(
             date: now,
-            durationSeconds: Int(completed ? timerDuration : floor(max(0, timerDuration - remainingInterval) + 1e-6)),
+            durationSeconds: Int(
+                floor(max(0, completed ? timerDuration : timerDuration - remainingInterval) + 1e-6)),
             kind: currentBreakKind,
             completed: completed,
             source: currentBreakSource,

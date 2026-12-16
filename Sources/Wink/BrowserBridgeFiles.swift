@@ -112,10 +112,26 @@ struct BrowserBridgeFiles {
         try data.write(to: url, options: .atomic)
     }
 
+    static func readBoundedRegularData(at url: URL, maxBytes: Int) -> Data? {
+        guard maxBytes >= 0, maxBytes < Int.max else { return nil }
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0,
+            (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+            info.st_size >= 0,
+            info.st_size <= Int64(maxBytes)
+        else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        guard let payload = try? handle.read(upToCount: maxBytes + 1), payload.count <= maxBytes else {
+            return nil
+        }
+        return payload
+    }
+
     static func read<T: Decodable>(_ type: T.Type, at url: URL, decoder: JSONDecoder? = nil) -> T? {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? handle.close() }
-        guard let payload = try? handle.read(upToCount: 65_537), payload.count <= 65_536 else { return nil }
+        guard let payload = readBoundedRegularData(at: url, maxBytes: 65_536) else { return nil }
         return try? (decoder ?? JSONDecoder()).decode(type, from: payload)
     }
 }
@@ -379,7 +395,7 @@ final class BrowserBridge {
         lastWrite = now
     }
 
-    func activeDomain(bundleID: String, now: Date) -> String? {
+    func activeDomain(bundleID: String, now: Date, recordedEnd: Date? = nil) -> String? {
         guard let files, let browser = SupportedBrowser.allCases.first(where: { $0.bundleIdentifier == bundleID })
         else {
             return nil
@@ -415,10 +431,13 @@ final class BrowserBridge {
             }
         }
 
-        return (domainCache.reports[browser] ?? []).lazy
+        let latest = (domainCache.reports[browser] ?? []).lazy
             .filter { abs(now.timeIntervalSince($0.date)) <= 3 }
             .max { ($0.changedAt ?? $0.date) < ($1.changedAt ?? $1.date) }
-            .flatMap { BrowserDomain.normalize($0.hostname) }
+        guard let latest else { return nil }
+        // A fresh heartbeat can describe a tab opened after the idle cutoff.
+        if let recordedEnd, recordedEnd < now, (latest.changedAt ?? latest.date) > recordedEnd { return nil }
+        return BrowserDomain.normalize(latest.hostname)
     }
 
     func clearReports() {
@@ -524,6 +543,9 @@ final class BrowserBridge {
                     changedAt: now.addingTimeInterval(-1)),
                 at: activeProfile)
             guard bridge.activeDomain(bundleID: SupportedBrowser.chrome.bundleIdentifier, now: now) == "example.com",
+                bridge.activeDomain(
+                    bundleID: SupportedBrowser.chrome.bundleIdentifier, now: now,
+                    recordedEnd: now.addingTimeInterval(-2)) == nil,
                 bridge.domainCache.reports[.chromium] == nil,
                 !FileManager.default.fileExists(atPath: expiredFile.path),
                 bridge.activeDomain(bundleID: SupportedBrowser.chromium.bundleIdentifier, now: now) == "other.example",
@@ -535,6 +557,28 @@ final class BrowserBridge {
                 bridge.activeDomain(
                     bundleID: SupportedBrowser.chrome.bundleIdentifier, now: now.addingTimeInterval(4)) == nil
             else { return false }
+            // Symlinks are rejected by regular-file readers for reports, wrappers, and manifests.
+            let symlinkReport = files.directory.appendingPathComponent("symlink-report.json")
+            try FileManager.default.createSymbolicLink(at: symlinkReport, withDestinationURL: activeProfile)
+            guard BrowserBridgeFiles.read(BrowserDomainReport.self, at: symlinkReport) == nil else { return false }
+            try FileManager.default.removeItem(at: symlinkReport)
+            let symlinkWrapper = files.wrapper(for: .edge)
+            try FileManager.default.createSymbolicLink(
+                at: symlinkWrapper, withDestinationURL: files.wrapper(for: .chrome))
+            guard BrowserBridgeFiles.readBoundedRegularData(at: symlinkWrapper, maxBytes: 4_096) == nil else {
+                return false
+            }
+            try FileManager.default.removeItem(at: symlinkWrapper)
+            let edgeManifest = SupportedBrowser.edge.manifestURL(in: support)
+            try FileManager.default.createDirectory(
+                at: edgeManifest.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let chromeManifest = SupportedBrowser.chrome.manifestURL(in: support)
+            try FileManager.default.createSymbolicLink(at: edgeManifest, withDestinationURL: chromeManifest)
+            guard BrowserConnection.registrationStatus(.edge, applicationSupport: support) == .notConnected else {
+                return false
+            }
+            try FileManager.default.removeItem(at: edgeManifest)
+
             bridge.publish(preferences: preferences, tracksScreenTime: false, resting: false, now: now)
             guard !FileManager.default.fileExists(atPath: files.state.path),
                 let heartbeat = BrowserBridgeFiles.read(BrowserHostHeartbeat.self, at: files.host),

@@ -111,6 +111,11 @@ struct ExperienceView: View {
             messageDraft = model.settings.breakMessage
             longMessageDraft = model.settings.breakPresentation.longBreakMessage
         }
+        .onReceive(NotificationCenter.default.publisher(for: .winkCommitDashboardEditing)) { _ in
+            if let active = focusedMessage ?? messageFocus, model.settingsResetCount == lastResetCount {
+                saveMessage(active)
+            }
+        }
     }
 
     private var preview: some View {

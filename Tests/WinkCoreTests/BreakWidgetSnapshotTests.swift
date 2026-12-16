@@ -66,4 +66,17 @@ final class BreakWidgetSnapshotTests: XCTestCase {
         XCTAssertTrue(engine.isHoldingCompletedBreak)
         XCTAssertNil(engine.countdownDeadline)
     }
+
+    func testCorruptOrUnknownSnapshotJSONThrows() {
+        let invalidPayloads = [
+            "{}",
+            #"{"status":"unknownFuture"}"#,
+            #"{"status":"focusing","deadline":"bad"}"#,
+            #"{"status":null}"#,
+        ]
+        for payload in invalidPayloads {
+            XCTAssertThrowsError(
+                try JSONDecoder().decode(BreakWidgetSnapshot.self, from: Data(payload.utf8)), payload)
+        }
+    }
 }

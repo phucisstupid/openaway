@@ -3,6 +3,10 @@ import Carbon
 import SwiftUI
 import WinkCore
 
+extension Notification.Name {
+    static let winkCommitDashboardEditing = Notification.Name("org.wink.Wink.commitDashboardEditing")
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
     private struct StatusWidthKey: Hashable {
@@ -51,6 +55,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         width: ViewSpacing.standardDistance(along: .horizontal),
         height: ViewSpacing.standardDistance(along: .vertical))
     private var isRecordingShortcut = false
+    private var lastKnownCalendarAccess = false
     private lazy var globalShortcuts = GlobalShortcuts { [weak self] in self?.performShortcut($0) }
     private static let strictPresentationOptions: NSApplication.PresentationOptions = [
         .hideDock, .hideMenuBar, .disableProcessSwitching, .disableHideApplication,
@@ -81,6 +86,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         refreshGlobalShortcuts()
         installObservers()
         applyAppearance()
+        lastKnownCalendarAccess = CalendarPauseMonitor.hasAccess
         model.begin()
         if interactiveSmoke {
             model.selectedPage = "general"
@@ -105,6 +111,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     func applicationDidBecomeActive(_ notification: Notification) {
         model?.refreshBrowserBridge()
+        let hasCalendarAccess = CalendarPauseMonitor.hasAccess
+        let calendarAccessChanged = hasCalendarAccess != lastKnownCalendarAccess
+        lastKnownCalendarAccess = hasCalendarAccess
+        if calendarAccessChanged, model?.settings.adaptivePause.pauseForCalendar == true {
+            model?.handleMonitorChange()
+        }
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -155,11 +167,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     func endDashboardEditing() {
+        NotificationCenter.default.post(name: .winkCommitDashboardEditing, object: nil)
         dashboard?.endFieldEditing()
     }
 
     func showDashboard(page: String? = nil) {
         guard !model.engine.isStrictBreak else { return }
+        if model.isPreviewing {
+            model.closePreview()
+        }
+        if !breakWindows.isEmpty {
+            let coversAll = !NSScreen.screens.isEmpty && breakWindows.count >= NSScreen.screens.count
+            let coversDashboard =
+                dashboard.map { window in breakWindows.contains { $0.frame.intersects(window.frame) } } ?? true
+            if coversAll || coversDashboard {
+                return
+            }
+        }
         if let page { model.selectedPage = page }
         model.invalidateBrowserRegistrationCache()
         model.ensureBreakImageLoaded()
@@ -1372,6 +1396,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let sampleDisplay = NSRect(x: -1200, y: -800, width: 1000, height: 700)
         let sampleCard = NSSize(width: 234, height: 76)
         let gap = Self.windowSpacing
+        let sideBySide = [
+            NSRect(x: 0, y: 0, width: 1920, height: 1080),
+            NSRect(x: 1920, y: 0, width: 1920, height: 1080),
+        ]
+        check(
+            NSScreen.displayIndex(containing: NSPoint(x: 2500, y: 1080), in: sideBySide) == 1
+                && NSScreen.displayIndex(containing: NSPoint(x: 3840, y: 500), in: sideBySide) == 1
+                && NSScreen.displayIndex(containing: NSPoint(x: 1920, y: 500), in: sideBySide) == 1,
+            "display lookup includes outer top and right screen edges")
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: today) {
+            let shiftedYesterday = yesterday.addingTimeInterval(17 * 3600)
+            let shiftedToday = today.addingTimeInterval(3600)
+            check(
+                InsightsView.resolvedSelectedDate(shiftedYesterday, today: today, calendar: calendar) == yesterday
+                    && InsightsView.resolvedSelectedDate(shiftedToday, today: today, calendar: calendar) == today,
+                "Activity normalizes shifted selected dates to local start of day")
+        }
         check(
             Self.pointerReminderOrigin(at: NSPoint(x: -600, y: -400), size: sampleCard, in: sampleDisplay)
                 == NSPoint(x: -600 + gap.width, y: -400 - sampleCard.height - gap.height)
@@ -1433,11 +1476,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             !model.isPreviewing && model.engine.remainingSeconds == before && model.records.isEmpty,
             "long-break preview preserves the live timer and history")
         model.settings.breakPresentation = BreakPresentationSettings()
+        model.previewBreak()
+        openSettings()
+        check(
+            !model.isPreviewing && breakWindows.isEmpty && dashboard?.isVisible == true,
+            "opening settings closes an active break preview")
         model.startBreak()
         check(
             model.engine.phase == .resting && !breakWindows.isEmpty
                 && breakWindows.map(\.frame) == NSScreen.screens.map(\.frame),
             "real break covers every display")
+        model.selectedPage = "about"
+        openSettings()
+        check(
+            model.selectedPage == "about" && NSApp.keyWindow !== dashboard && !breakWindows.isEmpty,
+            "opening settings during a full-screen break preserves break focus")
+        model.selectedPage = "general"
         let activeBreakStatus = model.timerStatus()
         menuNeedsUpdate(statusMenu)
         check(

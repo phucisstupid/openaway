@@ -26,7 +26,9 @@ Transitions return events for heads-up, break start, and break end. Incomplete b
 advance the longer-break cadence. Editing the eye-break interval in settings preserves
 any active focus snooze extension above the prior interval, and shortening an interval
 during a warning retains the remaining warning countdown. Shortening an active or paused
-rest retains the elapsed rest time already spent. New profiles and Reset to Defaults use
+rest retains the elapsed rest time already spent. A held break whose countdown
+finished before a pause still counts as completed if the timer resets on resume.
+New profiles and Reset to Defaults use
 20-second eye breaks every 20 minutes. Automatic long breaks are opt-in.
 Saved long-break choices are preserved, including the original enabled default
 for preferences that predate the switch. Custom and planned breaks record their source
@@ -46,7 +48,9 @@ run loop's `.common` mode:
 - **1 Hz second-aligned countdown ticks** (with coalescing tolerance) update
   the menu bar during focus and active breaks. Between full evaluations, focus
   ticks update the countdown and check for returning input after the screen-time
-  idle cutoff. Wellness reminders and their previews keep the countdown running.
+  idle cutoff. A planned break can cross a second boundary before the regular
+  timer does. General updates at that boundary too. Wellness reminders and
+  their previews keep the countdown running.
 - **Short-interval ticks** (0.25–0.5 s) only during the five-second warning or
   three-second idle gate, and a 1.5-second idle-return check while waiting for
   input after an idle pause.
@@ -65,6 +69,10 @@ paused rest. A timed pause still wakes at its resume deadline. During focus, the
 time even when a meeting or screen lock takes priority. System and display sleep
 also count as away when idle pausing is enabled. An interrupted break resumes
 with its remaining time.
+
+Changing only image blur, break volume, or wellness volume saves the settings
+immediately. Slider movement leaves the pending activity interval and scheduled
+wake time intact.
 
 With idle pausing and restart on return enabled, the default minimum of zero
 also recognizes a natural eye break. If there has already been a full eye
@@ -110,7 +118,7 @@ to 2 hours. General also offers a timer restart.
 Snoozing extends the displayed countdown, including a plan whose warning has
 yet to appear. A manual focus pause also allows snoozing the next planned break,
 whether before or during its warning, without letting earlier pause time expire it
-on resume.
+on resume. Extending a previously snoozed break during a pause uses the same rule.
 Snoozing during a break records the time already spent as
 incomplete and retries the original type, full duration, and message after
 a fresh warning. A pause keeps a future retry and discards one whose deadline
@@ -143,6 +151,8 @@ holdover without requesting microphone or camera permission), and caches the
 current/previous foreground application (`FrontmostAppCache`) and display geometry
 (`DisplayBoundsCache`) from workspace activation, termination, display, and Space
 notifications to avoid repeated LaunchServices XPC and Quartz queries on timer ticks.
+The model receives a media update only when meeting or video activity changes
+or the meeting pause reason changes.
 On macOS 14.2 and later, a failed process listener or property read arms one
 shared two-second retry timer on the media queue. Retries refresh missing signals
 and leave healthy subscriptions in place. Recovery or teardown cancels the timer.
@@ -158,7 +168,9 @@ are ignored. Users can limit the pause to accepted events or selected calendars.
 Calendar queries run off the main actor across a cached six-hour busy window,
 register `EKEventStoreChanged`, day-change, and time-zone observers lazily only
 while Calendar pause is active, expose exact event boundary dates to the adaptive
-scheduler, and release the `EKEventStore` when disabled or stopped. When limiting pauses to accepted
+scheduler, and release the `EKEventStore` when disabled or stopped. Wink rechecks
+Calendar access after the permission prompt and when the app becomes active.
+When limiting pauses to accepted
 events, events without a resolved organizer or participant status are treated
 conservatively rather than dropped.
 
@@ -166,6 +178,9 @@ The Wink Breaks Focus filter pauses breaks for an individual macOS Focus.
 Automation can also require a Focus that explicitly enables breaks before running
 the timer. `AppModel` reloads Focus filter state on launch, activation, wake or
 unlock, periodic refreshes, and live `FocusPauseIntent.onChange` callbacks.
+Periodic Focus checks stop during a manual pause or while reminders are off.
+Wink requests a fresh value when the pause ends or reminders resume. If a
+request is already running, Wink schedules one follow-up refresh.
 Full Xcode builds embed App Intents metadata in the app bundle. A Command Line
 Tools build can use the timer without that metadata and hides the Focus section
 in Automation settings. The optional delay after an activity-based pause applies when
@@ -223,7 +238,9 @@ Focused screen time is opt-in and uses the same idle timing metadata as the time
 focus and the advance warning while recent input activity is present, and pauses
 during previews, breaks, automatic or manual pauses, and when reminders are off.
 If a sample crosses 120 seconds of inactivity, only the portion ending at that
-cutoff counts, even when the callback arrives after midnight. The first sample
+cutoff counts, even when the callback arrives after midnight. Wink checks
+browser report freshness at the time of the callback and excludes a tab
+opened after the cutoff from that interval. The first sample
 on return never fills in time spent away.
 App names and durations are collected only when explicitly enabled, with
 `FrontmostAppCache` attributing elapsed time to the outgoing app on application
@@ -234,7 +251,9 @@ on that date when the time zone changes. It reads saved snapshots in full, write
 an atomic snapshot asynchronously about once a minute (retrying synchronously on
 termination if an async flush failed), and retains 90 days. If loading an
 existing snapshot fails, ordinary saves leave the file untouched until the user
-explicitly clears history. Older unmarked buckets without time-zone metadata
+explicitly clears history. This protection includes a missing or malformed
+`days` container and an unsupported day key format. Valid days in a readable
+array survive individual corrupt entries. Older unmarked buckets without time-zone metadata
 map to the nearest UTC midnight with collisions merged, and older hourly records
 combine into day totals. App and website totals carry forward. Reset to Defaults
 preserves screen time and break records. Clear History closes the pending interval
@@ -254,7 +273,10 @@ SwiftUI's standard `ViewSpacing` for clearance from screen edges and the pointer
 break windows. Breaks and previews fill each selected display. They can target
 every display, the display under the pointer when the break starts, or a specific
 display identified by its system UUID. A disconnected display falls back to the
-active display. Overlay windows join Spaces and support native full-screen apps.
+active display. Pointer lookup checks shared display boundaries before falling
+back to inclusive outer edges. Opening settings dismisses a preview. A real
+break keeps focus if it covers the dashboard or every display. Overlay windows
+join Spaces and support native full-screen apps.
 Two distinct Escape presses within two seconds skip a regular break from a focused break
 window. In-window buttons also provide Skip and Snooze when available.
 If a break is held after its countdown, End Break confirms the completed rest
@@ -406,7 +428,8 @@ volume. Saved choices override these defaults.
 Break sounds include a master switch, independent start and finish switches, a volume adjustment,
 and a choice of system sound pairs. Each stage can instead use an imported audio
 file stored in Application Support. A missing custom file falls back to the
-selected pair. Sound previews do not affect the break timer or history.
+selected pair. Sound previews do not affect the break timer or history and
+are disabled while recording awareness silences Wink.
 Background remains a native segmented control for Blur Desktop and Image.
 The picture controls and blur slider stay visible. The picture controls enable
 when Image is selected, and the slider enables once a picture is available. The
@@ -414,7 +437,9 @@ continuous slider updates blur live and saves the selected amount. The zero
 endpoint is labeled None.
 Keyboard Shortcuts shows the break and preview Escape gestures above the global
 shortcut recorders. A recorder accepts a combination while it has focus and reports
-conflicts beside the affected action. About shows the app identity, version from
+conflicts beside the affected action. Losing window focus cancels recording
+and restores the global shortcuts. The recorder labels function keys through F20.
+About shows the app identity, version from
 the bundle, a short description, and a native link to the Wink GitHub repository.
 Activity opens with totals for the selected date, followed by a seven-day count
 of completed breaks when data is available. Selecting a day on the chart updates
@@ -449,7 +474,8 @@ Custom message editing uses a draft initialized from saved settings, committed o
 submission, focus loss, disappearance, or when previewing an actively edited
 field, and synced on external setting changes or resets so validation does not
 interfere with typing spaces.
-Closing the dashboard commits field editing and releases its SwiftUI controllers
+Closing the dashboard or quitting commits active break message and shortcut
+name drafts before the views disappear. Closing releases the SwiftUI controllers
 and content. Reopening rebuilds the views in the same native window, preserving
 its position and selected page.
 The dashboard window ends native field editing on outside clicks without
@@ -466,12 +492,13 @@ Wink writes the widget's state and absolute countdown deadline (clearing the
 deadline for statuses where `showsCountdown` is false) to one local
 JSON file when those values change. The widget and menu use the planned time
 when a planned break takes priority over the focus timer. `BreakWidgetPublisher`
-bypasses transient write retry backoff on phase transitions and resets backoff
-when stopping at termination. WidgetKit draws the countdown dynamically
-and refreshes on its timeline schedule. An elapsed timeline entry asks the user
+retries failed writes after 2, 4, 8, and 16 seconds. A new phase writes
+immediately, and quitting cancels pending retries. WidgetKit draws the countdown
+dynamically. The widget requests a refresh at the deadline or in an hour,
+whichever comes first. An elapsed timeline entry asks the user
 to open the timer until fresh state arrives. The extension is sandboxed, can read only the shared snapshot outside its
 container (bounded to 64 KB), and falls back to unavailable on unreadable or
-oversized files. The build script compiles
+oversized files, symbolic links, and nonregular files. The build script compiles
 and signs the extension for each architecture in the containing app. Widget
 gallery discovery depends on macOS registering the installed bundle.
 
@@ -489,7 +516,8 @@ timeout so a stalled shortcut terminates and never locks subsequent runs;
 `AppModel.stop()` cancels any in-flight shortcut processes via
 `BreakShortcutRunner.cancelAll()` on shutdown. A test run is available
 under Apple Shortcuts in Automation. Previews never run those automations. A held break runs
-its end automation when the user ends it.
+its end automation when the user ends it. A missing end shortcut leaves the
+result of the start shortcut visible. Activity queries flush pending time first.
 
 ## Browser integration
 
@@ -514,6 +542,9 @@ to the current foreground browser and aggregates eligible focused time per domai
 After a directory change, Wink indexes report files for all browsers in one pass,
 sharing the scan with periodic cleanup. It decodes reports only for the requested
 browser and rechecks the three-second freshness limit on every lookup.
+Closing tabs and windows are excluded from active-domain lookups. Reads of
+reports, host manifests, and wrappers are size-limited and reject symbolic
+links and nonregular files.
 It stores no URLs, paths, page titles, or page content. Website totals follow the
 same retention and confirmed history deletion as other Activity data.
 
@@ -521,7 +552,10 @@ Website blocking is separate from tracking. The extension applies native browser
 rules to new top-level navigations for the configured domains and their subdomains
 during an active real break. It leaves already-open pages alone. Preview, pause,
 skip, and end transitions clear blocking. The rules are session-scoped, and a
-missing or expired Wink heartbeat clears them. Browser connections run over
+missing or expired Wink heartbeat clears them. If the browser rejects both
+cleanup attempts after disconnect or expiry, a timer and a browser alarm retry
+with a delay that doubles from one second up to 30 seconds. A new heartbeat
+takes precedence over pending cleanup. Browser connections run over
 local native message pipes without a network service, with bounded framing
 (`BrowserNativeMessage` limits inbound reads to 4 KB and outbound frames to
 1 MB); `BrowserBridge` skips periodic bridge file writes when no browser is

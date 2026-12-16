@@ -65,4 +65,20 @@ final class BrowserPreferencesTests: XCTestCase {
         XCTAssertEqual(decoded.day(containing: midnight, calendar: calendar).total, 3)
         XCTAssertFalse(String(decoding: saved, as: UTF8.self).contains("/path"))
     }
+
+    func testDomainNormalizationEnforcesTotalLengthDotAndPunycodeBoundaries() {
+        let label62 = String(repeating: "a", count: 62)
+        let label63 = String(repeating: "b", count: 63)
+        let maxDomain = "\(label62).\(label63).\(label63).\(label62)"
+        let overDomain = "\(label63).\(label63).\(label63).\(label62)"
+        XCTAssertEqual(maxDomain.utf8.count, 253)
+        XCTAssertEqual(overDomain.utf8.count, 254)
+        XCTAssertEqual(BrowserDomain.normalize(maxDomain), maxDomain)
+        XCTAssertEqual(BrowserDomain.normalize(maxDomain + "."), maxDomain)
+        XCTAssertNil(BrowserDomain.normalize(overDomain))
+        XCTAssertNil(BrowserDomain.normalize(overDomain + "."))
+        XCTAssertNil(BrowserDomain.normalize("example.com.."))
+        XCTAssertNil(BrowserDomain.normalize(".example.com"))
+        XCTAssertEqual(BrowserDomain.normalize("XN--MNCHEN-3YA.EXAMPLE."), "xn--mnchen-3ya.example")
+    }
 }

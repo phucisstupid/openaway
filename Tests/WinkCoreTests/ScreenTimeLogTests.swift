@@ -316,4 +316,81 @@ final class ScreenTimeLogTests: XCTestCase {
             XCTAssertEqual(june16.websites, ["docs.example.org": 45])
         }
     }
+
+    func testInvalidDaysContainerOrUnsupportedFormatThrowsToPreserveDiskFile() throws {
+        let invalidPayloads = [
+            "{}",
+            #"{"days":null}"#,
+            #"{"days":"corrupt"}"#,
+            #"{"days":{}}"#,
+            #"{"dayKeyFormat":"futureV2","days":[]}"#,
+            #"{"dayKeyFormat":"","days":[]}"#,
+            #"{"dayKeyFormat":123,"days":[]}"#,
+        ]
+        for payload in invalidPayloads {
+            XCTAssertThrowsError(try JSONDecoder().decode(ScreenTimeLog.self, from: Data(payload.utf8)), payload)
+        }
+
+        let emptyCurrent = try JSONDecoder().decode(
+            ScreenTimeLog.self, from: Data(#"{"dayKeyFormat":"utcCalendarDay","days":[]}"#.utf8))
+        XCTAssertTrue(emptyCurrent.isEmpty)
+        let emptyLegacy = try JSONDecoder().decode(ScreenTimeLog.self, from: Data(#"{"days":[]}"#.utf8))
+        XCTAssertTrue(emptyLegacy.isEmpty)
+    }
+
+    func testRecordingEmptyApplicationNamePreservesSavedNameOrFallsBackToID() {
+        let start = dayDate(2026, 6, 15, hour: 9, in: calendar)
+        var log = ScreenTimeLog()
+        log.record(
+            from: start, to: start.addingTimeInterval(60),
+            application: ("org.example.Notes", "Notes"), calendar: calendar)
+        log.record(
+            from: start.addingTimeInterval(60), to: start.addingTimeInterval(90),
+            application: ("org.example.Notes", ""), calendar: calendar)
+        log.record(
+            from: start.addingTimeInterval(90), to: start.addingTimeInterval(135),
+            application: ("org.example.Unnamed", ""), calendar: calendar)
+
+        let day = log.day(containing: start, calendar: calendar)
+        XCTAssertEqual(day.applications["org.example.Notes"]?.name, "Notes")
+        XCTAssertEqual(day.applications["org.example.Notes"]?.seconds, 90)
+        XCTAssertEqual(day.applications["org.example.Unnamed"]?.name, "org.example.Unnamed")
+        XCTAssertEqual(day.applications["org.example.Unnamed"]?.seconds, 45)
+    }
+
+    func testMidnightDSTAndNonGregorianCalendarsBucketCivilDaysConsistently() throws {
+        let havana = makeCalendar(timeZone: try XCTUnwrap(TimeZone(identifier: "America/Havana")))
+        let march7Late = dayDate(2026, 3, 7, hour: 23, minute: 30, in: havana)
+        var havanaLog = ScreenTimeLog()
+        havanaLog.record(
+            from: march7Late, to: march7Late.addingTimeInterval(3_600), application: nil, calendar: havana)
+        XCTAssertEqual(havanaLog.day(containing: dayDate(2026, 3, 7, in: calendar), calendar: calendar).total, 1_800)
+        XCTAssertEqual(havanaLog.day(containing: dayDate(2026, 3, 8, in: calendar), calendar: calendar).total, 1_800)
+
+        let santiago = makeCalendar(timeZone: try XCTUnwrap(TimeZone(identifier: "America/Santiago")))
+        let apr4 = santiago.startOfDay(for: dayDate(2026, 4, 4, hour: 12, in: santiago))
+        let apr5 = santiago.startOfDay(for: dayDate(2026, 4, 5, hour: 12, in: santiago))
+        let expectedSantiagoSeconds = apr5.timeIntervalSince(apr4)
+        var santiagoLog = ScreenTimeLog()
+        santiagoLog.record(from: apr4, to: apr5, application: nil, calendar: santiago)
+        XCTAssertEqual(
+            santiagoLog.day(containing: dayDate(2026, 4, 4, in: calendar), calendar: calendar).total,
+            expectedSantiagoSeconds)
+        XCTAssertEqual(santiagoLog.day(containing: dayDate(2026, 4, 5, in: calendar), calendar: calendar).total, 0)
+
+        let nyZone = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+        let sampleStart = dayDate(2026, 6, 15, hour: 23, minute: 50, in: makeCalendar(timeZone: nyZone))
+        for identifier in [Calendar.Identifier.japanese, .hebrew, .chinese] {
+            var nonGregorian = Calendar(identifier: identifier)
+            nonGregorian.timeZone = nyZone
+            var log = ScreenTimeLog()
+            log.record(
+                from: sampleStart, to: sampleStart.addingTimeInterval(1_200), application: nil, calendar: nonGregorian)
+            XCTAssertEqual(log.day(containing: sampleStart, calendar: nonGregorian).total, 600)
+            XCTAssertEqual(
+                log.day(containing: sampleStart.addingTimeInterval(900), calendar: nonGregorian).total, 600)
+            XCTAssertEqual(log.day(containing: dayDate(2026, 6, 15, in: calendar), calendar: calendar).total, 600)
+            XCTAssertEqual(log.day(containing: dayDate(2026, 6, 16, in: calendar), calendar: calendar).total, 600)
+        }
+    }
 }

@@ -165,6 +165,7 @@ struct AutomaticPauseView: View {
                 isRequestingAccess = true
                 Task {
                     _ = await CalendarPauseMonitor.requestAccess()
+                    model.handleMonitorChange()
                     updateCalendarAccess()
                     isRequestingAccess = false
                 }
@@ -224,6 +225,7 @@ private struct BreakShortcutField: View {
     @StateObject private var resetObserver: ModelSliceObserver<Int>
     @ViewState private var draft: String
     @ViewState private var lastResetCount: Int
+    @ViewState private var wasEditing = false
     @FocusState private var editing: Bool
 
     init(model: AppModel, title: String, event: BreakShortcutEvent, name: Binding<String>) {
@@ -248,19 +250,25 @@ private struct BreakShortcutField: View {
                     .onSubmit(commit)
                     .onAppear {
                         lastResetCount = model.settingsResetCount
+                        wasEditing = false
                         draft = name
                     }
                     .onChange(of: name) { if !editing { draft = $0 } }
                     .onChange(of: editing) { focused in
                         if !focused, model.settingsResetCount == lastResetCount { commit() }
+                        wasEditing = focused
                     }
                     .onChange(of: resetCount) { count in
                         lastResetCount = count
+                        wasEditing = false
                         editing = false
                         draft = name
                     }
                     .onDisappear {
-                        if editing, model.settingsResetCount == lastResetCount { commit() }
+                        if wasEditing || editing, model.settingsResetCount == lastResetCount { commit() }
+                    }
+                    .onReceive(NotificationCenter.default.publisher(for: .winkCommitDashboardEditing)) { _ in
+                        if wasEditing || editing, model.settingsResetCount == lastResetCount { commit() }
                     }
                 Button("Run") {
                     commit()

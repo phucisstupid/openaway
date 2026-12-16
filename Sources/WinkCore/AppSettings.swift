@@ -14,7 +14,8 @@ public struct LossyArray<Element: Decodable>: Decodable {
         var container = try decoder.unkeyedContainer()
         var decoded: [Element] = []
         while !container.isAtEnd {
-            if let item = try? container.decode(LossyBox<Element>.self), let value = item.value {
+            guard let item = try? container.decode(LossyBox<Element>.self) else { break }
+            if let value = item.value {
                 decoded.append(value)
             }
         }
@@ -38,10 +39,10 @@ public struct LossyPairDictionary<Key: Hashable & Decodable, Value: Decodable>: 
         var container = try decoder.unkeyedContainer()
         var decoded: [Key: Value] = [:]
         while !container.isAtEnd {
-            let keyBox = try? container.decode(LossyBox<Key>.self)
-            guard !container.isAtEnd else { break }
-            let valueBox = try? container.decode(LossyBox<Value>.self)
-            if let key = keyBox?.value, let value = valueBox?.value {
+            guard let keyBox = try? container.decode(LossyBox<Key>.self), !container.isAtEnd,
+                let valueBox = try? container.decode(LossyBox<Value>.self)
+            else { break }
+            if let key = keyBox.value, let value = valueBox.value {
                 decoded[key] = value
             }
         }
@@ -177,7 +178,12 @@ public struct AppSettings: Codable, Equatable, Sendable {
         breakDurationSeconds =
             (try? values.decodeIfPresent(Int.self, forKey: .breakDurationSeconds)) ?? breakDurationSeconds
         // Settings saved before this key existed used the original enabled default.
-        longBreakEnabled = (try? values.decodeIfPresent(Bool.self, forKey: .longBreakEnabled)) ?? true
+        if values.contains(.longBreakEnabled) {
+            longBreakEnabled =
+                (try? values.decodeIfPresent(Bool.self, forKey: .longBreakEnabled)) ?? longBreakEnabled
+        } else {
+            longBreakEnabled = true
+        }
         longBreakEvery = (try? values.decodeIfPresent(Int.self, forKey: .longBreakEvery)) ?? longBreakEvery
         longBreakDurationMinutes =
             (try? values.decodeIfPresent(Int.self, forKey: .longBreakDurationMinutes)) ?? longBreakDurationMinutes

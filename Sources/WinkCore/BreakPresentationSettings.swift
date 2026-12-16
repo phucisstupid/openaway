@@ -74,7 +74,7 @@ public struct BreakSoundSettings: Codable, Equatable, Sendable {
     public init() {}
 
     mutating func normalize() {
-        volume = volume.isFinite ? min(max(volume, 0), 1) : 1
+        volume = volume.isFinite ? min(max(volume, 0), 1) : 0.5
     }
 
     private enum CodingKeys: String, CodingKey {

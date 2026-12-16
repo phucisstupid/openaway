@@ -100,9 +100,7 @@ enum BrowserConnection {
     }
 
     private static func wrapperExecutable(at wrapper: URL, browser: SupportedBrowser) -> String? {
-        guard let handle = try? FileHandle(forReadingFrom: wrapper) else { return nil }
-        defer { try? handle.close() }
-        guard let data = try? handle.read(upToCount: 4_097), data.count <= 4_096,
+        guard let data = BrowserBridgeFiles.readBoundedRegularData(at: wrapper, maxBytes: 4_096),
             let text = String(data: data, encoding: .utf8)
         else { return nil }
         let suffix = " --browser-bridge \(browser.rawValue)"

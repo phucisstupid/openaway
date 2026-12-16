@@ -114,14 +114,15 @@ private actor CalendarPauseData {
         let predicate = store.predicateForEvents(withStart: now, end: end, calendars: nil)
         let times: [CalendarBusyTime] = store.events(matching: predicate).compactMap { event in
             guard !event.isAllDay, event.availability != .free, event.status != .canceled,
-                let start = event.startDate, let eventEnd = event.endDate, eventEnd > start
+                let start = event.startDate, let eventEnd = event.endDate, eventEnd > start,
+                let calendarID = event.calendar?.calendarIdentifier
             else { return nil }
             let response = event.attendees?.first(where: \.isCurrentUser)?.participantStatus
             guard response != .declined else { return nil }
             let accepted = CalendarPauseMonitor.isAcceptedEvent(
                 organizerIsCurrentUser: event.organizer?.isCurrentUser, currentUserStatus: response)
             return CalendarBusyTime(
-                start: start, end: eventEnd, calendarID: event.calendar.calendarIdentifier, accepted: accepted)
+                start: start, end: eventEnd, calendarID: calendarID, accepted: accepted)
         }
         return (times, end)
     }

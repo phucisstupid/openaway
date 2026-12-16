@@ -128,7 +128,7 @@ private final class InsightsStore: ObservableObject {
         let calendar = Calendar.current
         let key = makeKey(model: model, selectedDate: selectedDate, cachedToday: nil, dayEnd: nil, lastKey: nil)
         let today = key.today
-        let date = min(selectedDate ?? today, today)
+        let date = InsightsView.resolvedSelectedDate(selectedDate, today: today, calendar: calendar)
         let day = model.screenTime.log.day(containing: date, calendar: calendar)
         let week: [DailyBreaks] = (0..<7).reversed().compactMap { offset in
             calendar.date(byAdding: .day, value: -offset, to: today).map {
@@ -167,6 +167,10 @@ struct InsightsView: View {
     init(model: AppModel) {
         self.model = model
         _store = StateObject(wrappedValue: InsightsStore(model: model))
+    }
+
+    static func resolvedSelectedDate(_ selectedDate: Date?, today: Date, calendar: Calendar) -> Date {
+        min(selectedDate.map { calendar.startOfDay(for: $0) } ?? today, today)
     }
 
     var body: some View {

@@ -91,6 +91,7 @@ final class AppModel: ObservableObject {
     private let focusFilterAvailable = FocusPauseIntent.isPackaged
     private var focusReloadTask: Task<Void, Never>?
     private var focusReloadGeneration = 0
+    private var pendingForcedFocusReload = false
     private var displayConfigurationObserver: DisplayConfigurationObserver?
     private var lastFocusReloadAt = Date.distantPast
     private var adaptivePauseActive = false
@@ -138,6 +139,7 @@ final class AppModel: ObservableObject {
     private var nextMidnight = Date.distantPast
     private var activityCalendar = Calendar.current
     private var activityDay = Date.distantPast
+    private var lastPublishedPlannedSecond: Int?
     private var plannedBreakCacheGeneration = 0
     private var plannedBreakCache: PlannedBreakCache?
     private var manualPauseReasonCache: (until: Date, day: Date, calendar: Calendar, text: String)?
@@ -236,6 +238,7 @@ final class AppModel: ObservableObject {
             flushPreTransitionElapsed(now: now)
         }
         focusReloadGeneration += 1
+        pendingForcedFocusReload = false
         focusReloadTask?.cancel()
         focusReloadTask = nil
         if persists && focusFilterAvailable {
@@ -253,6 +256,7 @@ final class AppModel: ObservableObject {
         isSchedulerRunning = false
         scheduledWakeDate = nil
         fullWakeDate = nil
+        lastPublishedPlannedSecond = nil
         screenTime.save(now: now)
         browserBridge.stop()
     }
@@ -481,8 +485,8 @@ final class AppModel: ObservableObject {
         let upcoming =
             engine.phase == .focusing || engine.phase == .paused
             ? nextPlannedBreak(now: now, calendar: calendar) : nil
-        if engine.phase == .paused, upcoming != nil {
-            // Time spent paused before snoozing must not expire the targeted plan on resume.
+        if engine.phase == .paused, upcoming != nil || engine.snoozedDurationSeconds != nil {
+            // Time spent paused before snoozing must not expire the targeted plan or retry on resume.
             focusPausedAt = now
         }
         let used = snoozesForCurrentBreak
@@ -587,6 +591,7 @@ final class AppModel: ObservableObject {
         manuallyPaused = false
         manualPauseUntil = nil
         manualPauseReasonCache = nil
+        reloadFocusFilter(now: now, force: true)
         synchronizePause(now: now, previousPulse: previousPulse)
         refreshPresentation(now: now)
     }
@@ -599,10 +604,12 @@ final class AppModel: ObservableObject {
         if isSchedulerRunning { flushPreTransitionElapsed(now: now) }
         isStopped = stopped
         if persists { defaults.set(isStopped, forKey: "remindersStopped.v1") }
-        if !isStopped && settings.adaptivePause.pauseForDisplayMirroring {
-            refreshDisplayMirroring()
-        }
-        if isStopped {
+        if !isStopped {
+            if settings.adaptivePause.pauseForDisplayMirroring {
+                refreshDisplayMirroring()
+            }
+            reloadFocusFilter(now: now, force: true)
+        } else {
             manuallyPaused = false
             manualPauseUntil = nil
             manualPauseReasonCache = nil
@@ -1010,13 +1017,13 @@ final class AppModel: ObservableObject {
     }
 
     private func sampleScreenTime(
-        now: Date, elapsed: TimeInterval, tracking: Bool, perApp: Bool, browser: BrowserBridge?,
-        calendar: Calendar, appOverride: (bundleID: String, name: String)? = nil,
+        now: Date, recordedEnd: Date? = nil, elapsed: TimeInterval, tracking: Bool, perApp: Bool,
+        browser: BrowserBridge?, calendar: Calendar, appOverride: (bundleID: String, name: String)? = nil,
         respectNilOverride: Bool = false
     ) {
         screenTime.sample(
-            now: now, elapsed: elapsed, tracking: tracking, perApp: perApp, browser: browser, calendar: calendar,
-            appOverride: appOverride, respectNilOverride: respectNilOverride)
+            now: now, recordedEnd: recordedEnd, elapsed: elapsed, tracking: tracking, perApp: perApp,
+            browser: browser, calendar: calendar, appOverride: appOverride, respectNilOverride: respectNilOverride)
     }
 
     private func flushPreTransitionElapsed(
@@ -1052,7 +1059,8 @@ final class AppModel: ObservableObject {
 
         if persists && (settingsToUse.recordScreenTime || dayChanged) {
             sampleScreenTime(
-                now: trackedEnd,
+                now: now,
+                recordedEnd: trackedEnd,
                 elapsed: trackedElapsed,
                 tracking: trackedElapsed > 0,
                 perApp: settingsToUse.recordAppUsage,
@@ -1111,18 +1119,13 @@ final class AppModel: ObservableObject {
                     now: now, allowAutomaticBreak: idle.isFinite && idle >= 3 && !isPreviewing && !isReminderPreview,
                     deferRegularBreak: plan != nil)
             }
-            if updated.remainingSeconds != engine.remainingSeconds || updated.phase != engine.phase || !events.isEmpty {
-                engine = updated
-            } else if let plan, updated.phase == .focusing, updated.remainingSeconds == 0,
-                ceil(plan.date.timeIntervalSince(now)) != ceil(plan.date.timeIntervalSince(previousPulse))
-            {
-                // General still counts down to the plan after the ordinary timer reaches zero.
-                objectWillChange.send()
-            }
+            publishCountdown(updated, plan: plan, now: now, hasEvents: !events.isEmpty)
             consume(events, now: now, idle: idle)
             if wasResting && !engine.hasActiveBreak && engine.phase != .paused {
                 synchronizePause(now: now, inputIdleSeconds: idle, previousPulse: previousPulse)
             }
+        } else {
+            lastPublishedPlannedSecond = nil
         }
         resumePlannedFloor = nil
         resetElapsedAnchor(now: now)
@@ -1148,6 +1151,22 @@ final class AppModel: ObservableObject {
         refreshPresentation(now: now, idle: idle)
     }
 
+    private func publishCountdown(
+        _ updated: BreakEngine, plan: PlannedBreakOccurrence?, now: Date, hasEvents: Bool = false
+    ) {
+        // A scheduled break can cross a second boundary between regular countdown ticks.
+        let planSeconds =
+            updated.phase == .focusing && updated.plannedBreak == nil
+            ? plan.map { max(0, Int(ceil($0.date.timeIntervalSince(now)))) } : nil
+        let planChanged = planSeconds != lastPublishedPlannedSecond
+        lastPublishedPlannedSecond = planSeconds
+        if hasEvents || updated.phase != engine.phase || updated.remainingSeconds != engine.remainingSeconds {
+            engine = updated
+        } else if planChanged {
+            objectWillChange.send()
+        }
+    }
+
     private var canTickFocusCountdown: Bool {
         engine.phase == .focusing && !isPreviewing
     }
@@ -1171,18 +1190,15 @@ final class AppModel: ObservableObject {
             lastObservedIdle = idle
         }
         var updated = engine
-        let previousSeconds = updated.remainingSeconds
-        let plan = updated.settings.plannedBreaks.isEmpty ? nil : nextPlannedBreak(now: now, calendar: calendar)
+        let plan =
+            updated.plannedBreak == nil && !updated.settings.plannedBreaks.isEmpty
+            ? nextPlannedBreak(now: now, calendar: calendar) : nil
         let events = updated.tick(now: now, allowAutomaticBreak: false, deferRegularBreak: plan != nil)
         if !events.isEmpty || updated.phase != .focusing {
             pulse(now: now)
             return
         }
-        if updated.remainingSeconds != previousSeconds {
-            engine = updated
-        } else if updated.remainingSeconds == 0, plan != nil {
-            objectWillChange.send()
-        }
+        publishCountdown(updated, plan: plan, now: now)
         if let coordinator {
             coordinator.updateStatusItem(
                 timerStatus(at: now),
@@ -1224,6 +1240,12 @@ final class AppModel: ObservableObject {
 
     func nextWorkScheduleTransition(after date: Date, calendar: Calendar) -> Date? {
         settings.workSchedule.nextTransitionDate(after: date, calendar: calendar)
+    }
+
+    private var shouldPollFocusFilter: Bool {
+        !isManuallyPaused && !isStopped
+            && (settings.adaptivePause.requiresFocusToRun || FocusPauseIntent.pausesCurrentFocus
+                || FocusPauseIntent.enablesCurrentFocus)
     }
 
     private func computeFullWake(
@@ -1369,10 +1391,7 @@ final class AppModel: ObservableObject {
                 cap(now.addingTimeInterval(min(60.0, max(1.0, 120.0 - curIdle))), tight: false)
             }
         }
-        if persists && focusFilterAvailable
-            && (settings.adaptivePause.requiresFocusToRun || FocusPauseIntent.pausesCurrentFocus
-                || FocusPauseIntent.enablesCurrentFocus)
-        {
+        if persists && focusFilterAvailable && shouldPollFocusFilter {
             cap(max(now.addingTimeInterval(1.0), lastFocusReloadAt.addingTimeInterval(15.0)), tight: false)
         }
         if let monitorWake = nextActivityMonitorWake(now: now) {
@@ -1550,6 +1569,7 @@ final class AppModel: ObservableObject {
             manuallyPaused = false
             manualPauseUntil = nil
             manualPauseReasonCache = nil
+            reloadFocusFilter(now: now, force: true)
         } else {
             expiredManualUntil = nil
         }
@@ -1770,8 +1790,8 @@ final class AppModel: ObservableObject {
 
     func runBreakShortcut(_ event: BreakShortcutEvent) {
         let name = event == .started ? settings.breakStartShortcut : settings.breakEndShortcut
-        breakShortcutResult = nil
         guard !name.isEmpty else { return }
+        breakShortcutResult = nil
         breakShortcutRunner.run(name, event: event) { [weak self] result in self?.breakShortcutResult = result }
     }
 
@@ -2211,8 +2231,20 @@ final class AppModel: ObservableObject {
         retry.snooze(seconds: 300, now: now.addingTimeInterval(1))
         retry.pulse(now: now.addingTimeInterval(121), inputIdleSeconds: 120)
         retry.pulse(now: now.addingTimeInterval(130), inputIdleSeconds: 0)
-        return retry.engine.phase == .focusing && retry.engine.remainingSeconds == 180
-            && retry.engine.nextBreakDurationSeconds == 90 && retry.timerStatus().title == "Custom break"
+        guard retry.engine.phase == .focusing, retry.engine.remainingSeconds == 180,
+            retry.engine.nextBreakDurationSeconds == 90, retry.timerStatus().title == "Custom break"
+        else { return false }
+
+        // A second snooze during a long pause keeps the custom break on resume.
+        let pausedRetry = workflowModel(start: now) { $0.idlePauseEnabled = false }
+        pausedRetry.startCustomBreak(durationSeconds: 90, message: "Stretch")
+        pausedRetry.snooze(seconds: 300, now: now.addingTimeInterval(1))
+        pausedRetry.pause(minutes: nil, now: now.addingTimeInterval(1))
+        let resnoozedAt = now.addingTimeInterval(602)
+        pausedRetry.snooze(seconds: 300, now: resnoozedAt)
+        pausedRetry.resume(now: resnoozedAt)
+        return pausedRetry.engine.phase == .focusing && pausedRetry.engine.remainingSeconds == 600
+            && pausedRetry.engine.nextBreakDurationSeconds == 90
     }
 
     private static func workHoursAndGraceSmokeCheck() -> Bool {
@@ -3090,6 +3122,12 @@ final class AppModel: ObservableObject {
         model.settings.breakTheme = "blur"
         model.settings.breakMessage = "Custom message"
         model.settings.excludedBundleIDs = ["org.example.Focus"]
+        model.settings.breakStartShortcut = "Start Break"
+        model.settings.breakEndShortcut = ""
+        model.breakShortcutResult = "Couldn’t run Start Break."
+        // Finishing a break with no end shortcut configured must preserve the start shortcut result.
+        model.runBreakShortcut(.finished)
+        guard model.breakShortcutResult == "Couldn’t run Start Break." else { return false }
         model.startBreak()
         model.skipBreak()
         let history = model.records
@@ -3210,11 +3248,12 @@ final class AppModel: ObservableObject {
 
     private func reloadFocusFilter(now: Date = Date(), force: Bool = false) {
         guard persists, focusFilterAvailable, isSchedulerRunning else { return }
-        let monitoringFocus =
-            settings.adaptivePause.requiresFocusToRun || FocusPauseIntent.pausesCurrentFocus
-            || FocusPauseIntent.enablesCurrentFocus
-        guard force || (monitoringFocus && abs(now.timeIntervalSince(lastFocusReloadAt)) >= 15) else { return }
-        guard focusReloadTask == nil else { return }
+        guard force || (shouldPollFocusFilter && abs(now.timeIntervalSince(lastFocusReloadAt)) >= 15) else { return }
+        if focusReloadTask != nil {
+            if force { pendingForcedFocusReload = true }
+            return
+        }
+        pendingForcedFocusReload = false
         focusReloadGeneration += 1
         let generation = focusReloadGeneration
         lastFocusReloadAt = now
@@ -3222,8 +3261,15 @@ final class AppModel: ObservableObject {
             let changed = await FocusPauseIntent.reloadCurrent()
             guard !Task.isCancelled, let self, self.focusReloadGeneration == generation else { return }
             self.focusReloadTask = nil
-            guard self.isSchedulerRunning, changed else { return }
-            self.handleFocusFilterChanged()
+            let rerunForced = self.pendingForcedFocusReload
+            self.pendingForcedFocusReload = false
+            guard self.isSchedulerRunning else { return }
+            if changed {
+                self.handleFocusFilterChanged()
+            }
+            if rerunForced {
+                self.reloadFocusFilter(now: self.nowProvider(), force: true)
+            }
         }
     }
 
@@ -3280,20 +3326,41 @@ final class AppModel: ObservableObject {
         rescheduleTimer(now: now, idle: idle)
     }
 
+    private static func onlySlidersChanged(from previous: AppSettings, to updated: AppSettings) -> Bool {
+        var projected = previous
+        projected.breakImageBlurRadius = updated.breakImageBlurRadius
+        projected.breakSounds.volume = updated.breakSounds.volume
+        projected.wellnessPresentation.volume = updated.wellnessPresentation.volume
+        return projected == updated
+    }
+
+    private func persistSettings() {
+        if persists, let data = try? Self.encoder.encode(settings) { defaults.set(data, forKey: "settings.v1") }
+    }
+
     private func settingsDidChange(oldValue: AppSettings) {
         guard !synchronizingSettings else { return }
+        var normalized = settings
+        normalized.normalize()
+        let slidersOnly = Self.onlySlidersChanged(from: oldValue, to: normalized)
         let now = nowProvider()
         let previousPulse = lastPulseAt
-        // Flush pending elapsed time under the pre-transition settings before applying changes.
-        if isSchedulerRunning {
+        if isSchedulerRunning && !slidersOnly {
             flushPreTransitionElapsed(now: now, settings: oldValue)
         }
         synchronizingSettings = true
-        settings.normalize()
+        if normalized != settings { settings = normalized }
         settingsRevision &+= 1
+        // Continuous blur and volume edits do not change scheduling or activity attribution.
+        if slidersOnly {
+            persistSettings()
+            synchronizingSettings = false
+            return
+        }
         if oldValue.plannedBreaks != settings.plannedBreaks {
             plannedBreakCacheGeneration += 1
             plannedBreakCache = nil
+            lastPublishedPlannedSecond = nil
         }
         if oldValue.recordScreenTime != settings.recordScreenTime {
             if settings.recordScreenTime {
@@ -3348,7 +3415,7 @@ final class AppModel: ObservableObject {
             customWellnessElapsed = customWellnessElapsed.filter { entry in unchanged.contains { $0.id == entry.key } }
         }
         if oldValue.launchAtLogin != settings.launchAtLogin && persists { updateLoginItem() }
-        if persists, let data = try? Self.encoder.encode(settings) { defaults.set(data, forKey: "settings.v1") }
+        persistSettings()
         synchronizingSettings = false
         if oldValue.appearance != settings.appearance { coordinator?.applyAppearance() }
         if oldValue.globalShortcuts != settings.globalShortcuts { coordinator?.refreshGlobalShortcuts() }
@@ -3467,6 +3534,23 @@ final class AppModel: ObservableObject {
         model.pause(minutes: nil)
         guard model.pulseTimer == nil, model.scheduledWakeDate == nil else { return false }
 
+        // Focus polling stays disabled during indefinite manual pause and resumes when unpaused.
+        let focusModel = workflowModel(start: now) {
+            $0.idlePauseEnabled = false
+            $0.adaptivePause.requiresFocusToRun = true
+        }
+        guard focusModel.shouldPollFocusFilter else { return false }
+        focusModel.pause(minutes: nil, now: now)
+        guard !focusModel.shouldPollFocusFilter,
+            focusModel.computeFullWake(now: now, idle: 0).date == nil
+        else { return false }
+        focusModel.resume(now: now.addingTimeInterval(1))
+        guard focusModel.shouldPollFocusFilter else { return false }
+        focusModel.setRemindersEnabled(false)
+        guard !focusModel.shouldPollFocusFilter else { return false }
+        focusModel.setRemindersEnabled(true)
+        guard focusModel.shouldPollFocusFilter else { return false }
+
         // Preview reminder while paused -> arms exact 1.5s expiry wake.
         model.previewReminder(.blink)
         guard model.pulseTimer != nil, let previewWake = model.scheduledWakeDate,
@@ -3529,6 +3613,28 @@ final class AppModel: ObservableObject {
         guard let overlapDate = overlapWake.date, overlapDate.timeIntervalSince(overlapAt) > 150 else {
             return false
         }
+
+        // Prioritized planned break with sub-second offset notifies SwiftUI when its displayed second decrements.
+        let offsetStart = noon.addingTimeInterval(-1200.4)
+        var planClock = noon.addingTimeInterval(-600.2)
+        let offsetPlanModel = AppModel(
+            persists: false, inputIdleSecondsProvider: { 0 }, adaptivePauseReasonProvider: { nil },
+            nowProvider: { planClock }, eagerBreakImage: false)
+        configureWorkflowModel(offsetPlanModel, start: offsetStart, plans: [lunch]) {
+            $0.idlePauseEnabled = false
+        }
+        offsetPlanModel.begin()
+        defer { offsetPlanModel.stop() }
+        var planUpdates = 0
+        let planSubscription = offsetPlanModel.objectWillChange.sink { planUpdates += 1 }
+        defer { planSubscription.cancel() }
+        let beforeFocusSeconds = offsetPlanModel.engine.remainingSeconds
+        planClock = noon.addingTimeInterval(-599.95)
+        offsetPlanModel.fastCountdownTick(now: planClock)
+        guard offsetPlanModel.engine.remainingSeconds == beforeFocusSeconds, planUpdates == 1 else { return false }
+        planClock = noon.addingTimeInterval(-599.75)
+        offsetPlanModel.fastCountdownTick(now: planClock)
+        guard planUpdates == 1 else { return false }
 
         // Natural eye break stores the shorter breakDurationSeconds threshold for idleReturnTick.
         var naturalIdle: TimeInterval = 25
@@ -4095,6 +4201,61 @@ final class AppModel: ObservableObject {
         guard model.settings.breakIntervalMinutes == 180, model.settingsRevision > revisionBeforeClamp else {
             return false
         }
+
+        // 11. Late sample straddling 120s idle cutoff still attributes website using actual now.
+        let domainNow = base.addingTimeInterval(4350)
+        let browserFiles = BrowserBridgeFiles(dataDirectory: directory)
+        model.settings.browser.tracksDomains = true
+        syntheticNow = domainNow.addingTimeInterval(-10)
+        syntheticIdle = 115
+        model.clearHistory()
+        model.engine = BreakEngine(settings: model.settings, now: syntheticNow)
+        model.begin()
+        let report = browserFiles.report(for: .chrome, connection: UUID())
+        guard (try? browserFiles.prepare()) != nil,
+            (try? BrowserBridgeFiles.write(
+                BrowserDomainReport(date: domainNow, hostname: "example.com", changedAt: syntheticNow),
+                at: report)) != nil,
+            (try? FileManager.default.setAttributes([.modificationDate: domainNow], ofItemAtPath: report.path)) != nil
+        else { return false }
+        syntheticNow = domainNow
+        syntheticIdle = 125
+        syntheticUptime += 10
+        model.flushPreTransitionElapsed(
+            now: domainNow, idle: 125,
+            appOverride: (SupportedBrowser.chrome.bundleIdentifier, "Google Chrome"))
+        model.stop()
+        let websiteSeconds = model.screenTime.log.day(containing: domainNow, calendar: calendar).websites["example.com"]
+        guard model.wasIdleBeyondScreenTime, abs((websiteSeconds ?? 0) - 5) < 0.01 else { return false }
+        model.settings.browser.tracksDomains = false
+
+        // 12. Slider edits persist immediately and leave the pending focus interval intact.
+        syntheticNow = base.addingTimeInterval(4400)
+        syntheticIdle = 0
+        model.clearHistory()
+        model.engine = BreakEngine(settings: model.settings, now: syntheticNow)
+        model.begin()
+        let anchorBeforeSlider = model.lastPulseAt
+        let screenTimeRevBeforeSlider = model.screenTime.revision
+        let settingsRevBeforeSlider = model.settingsRevision
+        syntheticNow = syntheticNow.addingTimeInterval(15)
+        syntheticUptime += 15
+        model.settings.breakImageBlurRadius = 25
+        model.settings.breakSounds.volume = 0.75
+        model.settings.wellnessPresentation.volume = 0.25
+        let reloadedDefaults = AppModel(defaults: defaults, persists: true, breakImageDirectory: directory)
+        guard model.lastPulseAt == anchorBeforeSlider,
+            model.screenTime.revision == screenTimeRevBeforeSlider,
+            model.settingsRevision > settingsRevBeforeSlider,
+            reloadedDefaults.settings.breakImageBlurRadius == 25,
+            reloadedDefaults.settings.breakSounds.volume == 0.75,
+            reloadedDefaults.settings.wellnessPresentation.volume == 0.25
+        else {
+            model.stop()
+            return false
+        }
+        model.stop()
+        guard abs(todayScreenTime() - 15) < 0.01 else { return false }
 
         // A late wake after midnight must keep the eligible prefix on the previous day.
         let midnight = calendar.startOfDay(for: base)

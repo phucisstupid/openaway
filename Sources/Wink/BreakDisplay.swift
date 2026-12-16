@@ -14,6 +14,15 @@ extension NSScreen {
 
     static func display(containing point: NSPoint) -> NSScreen? {
         let displays = screens
-        return displays.first { $0.frame.contains(point) } ?? main ?? displays.first
+        return displayIndex(containing: point, in: displays.map(\.frame)).map { displays[$0] }
+            ?? main ?? displays.first
+    }
+
+    static func displayIndex(containing point: NSPoint, in frames: [NSRect]) -> Int? {
+        frames.firstIndex { $0.contains(point) }
+            ?? frames.firstIndex {
+                point.x >= $0.minX && point.x <= $0.maxX
+                    && point.y >= $0.minY && point.y <= $0.maxY
+            }
     }
 }

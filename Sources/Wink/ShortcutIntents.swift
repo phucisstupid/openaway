@@ -174,8 +174,9 @@ public struct GetWinkActivityIntent: AppIntent {
 
     @MainActor
     public func perform() async throws -> some IntentResult & ReturnsValue<String> {
+        model.refreshForUI()
         let day = date ?? Date()
-        let logged = model.screenTime.log.day(containing: day, calendar: .current)
+        let logged = model.screenTime.log.day(containing: day, calendar: model.currentCalendar)
         let completed = model.completedCount(on: day)
         let skipped = model.skippedCount(on: day)
         let value =

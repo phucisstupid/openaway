@@ -85,23 +85,27 @@ final class BreakScheduleTests: XCTestCase {
         XCTAssertEqual(occurrence.map { calendar.component(.minute, from: $0.date) }, 30)
     }
 
-    func testFallBackDSTSchedulesFirstPassOncePerDay() {
-        var calendar = calendar
-        calendar.timeZone = TimeZone(identifier: "America/New_York")!
-        let start = calendar.date(from: DateComponents(year: 2026, month: 11, day: 1, hour: 0))!
+    func testFallBackDSTSchedulesFirstPassOncePerDay() throws {
+        var nyCalendar = calendar
+        let nyZone = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+        nyCalendar.timeZone = nyZone
+        let start = try XCTUnwrap(nyCalendar.date(from: DateComponents(year: 2026, month: 11, day: 1, hour: 0)))
         var plan = PlannedBreak()
         plan.days = [.sunday]
         plan.startMinute = 90
-        let first = BreakPlanner.next(
-            in: [plan], from: start, through: start.addingTimeInterval(12 * 3600), calendar: calendar)
-        XCTAssertEqual(
-            first?.date, calendar.date(from: DateComponents(year: 2026, month: 11, day: 1, hour: 1, minute: 30)))
-        if let first {
-            let repeated = BreakPlanner.next(
-                in: [plan], from: first.date.addingTimeInterval(60), through: start.addingTimeInterval(12 * 3600),
-                calendar: calendar, handled: [plan.id: first.date])
-            XCTAssertNil(repeated)
-        }
+        let first = try XCTUnwrap(
+            BreakPlanner.next(
+                in: [plan], from: start, through: start.addingTimeInterval(12 * 3600), calendar: nyCalendar))
+        // 2026-11-01 01:30 EDT (first pass) is 05:30 UTC; 01:30 EST (second pass) is 06:30 UTC.
+        let expectedFirstPass = try XCTUnwrap(
+            calendar.date(from: DateComponents(year: 2026, month: 11, day: 1, hour: 5, minute: 30)))
+        XCTAssertEqual(first.date, expectedFirstPass)
+        XCTAssertTrue(nyZone.isDaylightSavingTime(for: first.date))
+        XCTAssertEqual(nyZone.secondsFromGMT(for: first.date), -4 * 3600)
+        let repeated = BreakPlanner.next(
+            in: [plan], from: first.date.addingTimeInterval(60), through: start.addingTimeInterval(12 * 3600),
+            calendar: nyCalendar, handled: [plan.id: first.date])
+        XCTAssertNil(repeated)
     }
 
     func testScheduleTypesDecodePartialAndOutOfBoundsJSON() throws {
@@ -524,5 +528,73 @@ final class BreakScheduleTests: XCTestCase {
 
         mondayEarly.isEnabled = false
         XCTAssertNil(BreakPlanner.next(in: [mondayEarly], from: from, through: through, calendar: havana))
+    }
+
+    func testBreakPlannerSupportsNonGregorianCalendarsEmptyDaysAndReversedRange() throws {
+        var noDays = PlannedBreak()
+        noDays.days = []
+        let from = try XCTUnwrap(calendar.date(from: DateComponents(year: 2025, month: 8, day: 5, hour: 0)))
+        let through = try XCTUnwrap(
+            calendar.date(from: DateComponents(year: 2025, month: 8, day: 5, hour: 23, minute: 59)))
+        XCTAssertNil(
+            BreakPlanner.next(
+                in: [noDays], from: from, through: from.addingTimeInterval(400 * 86_400), calendar: calendar))
+
+        var dailyNoon = PlannedBreak()
+        dailyNoon.days = Set(ScheduleDay.allCases)
+        dailyNoon.startMinute = 12 * 60
+        XCTAssertNil(BreakPlanner.next(in: [dailyNoon], from: through, through: from, calendar: calendar))
+
+        // 2025-08-05 falls in the Chinese leap 6th month, verifying leap-month preservation across calendars.
+        let expectedNoon = try XCTUnwrap(calendar.date(from: DateComponents(year: 2025, month: 8, day: 5, hour: 12)))
+        for identifier in [Calendar.Identifier.hebrew, .japanese, .islamicCivil, .chinese] {
+            var nonGregorian = Calendar(identifier: identifier)
+            nonGregorian.timeZone = calendar.timeZone
+            let occurrence = try XCTUnwrap(
+                BreakPlanner.next(in: [dailyNoon], from: from, through: through, calendar: nonGregorian))
+            XCTAssertEqual(occurrence.date, expectedNoon)
+        }
+    }
+
+    func testWorkScheduleNextTransitionDateHandlesMidnightAndLateEveningFallBack() throws {
+        // America/Havana falls back at midnight: 2024-11-03 01:00-04:00 -> 00:00-05:00 (2024-11-03T05:00:00Z).
+        var havana = calendar
+        havana.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Havana"))
+        let havanaFallBack = try XCTUnwrap(
+            calendar.date(from: DateComponents(year: 2024, month: 11, day: 3, hour: 5)))
+        var havanaSchedule = WorkSchedule()
+        havanaSchedule.isEnabled = true
+        havanaSchedule.days = [.sunday]
+        havanaSchedule.sharedHours = WorkHours(startMinute: 30, endMinute: 120)
+        XCTAssertEqual(
+            havanaSchedule.nextTransitionDate(after: havanaFallBack.addingTimeInterval(-15 * 60), calendar: havana),
+            havanaFallBack)
+        XCTAssertEqual(
+            havanaSchedule.nextTransitionDate(after: havanaFallBack, calendar: havana),
+            havanaFallBack.addingTimeInterval(30 * 60))
+        XCTAssertEqual(
+            havanaSchedule.nextTransitionDate(after: havanaFallBack.addingTimeInterval(30 * 60), calendar: havana),
+            havanaFallBack.addingTimeInterval(120 * 60))
+
+        // America/Santiago falls back at late evening: 2026-04-04 24:00-03:00 -> 23:00-04:00 (2026-04-05T03:00:00Z).
+        var santiago = calendar
+        santiago.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Santiago"))
+        let santiagoFallBack = try XCTUnwrap(
+            calendar.date(from: DateComponents(year: 2026, month: 4, day: 5, hour: 3)))
+        var santiagoSchedule = WorkSchedule()
+        santiagoSchedule.isEnabled = true
+        santiagoSchedule.days = [.saturday]
+        santiagoSchedule.sharedHours = WorkHours(startMinute: 23 * 60 + 30, endMinute: 2 * 60)
+        XCTAssertEqual(
+            santiagoSchedule.nextTransitionDate(
+                after: santiagoFallBack.addingTimeInterval(-15 * 60), calendar: santiago),
+            santiagoFallBack)
+        XCTAssertEqual(
+            santiagoSchedule.nextTransitionDate(after: santiagoFallBack, calendar: santiago),
+            santiagoFallBack.addingTimeInterval(30 * 60))
+        XCTAssertEqual(
+            santiagoSchedule.nextTransitionDate(
+                after: santiagoFallBack.addingTimeInterval(30 * 60), calendar: santiago),
+            santiagoFallBack.addingTimeInterval(180 * 60))
     }
 }
